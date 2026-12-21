@@ -1,0 +1,26 @@
+Granularity for Windows
+
+Extract the ZIP and double-click Granularity.exe.
+
+Controls
+  1 / 2 / 3     Grab, push a ball or pour. Hold the left mouse button.
+  Space         Pause or resume
+  R             Reset
+  Right-drag    Orbit
+  Middle-drag   Pan
+  Scroll        Zoom, or adjust height while pushing or pouring
+  Ctrl+S        Save a .gran project
+  Ctrl+O        Open a project
+
+In a built-in scene, Ctrl-click Grains, enter a count and press Enter.
+
+Custom scene
+  Drag in an OBJ or STL and choose Collider. Click + Emitter, place it
+  above the mesh and click Simulate.
+
+Render
+  Choose Export to Blender, select a still or animation and click Export.
+  For animations, keep the .blend and .pc2 files together.
+
+If the app won't open, update your NVIDIA driver and restart Windows.
+Crash log    %LOCALAPPDATA%\Granularity\crash.log

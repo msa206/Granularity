@@ -1,0 +1,51 @@
+Granularity | Third-party notices
+
+Granularity uses GPL-3.0-only with a limited runtime linking permission.
+See LICENSING.md in the source or Granularity.txt in the notices folder
+of each software ZIP. The terms below apply to the respective components.
+
+Windows application and Blender worker
+
+  NVIDIA CCCL 3.2.0 (CUB, Thrust and libcu++)
+  Apache 2.0 with LLVM exceptions and BSD terms. See CCCL.txt.
+  https://github.com/NVIDIA/cccl/blob/v3.2.0/LICENSE
+
+  Microsoft C++ Standard Library, Visual Studio 2022 17.14
+  Apache 2.0 with LLVM exceptions. See Microsoft-STL.txt.
+  https://github.com/microsoft/STL/blob/vs-2022-17.14/LICENSE.txt
+
+  nlohmann/json 3.11.3
+  MIT and included third-party notices. See json.txt.
+  https://github.com/nlohmann/json/blob/v3.11.3/LICENSE.MIT
+
+Windows application
+
+  GLFW 3.4, zlib/libpng license. See GLFW.txt and SDL-mappings.txt.
+  https://www.glfw.org/license.html
+
+  Dear ImGui 1.91.9b, including the GLFW and Vulkan backends, and
+  ProggyClean by Tristan Grimmer. MIT. See ImGui.txt and ProggyClean.txt.
+  https://github.com/ocornut/imgui/blob/v1.91.9b/LICENSE.txt
+
+  stb_image_write and the ImGui versions of stb_rect_pack, stb_textedit
+  and stb_truetype. MIT or public domain. See the individual stb notices.
+  https://github.com/nothings/stb/blob/master/LICENSE
+
+  Vulkan headers, MIT option. See Vulkan-Headers.txt.
+  https://github.com/KhronosGroup/Vulkan-Headers/blob/main/LICENSE.md
+
+Runtime terms
+
+  The Windows application and Blender worker include statically linked
+  portions of NVIDIA CUDA 13.2 and Microsoft release runtimes. These
+  components retain their own terms. Review these terms before distributing
+  binaries. The source archive contains no precompiled runtime libraries.
+
+  https://docs.nvidia.com/cuda/archive/13.2.0/eula/index.html
+  https://visualstudio.microsoft.com/license-terms/vs2022-ga-community/
+  https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+  https://learn.microsoft.com/en-us/legal/windows-sdk/license
+  https://learn.microsoft.com/en-us/legal/windows-sdk/redist
+
+  Graphics drivers, Vulkan loader, Blender and its Python libraries are
+  supplied separately by their providers.

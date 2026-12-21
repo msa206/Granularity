@@ -1,0 +1,337 @@
+"""One mesh per stream. Only an installed add-on may run the frame handlers."""
+import math
+from pathlib import Path
+import traceback
+
+import bpy
+from bpy.app.handlers import persistent
+import numpy as np
+
+from .cache import Take
+
+_readers = {}
+_rendering = False
+live_scene = None
+
+
+def loaded(manifest, stream="grains"):
+    """Read the current playback metadata without opening files on UI redraw."""
+    return _readers.get((bpy.path.abspath(manifest), stream))
+
+
+def viewport_style(obj, style):
+    """Instance one smooth sphere per point, downstream of the original display modifier."""
+    if obj.get("sand_stream") != "grains" or not obj.is_editable:
+        return
+    for mod in obj.modifiers:
+        if mod.type == 'NODES' and mod.node_group and mod.node_group.get("granularity_spheres"):
+            mod.show_viewport = style == "SPHERES"
+            return
+    if style != "SPHERES":
+        return
+    tree = bpy.data.node_groups.new("Granularity · viewport spheres", "GeometryNodeTree")
+    tree["granularity_spheres"] = True
+    tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    link = tree.links.new
+
+    def node(kind, x, y):
+        n = tree.nodes.new(kind)
+        n.location = x, y
+        return n
+
+    points = node("NodeGroupInput", -800, 300)
+    radius = node("GeometryNodeInputRadius", -430, 130)
+    ico = node("GeometryNodeMeshIcoSphere", -800, -80)
+    ico.inputs["Radius"].default_value = 1
+    ico.inputs["Subdivisions"].default_value = 2
+    smooth = node("GeometryNodeSetShadeSmooth", -610, -80)
+    link(ico.outputs[0], smooth.inputs["Geometry"])
+    take = loaded(obj["sand_manifest"]) if "sand_manifest" in obj else None
+    materials = take.meta["materials"] if take else []
+    join = node("GeometryNodeJoinGeometry", 180, 300)
+    if len(materials) > 1:
+        key = node("GeometryNodeInputNamedAttribute", -800, -320)
+        key.data_type = 'INT'
+        key.inputs["Name"].default_value = "sand_material"
+    for i, desc in enumerate(materials or [{}]):
+        y = -510 * i
+        inst = node("GeometryNodeInstanceOnPoints", -20, y + 300)
+        link(points.outputs[0], inst.inputs["Points"])
+        link(radius.outputs[0], inst.inputs["Scale"])
+        sphere = smooth.outputs[0]
+        if i < len(obj.data.materials):
+            color = node("GeometryNodeSetMaterial", -235, y)
+            color.inputs["Material"].default_value = obj.data.materials[i]
+            link(sphere, color.inputs["Geometry"])
+            sphere = color.outputs[0]
+        if len(materials) > 1:
+            compare = node("FunctionNodeCompare", -425, y - 140)
+            compare.data_type, compare.operation = 'INT', 'EQUAL'
+            a, b = (s for s in compare.inputs if s.enabled and s.name in {"A", "B"})
+            link(key.outputs["Attribute"], a)
+            b.default_value = desc["key"]
+            link(compare.outputs[0], inst.inputs["Selection"])
+        link(sphere, inst.inputs["Instance"])
+        link(inst.outputs["Instances"], join.inputs[0])
+    link(join.outputs[0], node("NodeGroupOutput", 385, 300).inputs[0])
+    mod = obj.modifiers.new("Granularity · viewport spheres", 'NODES')
+    mod.show_render = False
+    mod.node_group = tree
+
+
+def grain_nodes(obj, materials, viewport_only=False):
+    tree = bpy.data.node_groups.new("Granularity · grains", "GeometryNodeTree")
+    tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    link = tree.links.new
+
+    def node(kind, x, y):
+        n = tree.nodes.new(kind)
+        n.location = x, y
+        return n
+
+    def attr(name, kind, y):
+        n = node("GeometryNodeInputNamedAttribute", -860, y)
+        n.data_type = kind
+        n.inputs["Name"].default_value = name
+        return n.outputs["Attribute"]
+
+    geo = node("NodeGroupInput", -860, 520).outputs[0]
+    radius = attr("radius", "FLOAT", 190)
+    points = node("GeometryNodeMeshToPoints", 80, 480)
+    link(geo, points.inputs["Mesh"])
+    link(radius, points.inputs["Radius"])
+    if viewport_only:
+        link(points.outputs[0], node("NodeGroupOutput", 310, 480).inputs[0])
+        obj.modifiers.new("Granularity · live points", "NODES").node_group = tree
+        return
+    switch = node("GeometryNodeSwitch", 405, 260)
+    switch.input_type = "GEOMETRY"
+    link(node("GeometryNodeIsViewport", 90, 200).outputs[0], switch.inputs["Switch"])
+    link(points.outputs[0], switch.inputs["True"])
+    link(switch.outputs[0], node("NodeGroupOutput", 660, 260).inputs[0])
+    obj.modifiers.new("Granularity · display", "NODES").node_group = tree
+    if obj["sand_stream"] in ("dust","powder"):
+        # The preview stays cheap. At render time the particles describe
+        # overlapping clouds of density, each with its own time-varying radius.
+        mat = bpy.data.materials.new("Granularity · plume")
+        mat.use_nodes = True
+        shader = mat.node_tree
+        shader.nodes.clear()
+        volume = shader.nodes.new("ShaderNodeVolumePrincipled")
+        volume.inputs["Color"].default_value = (*materials[0]["color"],1)
+        volume.inputs["Density"].default_value = 5.
+        output = shader.nodes.new("ShaderNodeOutputMaterial")
+        output.location.x = 330
+        shader.links.new(volume.outputs[0],output.inputs["Volume"])
+        obj.data.materials.append(mat)
+        grid = node("GeometryNodePointsToVolume", -250, -60)
+        if "Resolution Mode" in grid.inputs:
+            grid.inputs["Resolution Mode"].default_value = "Size"
+        else:
+            grid.resolution_mode = "VOXEL_SIZE"
+        grid.inputs["Voxel Size"].default_value = .0025 / bpy.context.scene.unit_settings.scale_length
+        grid.inputs["Density"].default_value = 1.
+        link(geo,grid.inputs["Points"])
+        link(radius,grid.inputs["Radius"])
+        assign = node("GeometryNodeSetMaterial", 50, -160)
+        assign.inputs["Material"].default_value = mat
+        link(grid.outputs[0],assign.inputs[0])
+        link(assign.outputs[0],switch.inputs["False"])
+        return
+    key = attr("sand_material", "INT", -70)
+    grain_id = attr("id", "INT", -600)
+    orientation = node("FunctionNodeRandomValue", -540, -620)
+    orientation.data_type = "FLOAT_VECTOR"
+    link(grain_id,orientation.inputs["ID"])
+    next(s for s in orientation.inputs if s.name=="Max" and s.enabled).default_value=(math.tau,)*3
+    ico = node("GeometryNodeMeshIcoSphere", -860, -320)
+    ico.inputs["Subdivisions"].default_value = 1
+    ico.inputs["Radius"].default_value = 1
+    join = node("GeometryNodeJoinGeometry", 140, 0)
+    for j, desc in enumerate(materials):
+        y = -550 * j
+        mat = bpy.data.materials.new("Sand · " + desc["name"])
+        mat.diffuse_color = (*desc["color"], 1)
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        bsdf.inputs["Base Color"].default_value = mat.diffuse_color
+        bsdf.inputs["Roughness"].default_value = 0.75
+        obj.data.materials.append(mat)
+        material = node("GeometryNodeSetMaterial", -490, y - 255)
+        material.inputs["Material"].default_value = mat
+        link(ico.outputs[0], material.inputs[0])
+        inst = node("GeometryNodeInstanceOnPoints", -210, y)
+        link(geo, inst.inputs["Points"])
+        link(radius, inst.inputs["Scale"])
+        link(next(s for s in orientation.outputs if s.enabled),inst.inputs["Rotation"])
+        link(material.outputs[0], inst.inputs["Instance"])
+        if len(materials) > 1:
+            test = node("FunctionNodeCompare", -485, y)
+            test.data_type = "INT"
+            test.operation = "EQUAL"
+            # 4.5 exposes inactive sockets for all types, 5.2 only the selected type.
+            left, right = (s for s in test.inputs if s.enabled and s.name in {"A", "B"})
+            link(key, left)
+            right.default_value = desc["key"]
+            link(test.outputs[0], inst.inputs["Selection"])
+        link(inst.outputs["Instances"], join.inputs[0])
+    link(join.outputs[0], switch.inputs["False"])
+
+
+def coords(values, scale):
+    # The solver is Y up. Apply the inverse world transform in bulk.
+    out = np.empty((len(values), 3), dtype=np.float32)
+    out[:, 0], out[:, 1], out[:, 2] = values[:, 0], -values[:, 2], values[:, 1]
+    if scale != 1:
+        out /= scale
+    return out.ravel()
+
+
+def upload(mesh, a, scale):
+    size = len(a)
+    if size != len(mesh.vertices):
+        mesh.clear_geometry()
+        if size:
+            mesh.vertices.add(size)
+    if size:
+        mesh.vertices.foreach_set("co", coords(a["position"], scale))
+
+        def put(name, kind, field, values):
+            attr = mesh.attributes.get(name) or mesh.attributes.new(name, kind, "POINT")
+            attr.data.foreach_set(field, np.ascontiguousarray(values).ravel())
+
+        for src, dest in (("id", "id"), ("material", "sand_material"), ("object", "sand_object"),
+                          ("type", "sand_type"), ("event", "sand_event")):
+            if src in a.dtype.names:
+                put(dest, "INT", "value", a[src].view(np.int32))
+        put("radius", "FLOAT", "value", a["radius"] / scale)
+        put("velocity", "FLOAT_VECTOR", "vector", coords(a["velocity"], scale))
+        for src in ("birth", "lifetime"):
+            if src in a.dtype.names:
+                put(src, "FLOAT", "value", a[src])
+    mesh.update()
+
+
+def update(scene, obj, force_full=False):
+    if obj.mode != "OBJECT":
+        raise RuntimeError(f"Leave Edit Mode on {obj.name} before playback")
+    path = bpy.path.abspath(obj["sand_manifest"])
+    stream = obj["sand_stream"]
+    key = (path, stream)
+    if obj.get("sand_preview"):
+        _readers[key] = Take(path, stream, preview=True)
+    elif key not in _readers:
+        _readers[key] = Take(path, stream)
+    t = _readers[key]
+    if t.meta["fingerprint"] != obj["sand_fingerprint"]:
+        raise ValueError("Manifest was replaced. Load the new take separately")
+    if not obj.get("sand_preview"):
+        if obj.get("sand_motion_version",t.motion_version)!=t.motion_version:
+            raise ValueError("Motion differs from the approved samples. Use Load Take")
+        if "sand_motion_version" not in obj:
+            obj["sand_motion_version"]=t.motion_version
+    frame = scene.frame_current + scene.frame_subframe
+    if obj.get("sand_preview"):
+        frame = min(frame, max(t.samples))
+    a = t.sample(frame)
+    fraction = obj.get("sand_display", 1.0)
+    if fraction < 1.0 and not (force_full or _rendering):
+        a = a[(a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)]
+    upload(obj.data, a, scene.unit_settings.scale_length)
+    if "sand_error" in obj:
+        del obj["sand_error"]
+
+
+def attach(scene, path, stream=None, fraction=1.0, clock=True, preview=False):
+    path = Path(path).resolve()
+    if path.is_dir():
+        path = path / "manifest.json"
+    t = Take(path, stream, preview=preview)
+    stream = stream or next(iter(t.meta["streams"]))
+    t.read(t.start, check=True)
+    obj = bpy.data.objects.new("Granularity · " + stream, bpy.data.meshes.new("Sand stream"))
+    scene.collection.objects.link(obj)
+    obj["sand_manifest"] = bpy.path.relpath(str(path)) if bpy.data.filepath else str(path)
+    obj["sand_stream"] = stream
+    if preview:
+        obj["sand_preview"] = True
+    obj["sand_display"] = fraction
+    obj["sand_fingerprint"] = t.meta["fingerprint"]
+    try:
+        grain_nodes(obj, t.meta["materials"])
+    except Exception:
+        mesh=obj.data
+        bpy.data.objects.remove(obj,do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        raise
+    scene.render.use_lock_interface = True
+    if clock:
+        scene.frame_start, scene.frame_end = t.start, t.end
+        scene.render.fps = round(t.fps)
+        scene.render.fps_base = scene.render.fps / t.fps
+        scene.frame_set(t.start)
+    update(scene, obj)
+    viewport_style(obj, scene.sand_sim.viewport)
+    return obj
+
+
+@persistent
+def change(scene, *args):
+    if scene == live_scene:
+        return
+    for obj in scene.objects:
+        if "sand_manifest" not in obj:
+            continue
+        if obj.hide_render and obj.hide_viewport:
+            continue
+        try:
+            update(scene, obj)
+        except Exception as exc:
+            if obj.mode == "OBJECT":
+                obj.data.clear_geometry()
+                obj.data.update()
+            obj["sand_error"] = str(exc)
+            traceback.print_exc()
+
+
+@persistent
+def load(*args):
+    global _rendering
+    _rendering = False
+    _readers.clear()
+    if bpy.context.scene:
+        change(bpy.context.scene)
+
+
+@persistent
+def begin(scene, *args):
+    global _rendering
+    _rendering = True
+    change(scene)
+
+
+@persistent
+def end(scene, *args):
+    global _rendering
+    _rendering = False
+
+
+def handlers():
+    h = bpy.app.handlers
+    return [(h.frame_change_pre, change), (h.load_post, load), (h.render_init, begin),
+            (h.render_complete, end), (h.render_cancel, end)]
+
+
+def register():
+    for group, fn in handlers():
+        if fn not in group:
+            group.append(fn)
+
+
+def unregister():
+    for group, fn in handlers():
+        if fn in group:
+            group.remove(fn)
+    _readers.clear()

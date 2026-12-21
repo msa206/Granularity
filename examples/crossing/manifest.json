@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "state": "complete",
+  "axis": "Y_UP",
+  "units": "m",
+  "start": 1,
+  "end": 5,
+  "fps": [
+    24,
+    1
+  ],
+  "preroll": 0,
+  "seed": 7,
+  "solver": "fixture",
+  "fingerprint": "crossing-v1",
+  "materials": [
+    {
+      "key": 1,
+      "name": "Vermilion",
+      "color": [
+        0.86,
+        0.055,
+        0.018
+      ],
+      "version": 1
+    },
+    {
+      "key": 2,
+      "name": "Blue",
+      "color": [
+        0.02,
+        0.34,
+        0.94
+      ],
+      "version": 1
+    },
+    {
+      "key": 3,
+      "name": "Green",
+      "color": [
+        0.16,
+        0.86,
+        0.12
+      ],
+      "version": 1
+    }
+  ],
+  "objects": [
+    {
+      "id": 11,
+      "name": "Source 1"
+    },
+    {
+      "id": 12,
+      "name": "Source 2"
+    },
+    {
+      "id": 13,
+      "name": "Source 3"
+    }
+  ],
+  "streams": {
+    "grains": {
+      "samples": [
+        {
+          "frame": 1,
+          "time": 0.0,
+          "count": 2,
+          "file": "1.ssp",
+          "bytes": 112,
+          "crc32": "b6464f7f"
+        },
+        {
+          "frame": 2,
+          "time": 0.041666666666666664,
+          "count": 2,
+          "file": "2.ssp",
+          "bytes": 112,
+          "crc32": "10c0ed4b"
+        },
+        {
+          "frame": 3,
+          "time": 0.08333333333333333,
+          "count": 3,
+          "file": "3.ssp",
+          "bytes": 152,
+          "crc32": "fcfb5135"
+        },
+        {
+          "frame": 4,
+          "time": 0.125,
+          "count": 3,
+          "file": "4.ssp",
+          "bytes": 152,
+          "crc32": "47931921"
+        },
+        {
+          "frame": 5,
+          "time": 0.16666666666666666,
+          "count": 0,
+          "file": "5.ssp",
+          "bytes": 32,
+          "crc32": "42859a89"
+        }
+      ],
+      "fields": [
+        "object"
+      ]
+    }
+  }
+}

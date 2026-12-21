@@ -1,0 +1,114 @@
+import os
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "blender"))
+from granularity.cache import Take
+
+WORKER = Path(os.environ.get("GRANULARITY_WORKER", ROOT / "build/bin/sand-bake.exe"))
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "táké 砂"
+        self.root.mkdir()
+
+    def test_fixture(self):
+        t = Take(ROOT / "examples/crossing")
+        self.assertEqual(t.read(1)["id"].tolist(), [1, 2])
+        self.assertEqual(t.read(2)["id"].tolist(), [2, 1])
+        self.assertEqual(t.read(3)["id"].tolist(), [3, 1, 2])
+        self.assertEqual(len(t.read(5)), 0)
+        a = t.sample(2.5)
+        self.assertEqual(a["id"].tolist(), [2, 1])
+        np.testing.assert_array_equal(a["position"][:,0], 0)
+        for i in t.samples:
+            a = t.read(i, True)
+            np.testing.assert_array_equal(a["id"], a["material"])
+            np.testing.assert_allclose(a["radius"], a["id"] * .062)
+
+    def test_invalid(self):
+        copy = self.root / "renamed"
+        shutil.copytree(ROOT / "examples/crossing", copy)
+        t = Take(copy)
+        raw = copy / "1.ssp"
+        data = raw.read_bytes()
+        raw.write_bytes(data[:50])
+        with self.assertRaisesRegex(ValueError, "length"):
+            t.read(1)
+        raw.write_bytes(data[:-1] + b"\xff")
+        with self.assertRaisesRegex(ValueError, "Checksum"):
+            t.read(1)
+        raw.unlink()
+        with self.assertRaises(FileNotFoundError):
+            t.read(1)
+        for key, value in [("version", 10), ("state", "writing")]:
+            (copy/"manifest.json").write_text(json.dumps(dict(t.meta, **{key:value})))
+            with self.assertRaises(ValueError):
+                Take(copy)
+
+    def run_job(self, tag, **options):
+        job = dict(version=1, preset=0, particles=5000, seed=7, start=-8, end=-2,
+                   fps=[24,1], preroll=1, objects=True)
+        job.update(options)
+        file = self.root / "接地.json"
+        file.write_text(json.dumps(job))
+        return [str(WORKER), "--job", str(file), "--output", str(self.root / tag)]
+
+    def test_rates(self):
+        # Probe both integer and fractional substep boundaries in free fall.
+        for n, d in [(24,1), (25,1), (30,1), (60,1), (24000,1001)]:
+            tag = str(n)
+            cmd = self.run_job(tag, fps=[n,d])
+            subprocess.run(cmd, check=True, capture_output=True)
+            t = Take(self.root/tag)
+            self.assertEqual(t.meta["steps_per_second"], 720)
+            for i,sample in t.samples.items():
+                self.assertAlmostEqual(sample["time"], (i+8)*d/n)
+                a = t.read(i, True)
+                np.testing.assert_array_equal(a["id"], np.arange(1,len(a)+1))
+                self.assertTrue((a["object"] == 1).all())
+                if i == -8:
+                    # A grain in free fall. Account for the solver's quantized acceleration.
+                    v = a["velocity"][:,1]
+                    self.assertAlmostEqual(float(np.median(v)), -9.81*d/n, delta=.001)
+            approved = (self.root/tag/"manifest.json").read_bytes()
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(approved, (self.root/tag/"manifest.json").read_bytes())
+
+    def test_disk_preflight(self):
+        # Use a projected take larger than the free space. Never fill the drive.
+        if shutil.disk_usage(self.root).free >= 100000*100000*40:
+            self.skipTest("This volume has more space than the synthetic take")
+        cmd=self.run_job("impossible",particles=100000,start=1,end=100000,preroll=0)
+        first=subprocess.run(cmd[:3]+["--estimate"],capture_output=True,check=True)
+        self.assertGreater(json.loads(first.stdout)["bytes"],shutil.disk_usage(self.root).free)
+        p=subprocess.run(cmd,capture_output=True)
+        self.assertNotEqual(p.returncode,0)
+        self.assertIn(b"Insufficient disk space",p.stderr)
+        self.assertFalse((self.root/"impossible").exists())
+
+    def test_cancel(self):
+        cmd = self.run_job("incomplete", particles=40000, end=500)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            self.assertEqual(json.loads(p.stdout.readline())["status"], "estimate")
+            self.assertEqual(json.loads(p.stdout.readline())["status"], "sample")
+            (self.root/"incomplete"/"cancel").touch()
+            p.communicate(timeout=30)
+            self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(json.loads((self.root/"incomplete"/"manifest.json").read_text())["state"],"cancelled")
+        with self.assertRaises(ValueError):
+            Take(self.root/"incomplete")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ssp binary
+
+# CMake hashes the original source bytes to identify the worker in each take.
+src/** -text

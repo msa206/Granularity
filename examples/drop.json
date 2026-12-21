@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "preset": 0,
+  "particles": 250000,
+  "seed": 7,
+  "start": 1,
+  "end": 120,
+  "fps": [24, 1],
+  "preroll": 0,
+  "solver": {"gravity": 9.81, "sleeping": true},
+  "objects": false
+}

@@ -1,0 +1,22 @@
+Granularity examples
+
+Extract the ZIP. In Blender, enable the Granularity add-on.
+
+Play the finished simulation
+  Open Ready to play / Pour.blend and press Space.
+  Keep the take folder beside Pour.blend.
+
+Edit a scene
+  Open a project in Sand or Experimental.
+  Press N in the 3D View, then choose Granularity > Simulate.
+  Click Bake before rendering with F12. Each project's Read me.txt
+  suggests a frame and an edit to try.
+
+Keep sand_takes beside your .blend file when moving a baked project.
+
+We dedicate the original Granularity scenes, models, materials, animation,
+lighting, cameras, preview images and sample simulation data in this ZIP
+to the public domain under CC0 1.0 Universal (CC0-1.0). You can edit,
+sell and share them, including in paid projects. No credit is required.
+See CC0-1.0.txt for the full terms. The add-on and simulation software
+are licensed separately. CC0 does not grant trademark or patent rights.

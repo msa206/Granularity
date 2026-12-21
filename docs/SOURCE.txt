@@ -1,0 +1,22 @@
+Build Granularity on Windows x64
+
+Requires Visual Studio 2022 (Desktop development with C++ and Windows SDK),
+CMake 3.25+, Ninja, CUDA Toolkit 13.2 and the Vulkan SDK with glslc.
+Set VULKAN_SDK for a custom SDK location.
+
+From the extracted Granularity folder, run .\build.bat for a local SM 89
+build. For a release build, run these commands in PowerShell.
+
+    $finder = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $finder -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $version = (Get-Content blender\granularity\version.py | Select-String '^VERSION = "(.+)"').Matches.Groups[1].Value
+    .\scripts\native.bat $vs build $version
+
+App       build\bin\sand-sim.exe
+GPU tests ctest --test-dir build --output-on-failure
+
+For Blender, copy build\bin\sand-bake.exe into blender\granularity\bin.
+Create bin if needed. ZIP the granularity folder and install the ZIP
+in Blender Preferences.
+
+See LICENSE, LICENSING.md and THIRD_PARTY.txt.
