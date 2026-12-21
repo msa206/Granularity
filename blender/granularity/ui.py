@@ -438,6 +438,8 @@ class SAND_OT_job(bpy.types.Operator):
                     total=m['end']-m['start']+1
                     s.progress=len(frames)/max(1,total)
                     label = "Preview" if self.action == "preview" else "Baking"
+                    if m.get("events", {}).get("retries"):
+                        label = "Rebaking with effects"
                     s.status=f"{label} · {len(frames)} of {total} frames"
                     if self.action=="preview" and frames and m["state"]=="writing":
                         if self._preview is None:

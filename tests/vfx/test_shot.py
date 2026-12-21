@@ -223,6 +223,32 @@ class ShotTests(unittest.TestCase):
         o["triangles"].pop()
         self.run_job("open",[o],"closed manifold")
 
+    def test_adaptive_events_match_full_recording(self):
+        # A wide layer hits the plane almost simultaneously. At 6 m/s it
+        # overflows the initial allocation. At 8 m/s it triggers early drains.
+        for speed, depth in [(6, .15), (8, .11)]:
+            with self.subTest(speed=speed):
+                layer=box(1,[-.8,.30,-.8],[.8,.30+depth,.8])
+                layer["velocity"]=[0,-speed,0]
+                scene=[layer,plane(2,half=2)]
+                opts=dict(particles=100000,end=6,impact_speed=.35,solver={"reproducible":True})
+                reference=self.run_job(f"reference-{speed}",scene,event_capacity=1000000,**opts)
+                take=self.run_job(f"adaptive-{speed}",scene,**opts)
+                info=take.meta["events"]
+                self.assertEqual(info["dropped"],0)
+                if speed==6:
+                    self.assertGreater(info["retries"],0)
+                    self.assertGreater(info["capacity"],262144)
+                else:
+                    self.assertLess(info["batch_substeps"],take.meta["steps_per_second"]//60)
+                self.assertEqual(take.samples,reference.samples)
+                self.assertEqual(info["aggregated"],reference.meta["events"]["aggregated"])
+                self.assertEqual((take.root/"events.bin").read_bytes(),
+                                 (reference.root/"events.bin").read_bytes())
+                dust=self.dir/f"dust-{speed}"
+                generate(take.root,dust)
+                self.assertGreater(Take(dust).meta["emitted"],0)
+
     def test_deformation(self):
         pile=box(1,[-.1,0,-.1],[.1,.07,.1])
         press=box(2,[-.055,.08,-.055],[.055,.12,.055],role="collider")

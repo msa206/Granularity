@@ -241,7 +241,11 @@ struct Job {
                   "Load measurement requires a collider and a positive reference density up to 50000 kg/m3");
         }
         if(input.value("events",false)){
-            scene.eventCapacity=input.contains("event_capacity")?integer(input,"event_capacity",1,4000000):262144;
+            // Explicit capacity is a fixed limit for legacy jobs and diagnostics.
+            // Blender leaves it unset. Keep the previous headroom for small
+            // scenes and start larger shots with one slot per particle.
+            scene.eventCapacity=input.contains("event_capacity")?integer(input,"event_capacity",1,4000000):
+                std::max(262144u,uint32_t(scene.pos.size()));
             scene.impactSpeed=input.value("impact_speed",.35f);
             check(scene.impactSpeed>0 && scene.impactSpeed<100,"Invalid impact speed threshold");
         }
@@ -356,16 +360,67 @@ static int live(const std::wstring& name, size_t bytes) {
     return 0;
 }
 
+// Drain only at substep boundaries. Batching must never change the simulation
+// clock or the 1/60 s interval used for picking the strongest effects.
+struct EventPlan {
+    bool automatic;
+    uint32_t capacity;
+    int stride;
+    unsigned retries=0;
+
+    explicit EventPlan(const Job& job)
+        : automatic(job.scene.eventCapacity && !job.input.contains("event_capacity")),
+          capacity(job.scene.eventCapacity), stride(job.scene.substeps) {}
+
+    void fit(const Hardware& hw,uint64_t base) {
+        if(!automatic) {
+            hw.require(base+uint64_t(capacity)*sizeof(SimEvent));
+            return;
+        }
+        hw.require(base);
+        const uint64_t room=hw.available-base-Hardware::reserve-1;
+        const auto slots=uint32_t(std::min<uint64_t>(UINT32_MAX,room/sizeof(SimEvent)));
+        check(slots>0,"Too little free GPU memory to record effects. Close other GPU apps or use fewer particles.");
+        if(capacity>slots) {
+            stride=std::max(1,int(uint64_t(stride)*slots/capacity));
+            capacity=slots;
+        }
+    }
+
+    void retry(uint64_t needed,const Hardware& hw,uint64_t base) {
+        // A sudden burst can exceed the entire buffer before the next drain.
+        // Grow geometrically and shorten batches if GPU headroom is limited.
+        const auto oldStride=stride;
+        capacity=uint32_t(std::min<uint64_t>(UINT32_MAX,2*needed));
+        fit(hw,base);
+        if(capacity<needed && stride==oldStride)
+            throw std::runtime_error("Too little free GPU memory to record this impact. Close other GPU apps or use fewer particles.");
+        ++retries;
+    }
+};
+
 static int bake(Job& job,const fs::path& dir,bool estimate) {
     auto& sc=job.scene;
     const uint64_t samples=job.end-job.start+1;
     const uint64_t bytes=samples*(sizeof(Header)+sc.pos.size()*(job.objects?40:36));
     check(job.target(job.end)/job.num<INT_MAX-sc.substeps,"Shot exceeds solver step counter");
     auto emit=[](Json event){std::cout<<event.dump()<<std::endl;};
+    EventPlan plan(job);
     const uint64_t device=deviceBytes(sc);
-    const uint64_t eventLimit=uint64_t(sc.eventCapacity)*sizeof(SimEvent)*
-        ((job.target(job.end)/job.num+sc.substeps-1)/sc.substeps);
+    const uint64_t base=device-uint64_t(sc.eventCapacity)*sizeof(SimEvent);
     const int64_t lastTick=(job.target(job.end)+job.num-1)/job.num;
+    const uint64_t intervals=(lastTick+sc.substeps-1)/sc.substeps;
+    // The buffer can be drained multiple times in an interval. Bound the raw
+    // events by the possible contact, surface and fracture records instead.
+    const uint64_t perStep=sc.pos.size()*(kMaxNear+sc.colliders.size())+sc.links.size()+sc.wall.count;
+    if(plan.automatic && perStep) {
+        // The GPU append counter is 32-bit, even on devices with more VRAM.
+        check(perStep<=UINT32_MAX,"Too many possible collisions. Use fewer particles or colliders.");
+        plan.stride=std::min(plan.stride,int(std::min<uint64_t>(INT_MAX,UINT32_MAX/perStep)));
+    }
+    const uint64_t perInterval=plan.automatic ? perStep*sc.substeps : sc.eventCapacity;
+    const uint64_t eventLimit=intervals && perInterval>UINT64_MAX/sizeof(SimEvent)/intervals ?
+        UINT64_MAX : intervals*perInterval*sizeof(SimEvent);
     const uint64_t loadBytes=sc.loadReferenceDensity>0 ?
         128ull*(1+sc.colliders.size()*((lastTick+sc.substeps-1)/sc.substeps)) : 0;
     emit({{"status","estimate"},{"bytes",bytes},{"event_upper_bound",eventLimit},{"device_estimate",device},
@@ -375,7 +430,7 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
     fs::create_directories(dir.parent_path());
     check(fs::space(dir.parent_path()).available>bytes+loadBytes+1048576,"Insufficient disk space for this take. Shorten the frame range or choose a different output folder");
     Hardware hw;
-    hw.require(device);
+    plan.fit(hw,base);
     check(fs::create_directory(dir),"Cannot reserve take directory");
     publish(dir/"job.json",job.input.dump(2));
     Json manifest = {{"version",1},{"solver","Granularity " GRANULARITY_VERSION " " SAND_BUILD},{"fingerprint",digest(job.input)},
@@ -393,7 +448,9 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
     const auto manifestPath=dir/"manifest.json";
     publish(manifestPath,manifest.dump());
     auto cancelled=[&] { return stopping || fs::exists(dir/"cancel"); };
-    try {
+    double retrySeconds=0;
+    auto attempt=[&]() -> uint64_t {
+        sc.eventCapacity=plan.capacity;
         Sim sim;
         size_t free0=hw.available,free1=0,total=0;
         sim.load(sc,true);
@@ -430,14 +487,20 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         uint64_t dropped=0, recorded=0, aggregated=0;
         uint32_t eventCRC=0;
         if(sc.eventCapacity) events.open(dir/"events.bin.part",std::ios::binary);
-        auto collect=[&] {
-            if(!sc.eventCapacity)return;
-            std::vector<SimEvent> batch;
-            dropped+=sim.readEvents(batch);
-            if(dropped && job.input.value("strict",true)) throw std::runtime_error("Event capacity exceeded. Increase event_capacity");
-            // Strongest event per 3 cm spatial bin, type and material in each
-            // 1/60 s solver interval. Stable ordering removes GPU append order.
-            std::map<std::array<int,5>,SimEvent> bins;
+        std::vector<SimEvent> batch;
+        std::map<std::array<int,5>,SimEvent> bins;
+        uint64_t overflow=0, peak=0;
+        auto collect=[&](bool last) {
+            const uint32_t lost=sim.readEvents(batch);
+            if(lost && plan.automatic) {
+                overflow=batch.size()+lost;
+                return;
+            }
+            dropped+=lost;
+            if(lost && job.input.value("strict",true)) throw std::runtime_error("Event capacity exceeded. Increase event_capacity");
+            peak=std::max<uint64_t>(peak,batch.size());
+            // Keep bins across all batches in this interval. Stable ordering
+            // removes GPU append order, just as for a single read.
             for(auto e:batch) {
                 if(int64_t(e.step)*job.num > job.target(job.end)) continue;
                 e.material=keys.at(e.material);
@@ -447,11 +510,13 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
                 if(prev.step)++aggregated;
                 if(!prev.step || rank(e)>rank(prev))prev=e;
             }
+            if(!last)return;
             for(const auto& [key,event]:bins) {
                 events.write((const char*)&event,sizeof event);
                 eventCRC=crc32(eventCRC,&event,sizeof event);
             }
             recorded+=bins.size();
+            bins.clear();
             check(bool(events),"Event stream write failed");
         };
         int frame=job.start;
@@ -493,8 +558,20 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         int64_t tick=0;
         while (frame<=job.end) {
             if(cancelled()) throw std::runtime_error("Bake cancelled");
-            sim.step(job.params,sc.substeps,[&](int completed){ sample(tick+completed); });
-            collect();
+            peak=0;
+            sim.step(job.params,sc.substeps,[&](int completed){
+                sample(tick+completed);
+                if(plan.stride<sc.substeps && !overflow && completed<sc.substeps && completed%plan.stride==0)
+                    collect(false);
+            });
+            if(sc.eventCapacity && !overflow) collect(true);
+            if(overflow) {
+                while(!writes.empty()) retire();
+                retrySeconds+=seconds(started);
+                return overflow;
+            }
+            if(plan.automatic && peak*4>=uint64_t(plan.capacity)*3)
+                plan.stride=std::max(1,plan.stride/2);
             if(sc.loadReferenceDensity>0){
                 const auto impulses=sim.readColliderImpulses();
                 const int64_t end=std::min(lastTick,tick+sc.substeps);
@@ -523,6 +600,9 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
             info["count"]=recorded;
             info["dropped"]=dropped;
             info["aggregated"]=aggregated;
+            info["capacity"]=plan.capacity;
+            info["batch_substeps"]=plan.stride;
+            info["retries"]=plan.retries;
             info["types"]={"impact","fracture","slide","detach","surface"};
         }
         check(!cancelled(),"Bake cancelled");
@@ -536,7 +616,7 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
             std::sort(v.begin(),v.end());
             return (v[v.size()/2]+v[(v.size()-1)/2])*.5;
         };
-        manifest["metrics"]={{"wall_s",seconds(started)},{"bytes",bytes},{"write_worker_s",write},
+        manifest["metrics"]={{"wall_s",seconds(started)+retrySeconds},{"bytes",bytes},{"write_worker_s",write},
             {"write_max_s",maxWrite},{"write_wait_s",wait},{"snapshot_gpu_s",transfer},
             {"write_median_s",median(writeTimes)},{"snapshot_median_s",median(transferTimes)},
             {"slowest_write_frame",slowestWrite},{"slowest_transfer_frame",slowestTransfer},
@@ -545,6 +625,21 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         manifest["state"]="complete";
         publish(manifestPath,manifest.dump(2),true);
         emit({{"status","complete"},{"metrics",manifest["metrics"]}});
+        return 0;
+    };
+    try {
+        while(auto needed=attempt()) {
+            // Caches are playback samples, not resumable solver checkpoints.
+            // Replay from the original state so motion and effects always match.
+            // All writers have joined and the old GPU allocation is now free.
+            check(!cancelled(),"Bake cancelled");
+            hw=Hardware{};
+            plan.retry(needed,hw,base);
+            stream["samples"].clear();
+            manifest["events"]["retries"]=plan.retries;
+            // Keep the previous preview readable until the first replacement
+            // frame publishes its own manifest.
+        }
         return 0;
     } catch(const std::exception& e) {
         manifest["state"]=cancelled()?"cancelled":"failed";
