@@ -49,6 +49,10 @@ def notices(viewer):
             data = text(third / name)
             result[Path(name).stem + ".txt"] = data[data.index("This software is available under 2 licenses"):data.rindex("*/")]
     credits = sorted(set(re.findall(r"SPDX-FileCopyrightText: (.*)", text(third / "nlohmann/json.hpp"))))
+    if not viewer:
+        result.update({"Alembic.txt": text(third / "alembic/LICENSE.txt"),
+                       "Alembic-third-party.txt": text(third / "alembic/THIRD-PARTY.txt"),
+                       "Imath.txt": text(third / "imath/LICENSE.md")})
     result["json.txt"] = "\n".join(credits) + "\n\n" + text(third / "nlohmann/LICENSE.MIT")
     return {"notices/" + name: data.encode() for name, data in result.items()}
 
@@ -91,6 +95,8 @@ def linked_libraries(path, role):
     expected = {"sim", "cudart_static", "libcmt", "libcpmt", "libucrt", "libvcruntime"}
     if role == "viewer":
         expected.update({"glfw3", "delayimp"})
+    elif role == "worker":
+        expected.update({"alembic", "imath-3_2"})
     if libraries != expected:
         raise ValueError(f"Review static libraries for {role}: {sorted(libraries ^ expected)} changed")
     return sorted(libraries)
@@ -207,7 +213,8 @@ def report(output, info):
                       "restored an earlier bake and saved during a second live run. "
                       "Checked the material list against the worker, changed and restored roles in a multi-selection, "
                       "verified event recording before and after baking, cancelled a job, changed "
-                      "the cache folder, previewed, baked and saved. Moved the project, reinstalled the same ZIP, "
+                      "the cache folder, previewed, baked and saved. Reimported Alembic grains and dust and "
+                      "checked the particle counts, positions, radii and velocities. Moved the project, reinstalled the same ZIP, "
                       "reopened eight sources and checked the worker version mismatch path. "
                       "Rendered the relocated project and the bundled pour on the CPU with the worker removed. "
                       "Removed the add-on and confirmed unchanged project and cache hashes.", ""])

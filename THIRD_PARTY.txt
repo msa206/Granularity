@@ -18,6 +18,14 @@ Windows application and Blender worker
   MIT and included third-party notices. See json.txt.
   https://github.com/nlohmann/json/blob/v3.11.3/LICENSE.MIT
 
+Blender worker
+
+  Alembic 1.8.13 (Ogawa), BSD 3-Clause. See Alembic.txt and Alembic-third-party.txt.
+  https://github.com/alembic/alembic/blob/1.8.13/LICENSE.txt
+
+  Imath 3.2.3, BSD 3-Clause. See Imath.txt.
+  https://github.com/AcademySoftwareFoundation/Imath/blob/v3.2.3/LICENSE.md
+
 Windows application
 
   GLFW 3.4, zlib/libpng license. See GLFW.txt and SDL-mappings.txt.

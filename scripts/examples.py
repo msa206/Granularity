@@ -48,7 +48,7 @@ def run(folder, kind):
              f"\n\nGranularity > Simulate to preview. Bake, then press F12 at frame {frame}.\n"
              f"About {estimate['particles']:,} particles over 48 frames.\n"
              f"GPU memory estimate    {estimate['device_estimate']/1e6:.0f} MB plus Blender overhead.\n"
-             f"Cache estimate         {estimate['bytes']/1e6:.1f} MB plus logs and events.\n\n"
+             f"Cache estimate         {estimate['disk_estimate']/1e6:.1f} MB.\n\n"
              "Granularity dedicates its original example assets to the public domain under CC0-1.0. "
              "You can edit, sell and share them without credit. The software is licensed separately.\n"
              "https://creativecommons.org/publicdomain/zero/1.0/\n")

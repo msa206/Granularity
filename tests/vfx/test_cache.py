@@ -11,6 +11,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender"))
 from granularity.cache import Take
+from granularity import post
 
 WORKER = Path(os.environ.get("GRANULARITY_WORKER", ROOT / "build/bin/sand-bake.exe"))
 
@@ -56,6 +57,50 @@ class CacheTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Take(copy)
 
+    def test_alembic_clipped_take(self):
+        # Includes changing counts and a final empty sample.
+        take = ROOT / "examples/crossing"
+        dest = self.root / "short clip"
+        result = post.convert(take, dest, "Alembic", worker=WORKER, start=2, end=5)
+        self.assertEqual((result["start"], result["end"], result["fps"]), (2, 5, [24, 1]))
+        self.assertEqual(json.loads((dest / "export.json").read_bytes()), result)
+        self.assertTrue((dest / "take.abc").read_bytes().startswith(b"Ogawa\xff"))
+        with self.assertRaisesRegex(ValueError, "within the take"):
+            post.convert(take, self.root / "invalid", "Alembic", worker=WORKER, start=0)
+        self.assertFalse((self.root / "invalid").exists())
+
+    def test_failed_alembic_preserves_destination(self):
+        copy = self.root / "source"
+        shutil.copytree(ROOT / "examples/crossing", copy)
+        dest = self.root / "previous.abc"
+        dest.write_bytes(b"previous export")
+        source = copy / "4.ssp"
+        source.write_bytes(source.read_bytes()[:-1])
+        take, name, frames = post.selection(copy, None, None, None)
+        with self.assertRaisesRegex(ValueError, "Wrong length"):
+            post.alembic(take, dest, frames, name, WORKER)
+        self.assertEqual(dest.read_bytes(), b"previous export")
+        with self.assertRaisesRegex(ValueError, "bundled worker"):
+            post.convert(copy, self.root / "retry", "Alembic", worker=self.root / "missing.exe")
+        self.assertEqual(set(self.root.iterdir()), {copy, dest})
+
+    def test_alembic_rejects_changed_mesh_size(self):
+        copy = self.root / "source"
+        shutil.copytree(ROOT / "examples/crossing", copy)
+        manifest = copy / "manifest.json"
+        meta = json.loads(manifest.read_bytes())
+        meta["objects"] = [dict(id=1, name="Ramp", role="collider")]
+        manifest.write_text(json.dumps(meta))
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        mesh = dict(id=1, role="collider", vertices=vertices, triangles=[[0, 1, 2]],
+                    poses=[dict(q=[0, 0, 0, 1], p=[0, 0, 0])],
+                    deformation=[vertices, vertices[:2]])
+        (copy / "job.json").write_text(json.dumps(dict(geometry=[mesh])))
+        dest = self.root / "export"
+        with self.assertRaisesRegex(ValueError, "Ramp at frame 2"):
+            post.convert(copy, dest, "Alembic", worker=WORKER)
+        self.assertFalse(dest.exists())
+
     def run_job(self, tag, **options):
         job = dict(version=1, preset=0, particles=5000, seed=7, start=-8, end=-2,
                    fps=[24,1], preroll=1, objects=True)
@@ -96,6 +141,26 @@ class CacheTests(unittest.TestCase):
         self.assertNotEqual(p.returncode,0)
         self.assertIn(b"Insufficient disk space",p.stderr)
         self.assertFalse((self.root/"impossible").exists())
+
+    def test_recording_disk_preflight(self):
+        # A single output frame with a long settle period. Only the
+        # recording estimate makes this too large for the test volume.
+        estimates = []
+        for enabled in (False, True):
+            cmd = self.run_job("recording", particles=100000, start=1, end=1,
+                               fps=[1, 1], preroll=100000, events=enabled)
+            estimates.append(json.loads(subprocess.check_output(cmd[:3] + ["--estimate"])))
+        off, on = estimates
+        self.assertEqual(off["event_estimate"], 0)
+        self.assertEqual(on["bytes"], off["bytes"])
+        self.assertGreater(on["event_estimate"], 0)
+        self.assertGreaterEqual(on["disk_estimate"], on["bytes"] + on["event_estimate"])
+        free = shutil.disk_usage(self.root).free
+        if off["disk_estimate"] < free < on["disk_estimate"]:
+            p = subprocess.run(cmd, capture_output=True, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(b"Insufficient disk space", p.stderr)
+            self.assertFalse((self.root / "recording").exists())
 
     def test_cancel(self):
         cmd = self.run_job("incomplete", particles=40000, end=500)

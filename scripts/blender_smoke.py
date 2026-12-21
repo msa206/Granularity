@@ -5,6 +5,7 @@ import sys
 import time
 import traceback
 import bpy
+import numpy as np
 
 base = Path(sys.argv[-1]).resolve()
 profile = base.parent
@@ -42,19 +43,74 @@ def check_roles(scene):
     assign(source, 'fill')
     assert ramp.sand_role == 'collider' and source.sand_material == '6'
     assign(source, 'collider')
+    assert not source.hide_render and source.display_type != 'WIRE'
     assign(ramp, 'fill')
     for obj in (source, ramp):
         assign(obj, roles[obj.sand_source])
     assert source.sand_material == '6'
+    assert source.hide_render and source.display_type == 'WIRE'
     assign(source, 'solid')
     assert source.sand_material == '2'
     assign(source, 'cloth')
     assert source.sand_material == '3'
     assign(source, 'none')
+    assert not source.hide_render and source.display_type != 'WIRE'
     assign(source, 'fill')
+    assert source.hide_render and source.display_type == 'WIRE'
     assert source.sand_material == '1' and ramp.sand_role == 'collider'
     assert all(obj.select_get() for obj in (source, ramp))
     print("SIDEBAR ROLES OK", flush=True)
+
+
+def check_alembic(scene, grains, effect):
+    """Use Blender's importer as an independent reader of both streams."""
+    s = scene.sand_sim
+    s.format = "Alembic"
+    s.percent = 20
+    for obj, limited in ((grains, True), (effect, False)):
+        bpy.context.view_layer.objects.active = obj
+        take = Take(ui.path(obj["sand_manifest"]))
+        s.limit = limited
+        scene.frame_start, scene.frame_end = 3, 12
+        clip = (3, 12) if limited else (take.start, take.end)
+        output = profile / ("Café 砂 " + obj["sand_stream"] + ".abc")
+        before = set(scene.objects)
+        current = scene.frame_current
+        if limited:
+            original = obj["sand_motion_version"]
+            obj["sand_motion_version"] = "different samples"
+            try:
+                bpy.ops.sand.export_alembic(filepath=str(output))
+            except RuntimeError as exc:
+                assert "Use Load Take" in str(exc)
+            else:
+                raise AssertionError("Accepted a replaced bake")
+            finally:
+                obj["sand_motion_version"] = original
+            assert not output.exists()
+        assert bpy.ops.sand.export_alembic(filepath=str(output)) == {'FINISHED'}
+        assert before == set(scene.objects) and scene.frame_current == current
+        assert bpy.ops.wm.alembic_import(filepath=str(output), as_background_job=False) == {'FINISHED'}
+        assert (scene.frame_start, scene.frame_end) == clip
+        imported = set(scene.objects)-before
+        cloud, = [o for o in imported if o.type == 'POINTCLOUD']
+        if limited:
+            assert len([o for o in imported if o.type == 'MESH']) == 2
+        for frame in range(clip[0], clip[1]+1):
+            scene.frame_set(frame)
+            data = cloud.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            a = take.read(frame)
+            assert len(data.points) == len(a)
+            if not len(a):
+                continue
+            for key in ("position", "velocity", "radius"):
+                expected = a[key]
+                if key != "radius":
+                    expected = expected[:, [0, 2, 1]] * [1, -1, 1]
+                actual = np.empty(expected.shape, np.float32)
+                data.attributes[key].data.foreach_get("value" if key == "radius" else "vector", actual.ravel())
+                np.testing.assert_allclose(actual, expected, atol=1e-5)
+    print("ALEMBIC ROUND TRIP OK", flush=True)
 
 
 def check():
@@ -70,7 +126,12 @@ def check():
                     region = next(r for r in area.regions if r.type == 'UI')
                     if region.width <= 1:
                         return .1
-                    region.active_panel_category = 'Granularity'
+                    if region.is_property_readonly("active_panel_category"):
+                        # Blender 5.2 locks tab selection. Draw the same panel as a popover.
+                        with bpy.context.temp_override(area=area, region=region):
+                            assert bpy.ops.wm.call_panel(name="SAND_PT_main") == {'FINISHED'}
+                    else:
+                        region.active_panel_category = 'Granularity'
                 area.tag_redraw()
                 state += 1
                 return .3
@@ -89,7 +150,22 @@ def check():
                 s = scene.sand_sim
                 assert s.sizing == "COUNT" and cube.display_type == "WIRE" and cube.hide_render
                 assert bpy.ops.sand.job(action="check") == {'FINISHED'}, s.status
+                assert "impacts" in s.estimate and s.estimate_inputs == ui.estimate_inputs(scene)
                 print("DEFAULT CUBE", s.estimate, flush=True)
+                s.target = 100
+                assert s.estimate_inputs != ui.estimate_inputs(scene)
+                assert sceneio.export(bpy.context, True)["radius"] <= .25
+                # A cloth-only scene has no count controls. Use evaluated vertices.
+                s.budget = 500
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=25, y_subdivisions=25, size=1)
+                cloth = bpy.context.active_object
+                bpy.ops.sand.assign(target=cube.name, role="none")
+                bpy.ops.sand.assign(target=cloth.name, role="cloth")
+                for preview in (True, False):
+                    assert sceneio.export(bpy.context, preview)["particles"] == len(cloth.data.vertices) > s.budget
+                bpy.data.objects.remove(cloth, do_unlink=True)
+                bpy.ops.sand.assign(target=cube.name, role="fill")
+                assert cube.hide_render and cube.display_type == 'WIRE'
                 # A second mesh supplied by the artist, outside the source.
                 cube.scale = (.15, .15, .25)
                 cube.location.z = .45
@@ -244,6 +320,16 @@ def check():
                 scene.frame_set(11)
                 bpy.context.preferences.filepaths.save_version = 0
                 bpy.ops.wm.save_as_mainfile(filepath=str(base / "Project.blend"))
+                s.effect = "dust"
+                s.threshold = 0
+                assert bpy.ops.sand.post(effects=True) == {'FINISHED'}
+                dust, = [o for o in scene.objects if o.get("sand_stream") == "dust"]
+                s.threshold = 100
+                assert bpy.ops.sand.post(effects=True) == {'CANCELLED'}
+                assert "Existing effects kept" in s.status
+                assert not dust.hide_render and not dust.hide_viewport
+                assert [o for o in scene.objects if o.get("sand_stream") == "dust"] == [dust]
+                check_alembic(scene, full, dust)
                 (base / "passed.txt").write_text(s.take, encoding="utf8")
                 print("BUTTONS OK", s.take, flush=True)
                 bpy.ops.wm.quit_blender()

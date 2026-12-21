@@ -10,8 +10,10 @@ import uuid
 import bpy
 from mathutils import Vector
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper
 from . import installation, live, playback, sceneio
 from .cache import Take, atomic_json
+from .effects import EmptyEffect
 
 # Keep the order of the stored enums. Existing .blend files use their numeric values.
 roles = [("none", "Unassigned", "Keep the mesh but leave it out of the simulation"),
@@ -106,6 +108,7 @@ class SandSettings(bpy.types.PropertyGroup):
     progress: FloatProperty(min=0, max=1, options={'SKIP_SAVE'})
     show_all: BoolProperty(name="Show all objects", options={'SKIP_SAVE'})
     estimate: StringProperty(options={'SKIP_SAVE'})
+    estimate_inputs: StringProperty(options={'SKIP_SAVE'})
     running: BoolProperty(options={'SKIP_SAVE'})
     cancel: BoolProperty(options={'SKIP_SAVE'})
     effect: EnumProperty(name="Effect", items=[(k,k.title(),"") for k in
@@ -208,7 +211,7 @@ class SAND_OT_assign(bpy.types.Operator):
         for obj in objects:
             if not obj or obj.type != "MESH" or "sand_manifest" in obj or not obj.is_editable:
                 continue
-            if self.role == "fill" and obj.sand_role == "none" and not obj.sand_source:
+            if self.role == "fill" and obj.sand_role != "fill" and not obj.sand_previous_display:
                 obj.sand_previous_display = obj.display_type
                 obj.sand_previous_hidden = obj.hide_render
                 obj.display_type, obj.hide_render = 'WIRE', True
@@ -319,6 +322,13 @@ class SAND_OT_play_full(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def estimate_inputs(scene):
+    s = scene.sand_sim
+    return repr((scene.frame_start, scene.frame_end, scene.render.fps, scene.render.fps_base,
+                 scene.unit_settings.scale_length, s.preroll, s.sizing, s.target, s.radius,
+                 s.budget, s.grid, s.events, s.impact_speed))
+
+
 class SAND_OT_job(bpy.types.Operator):
     bl_idname = "sand.job"
     bl_label = "Granularity Bake"
@@ -352,7 +362,12 @@ class SAND_OT_job(bpy.types.Operator):
         s = scene.sand_sim
         frames = scene.frame_end - scene.frame_start + 1
         self.layout.label(text=f"About {s.target:,} particles across {frames:,} frames")
-        self.layout.label(text=f"Allow ~{s.target * frames * 40 / 1e9:.2f} GB on disk, plus effects.")
+        if s.estimate and s.estimate_inputs == estimate_inputs(scene):
+            message(self.layout, s.estimate)
+        else:
+            self.layout.label(text=f"Motion alone needs about {s.target * frames * 40 / 1e9:.2f} GB")
+            if s.events:
+                self.layout.label(text="Use Check Setup to include recorded impacts.")
         if s.viewport == "SPHERES":
             self.layout.label(text="Points play faster than spheres.", icon='INFO')
 
@@ -385,8 +400,15 @@ class SAND_OT_job(bpy.types.Operator):
                     if info.returncode:
                         raise ValueError(installation.error(info.stderr))
                     values=json.loads(info.stdout)
-                    s.estimate=(f"{values['particles']:,} grains, {values['bytes']/1e6:.1f} MB, "
+                    s.estimate_inputs=estimate_inputs(context.scene)
+                    disk=values.get("disk_estimate", values["bytes"])
+                    s.estimate=(f"{values['particles']:,} grains, ~{disk/1e6:,.1f} MB disk, "
                                 f"~{values['device_estimate']/1e6:.0f} MB GPU")
+                    if s.events:
+                        if "event_estimate" in values:
+                            s.estimate+=f". Includes ~{values['event_estimate']/1e6:,.1f} MB for impacts. Actual size varies."
+                        else:
+                            s.estimate+=". Does not include recorded impacts."
                 self.report({'INFO'},s.status)
                 return {'FINISHED'}
             if not bpy.data.filepath and s.root == "//sand_takes":
@@ -438,6 +460,8 @@ class SAND_OT_job(bpy.types.Operator):
                     total=m['end']-m['start']+1
                     s.progress=len(frames)/max(1,total)
                     label = "Preview" if self.action == "preview" else "Baking"
+                    if m.get("events", {}).get("retries"):
+                        label = "Rebaking with effects"
                     s.status=f"{label} · {len(frames)} of {total} frames"
                     if self.action=="preview" and frames and m["state"]=="writing":
                         if self._preview is None:
@@ -482,6 +506,44 @@ class SAND_OT_job(bpy.types.Operator):
             self.report({'ERROR'},str(e))
             return {'CANCELLED'}
 
+class SAND_OT_export_alembic(bpy.types.Operator, ExportHelper):
+    bl_idname = "sand.export_alembic"
+    bl_label = "Export Alembic"
+    bl_description = "Export the selected bake or effect at full particle count"
+    filename_ext = ".abc"
+    filter_glob: StringProperty(default="*.abc", options={'HIDDEN'})
+
+    def execute(self, context):
+        from . import post
+        scene = context.scene
+        s = scene.sand_sim
+        wm = context.window_manager
+        try:
+            obj = context.active_object
+            selected = obj and "sand_manifest" in obj
+            stream = obj.get("sand_stream") if selected else None
+            take, name, frames = post.selection(path(target_manifest(context)), stream,
+                scene.frame_start if s.limit else None, scene.frame_end if s.limit else None)
+            if selected and (obj.get("sand_motion_version", take.motion_version) != take.motion_version or
+                             obj.get("sand_fingerprint") != take.meta.get("fingerprint")):
+                raise ValueError("The bake has changed. Use Load Take before exporting.")
+            dest = path(bpy.path.ensure_ext(self.filepath, self.filename_ext))
+            wm.progress_begin(0, len(frames))
+            try:
+                post.alembic(take, dest, frames, name, installation.executable(), wm.progress_update)
+            finally:
+                wm.progress_end()
+            s.status, s.notice = f"Exported {dest.name}", "CHECKMARK"
+            self.report({'INFO'}, s.status)
+            return {'FINISHED'}
+        except PermissionError:
+            self.report({'ERROR'}, "Choose a folder where you can save the Alembic file.")
+            return {'CANCELLED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
 class SAND_OT_post(bpy.types.Operator):
     bl_idname = "sand.post"
     bl_label = "Process selected take"
@@ -500,6 +562,11 @@ class SAND_OT_post(bpy.types.Operator):
                 try:
                     post.generate(file,dest,s.effect,s.amount,s.lifetime,s.threshold,s.effect_budget,s.seed,
                                   lambda f,n:wm.progress_update(f-t.start+1),size=s.size)
+                except EmptyEffect as exc:
+                    s.status = str(exc) + " Existing effects kept."
+                    s.notice = "INFO"
+                    self.report({'WARNING'}, s.status)
+                    return {'CANCELLED'}
                 finally:
                     wm.progress_end()
                 obj=playback.attach(context.scene,dest,clock=False,fraction=s.display)
@@ -660,7 +727,7 @@ def draw_simulation(layout, scene):
     body.prop(s, "preroll")
     body.operator("sand.job", text="Check Setup", icon='VIEWZOOM').action = "check"
     body.operator("sand.job", text="Bake Quick Preview", icon='SHADING_WIRE').action = "preview"
-    if s.estimate:
+    if s.estimate and s.estimate_inputs == estimate_inputs(scene):
         message(body, s.estimate)
         message(body, s.status)
     header, advanced = body.panel("granularity_advanced", default_closed=True)
@@ -739,7 +806,10 @@ def draw_export(layout, context):
         body.label(text="Beauty only, with timed births")
         body.prop(s, "shutter")
         body.prop(s, "observations")
-    body.operator("sand.post", text="Convert Take", icon='EXPORT')
+    if s.format == "Alembic":
+        body.operator("sand.export_alembic", text="Export Alembic…", icon='EXPORT')
+    else:
+        body.operator("sand.post", text="Convert Take", icon='EXPORT')
 
 
 def draw_running(layout, context, scene):
@@ -922,7 +992,7 @@ class SAND_PT_main(bpy.types.Panel):
 
 classes = (installation.SAND_Preferences, installation.SAND_OT_test, SandSettings, live.SAND_OT_live,
            SAND_OT_assign, SAND_OT_add_floor, SAND_OT_load, SAND_OT_cancel, SAND_OT_play_full, SAND_OT_job, SAND_OT_post,
-           SAND_MT_experimental, SAND_MT_material, SAND_PT_settings, SAND_PT_main)
+           SAND_OT_export_alembic, SAND_MT_experimental, SAND_MT_material, SAND_PT_settings, SAND_PT_main)
 
 
 def register():

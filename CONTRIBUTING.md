@@ -4,7 +4,7 @@
 
 ## Build on Windows
 
-Requires Windows x64, Visual Studio 2022 (Desktop development with C++ and Windows SDK), CMake 3.25+, Ninja, CUDA Toolkit 13.2 and the Vulkan SDK with glslc.
+Requires Windows x64, Visual Studio 2022 (Desktop development with C++ and Windows SDK), CMake 3.29+, Ninja, CUDA Toolkit 13.2 and the Vulkan SDK with glslc.
 
 ```powershell
 git submodule update --init --recursive

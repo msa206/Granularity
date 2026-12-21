@@ -35,9 +35,10 @@ struct Hardware {
         if (problem.empty()) problem = "Cannot identify the NVIDIA GPU. Update the graphics driver and restart.";
     }
 
+    static constexpr size_t reserve = 128ull << 20;
     void require(size_t bytes) const {
         if (!problem.empty()) throw std::runtime_error(problem);
-        if (bytes + (128ull << 20) >= available)
+        if (bytes + reserve >= available)
             throw std::runtime_error("Too little free GPU memory. Close other apps, use fewer particles or increase the grain radius.");
     }
 };

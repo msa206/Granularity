@@ -86,12 +86,16 @@ def count_radius(geometry, target, preview):
         return None  # Cloth alone uses one particle per vertex.
     if target <= fixed:
         raise ValueError(f"The cloth already uses {fixed:,} particles. Raise the target or simplify it.")
-    count = target - fixed
-    if preview:
-        count = max(1, count // 4)
     # A finite shape loses part of its outermost layer at the surface. Allow
     # roughly one fewer layer per axis, with a smaller correction for large fills.
-    radius = (volume / count) ** (1 / 3) * (1 - .8 / count ** (1 / 3))
+    def fit(count):
+        return (volume / count) ** (1 / 3) * (1 - .8 / count ** (1 / 3))
+
+    count = target - fixed
+    radius = fit(max(1, count // 4)) if preview else fit(count)
+    if preview and radius > .25:
+        # A small valid bake may already be near the largest supported grain.
+        radius = fit(count)
     if radius < .0001:
         raise ValueError("Too many particles for this shape. Lower the target or enlarge the source.")
     if radius > .25:
@@ -181,7 +185,13 @@ def export(context, preview=False):
                     entry["poses"].append(pose)
             if frame == start and s.sizing == "COUNT":
                 fitted = count_radius(job["geometry"], s.target, preview)
-                if fitted is not None:
+                if fitted is None:
+                    # Cloth has fixed topology. Never inherit a hidden size-mode limit.
+                    vertices = sum(len(o["vertices"]) for o in job["geometry"] if o["role"] == "cloth")
+                    if vertices > 4000000:
+                        raise ValueError("Cloth exceeds 4 million vertices. Simplify the mesh.")
+                    job["particles"] = vertices
+                else:
                     radius = fitted
                     # The worker cap is a guard, not the control for particle count.
                     job.update(radius=radius, voxel=fit_grid(job["geometry"], radius, s.grid),
