@@ -2,9 +2,9 @@
 from pathlib import Path
 import hashlib
 import json
-import os
 import struct
 import subprocess
+import tempfile
 
 import numpy as np
 
@@ -46,35 +46,58 @@ def usd(t, out, frames, name):
     stage.GetRootLayer().Save()
 
 
-def alembic(t, out, frames, name, worker):
-    helper=Path(worker).resolve().with_name("sand-abc.exe") if worker else None
-    if not helper or not helper.is_file():
-        raise ValueError("Alembic needs a separate developer build. Try USD instead.")
-    env=os.environ.copy()
-    if "HFS" in env:
-        env["PATH"]=str(Path(env["HFS"])/"bin")+os.pathsep+env["PATH"]
-    shapes=geometry(t)
-    with (out/"adapter.log").open("wb") as log, subprocess.Popen(
-            [helper,"take.abc",name],cwd=out,env=env,stdin=subprocess.PIPE,stderr=log,
-            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as p:
+def alembic(t, file, frames, name, worker, progress=None):
+    worker = Path(worker).resolve() if worker else Path(__file__).parent / "bin/sand-bake.exe"
+    if not worker.is_file():
+        raise ValueError("Alembic export needs the bundled worker. Reinstall Granularity or clear the worker override.")
+    shapes = geometry(t)
+    # A failed read, interrupted export or full disk must leave any previous
+    # archive intact. Stage beside the destination for a same-volume replace.
+    with tempfile.TemporaryDirectory(dir=file.parent) as tmp:
+        staged = Path(tmp) / "take.abc"
+        with tempfile.TemporaryFile(dir=tmp) as log, subprocess.Popen(
+                [worker, "--alembic", name], cwd=tmp, stdin=subprocess.PIPE, stderr=log,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            try:
+                with proc.stdin as pipe:
+                    pipe.write(struct.pack("<diII", t.fps, frames[0], len(frames), len(shapes)))
+                    for ref, vertices, faces, _ in shapes:
+                        pipe.write(struct.pack("<III", ref["id"], len(vertices), len(faces)))
+                        pipe.write(faces.tobytes())
+                    for i, f in enumerate(frames):
+                        a = t.read(f)
+                        pipe.write(struct.pack("<I", len(a)))
+                        for value in (a["position"], a["velocity"], a["id"].astype("<u8"),
+                                      a["radius"]*2, a["material"]):
+                            pipe.write(np.ascontiguousarray(value))
+                        for shape in shapes:
+                            vertices = mesh_points(shape, t, f, a)
+                            # The worker reads a fixed number of vertices per mesh.
+                            # Never let a damaged pose misalign all following frames.
+                            if vertices.shape != shape[1].shape or not np.isfinite(vertices).all():
+                                raise ValueError(f"Invalid mesh for {shape[0]['name']} at frame {f}")
+                            pipe.write(vertices)
+                        if progress:
+                            progress(i+1)
+            except BrokenPipeError:
+                pass  # Report the worker's error below.
+            if proc.wait() or not staged.is_file():
+                log.seek(0)
+                try:
+                    detail = json.loads(log.read())["message"]
+                except (ValueError, KeyError):
+                    detail = ""
+                if detail == "Unknown or incomplete argument":
+                    raise ValueError("Update Granularity or clear the worker override to export Alembic.")
+                raise RuntimeError(detail or "Alembic export failed. Check free space and try again.")
+        with staged.open("rb") as archive:
+            if archive.read(6) != b"Ogawa\xff":
+                raise ValueError("The Alembic archive is incomplete. Check available disk space.")
         try:
-            send=p.stdin.write
-            send(struct.pack("<diII",t.fps,frames[0],len(frames),len(shapes)))
-            for ref,vertices,faces,_ in shapes:
-                send(struct.pack("<III",ref["id"],len(vertices),len(faces)))
-                send(faces.tobytes())
-            for f in frames:
-                a=t.read(f)
-                send(struct.pack("<I",len(a)))
-                for value in (a["position"],a["velocity"],a["id"].astype("<u8"),
-                              a["radius"]*2,a["material"]):
-                    send(value.tobytes())
-                for shape in shapes:
-                    send(mesh_points(shape,t,f,a).tobytes())
-        finally:
-            p.stdin.close()
-        if p.wait()!=0:
-            raise RuntimeError(f"Alembic adapter failed. Check {out/'adapter.log'}")
+            staged.replace(file)
+        except PermissionError as exc:
+            raise ValueError(f"Cannot replace {file.name}. It may be open in Blender or read-only. "
+                             "Save under a different name.") from exc
 
 
 def volumes(t, out, frames, voxel):
@@ -165,8 +188,7 @@ def exr(scene,t,out,frames):
         scene.frame_set(frame,subframe=sub)
 
 
-def convert(path,dest,fmt,scene=None,worker=None,start=None,end=None,stream=None,voxel=.005,
-            shutter=.5,observations=4):
+def selection(path, stream, start, end):
     t=Take(path,stream)
     name=stream or next(iter(t.meta["streams"]))
     if not name.isascii() or not name.isidentifier():
@@ -174,6 +196,12 @@ def convert(path,dest,fmt,scene=None,worker=None,start=None,end=None,stream=None
     frames=range(t.start if start is None else start,(t.end if end is None else end)+1)
     if not frames or frames[0]<t.start or frames[-1]>t.end:
         raise ValueError("Select a range within the take")
+    return t, name, frames
+
+
+def convert(path,dest,fmt,scene=None,worker=None,start=None,end=None,stream=None,voxel=.005,
+            shutter=.5,observations=4):
+    t, name, frames = selection(path, stream, start, end)
     if fmt=="OpenVDB" and name not in ("dust","powder"):
         raise ValueError("Select the dust or powder playback object")
     out=Path(dest).resolve()
@@ -181,7 +209,13 @@ def convert(path,dest,fmt,scene=None,worker=None,start=None,end=None,stream=None
     if fmt=="USD":
         usd(t,out,frames,name)
     elif fmt=="Alembic":
-        alembic(t,out,frames,name,worker)
+        try:
+            alembic(t,out/"take.abc",frames,name,worker)
+        except Exception:
+            # The folder was created by this call. Allow retry at the same path.
+            if not any(out.iterdir()):
+                out.rmdir()
+            raise
     elif fmt=="OpenVDB":
         volumes(t,out,frames,voxel)
     elif fmt=="OpenEXR":

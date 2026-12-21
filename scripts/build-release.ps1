@@ -41,7 +41,7 @@ try {
     python -c "import sys,numpy; assert sys.version_info >= (3,10) and __debug__"
     if ($LASTEXITCODE) { throw "Use Python 3.10+ with NumPy and assertions enabled." }
     $submodules = git submodule status
-    if ($LASTEXITCODE -or ($submodules -match '^[+U-]')) { throw "Initialize both pinned submodules." }
+    if ($LASTEXITCODE -or ($submodules -match '^[+U-]')) { throw "Run git submodule update --init --recursive." }
     $build = "build\release-" + [guid]::NewGuid().ToString('N').Substring(0,10)
     Write-Host "Clean build at $build"
     python scripts/source_bundle.py $build $Version

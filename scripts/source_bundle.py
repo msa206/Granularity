@@ -38,6 +38,10 @@ def inputs(version):
     paths += tracked(ROOT, "src/*.cpp", "src/*.cu", "src/*.cuh", "src/*.h", "src/version.rc.in",
                      "shaders/*.glsl", "shaders/*.vert", "shaders/*.frag")
     paths += tracked(ROOT / "third_party/glfw", "CMakeLists.txt", "CMake", "include", "src", "LICENSE.md")
+    paths += tracked(ROOT / "third_party/imath", "LICENSE.md", "CMakeLists.txt",
+                     "cmake/cmake_uninstall.cmake.in", "config", "src/Imath")
+    paths += tracked(ROOT / "third_party/alembic", "LICENSE.txt", "THIRD-PARTY.txt", "CMakeLists.txt",
+                     "lib/CMakeLists.txt", "lib/Alembic", ":(exclude,glob)**/Tests/**")
     paths += tracked(ROOT / "third_party/imgui", "LICENSE.txt", "docs/FONTS.md", ":(top,glob)*.h",
                      "imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
                      "backends/imgui_impl_glfw.*", "backends/imgui_impl_vulkan.*")

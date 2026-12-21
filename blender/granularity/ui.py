@@ -10,6 +10,7 @@ import uuid
 import bpy
 from mathutils import Vector
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper
 from . import installation, live, playback, sceneio
 from .cache import Take, atomic_json
 from .effects import EmptyEffect
@@ -505,6 +506,44 @@ class SAND_OT_job(bpy.types.Operator):
             self.report({'ERROR'},str(e))
             return {'CANCELLED'}
 
+class SAND_OT_export_alembic(bpy.types.Operator, ExportHelper):
+    bl_idname = "sand.export_alembic"
+    bl_label = "Export Alembic"
+    bl_description = "Export the selected bake or effect at full particle count"
+    filename_ext = ".abc"
+    filter_glob: StringProperty(default="*.abc", options={'HIDDEN'})
+
+    def execute(self, context):
+        from . import post
+        scene = context.scene
+        s = scene.sand_sim
+        wm = context.window_manager
+        try:
+            obj = context.active_object
+            selected = obj and "sand_manifest" in obj
+            stream = obj.get("sand_stream") if selected else None
+            take, name, frames = post.selection(path(target_manifest(context)), stream,
+                scene.frame_start if s.limit else None, scene.frame_end if s.limit else None)
+            if selected and (obj.get("sand_motion_version", take.motion_version) != take.motion_version or
+                             obj.get("sand_fingerprint") != take.meta.get("fingerprint")):
+                raise ValueError("The bake has changed. Use Load Take before exporting.")
+            dest = path(bpy.path.ensure_ext(self.filepath, self.filename_ext))
+            wm.progress_begin(0, len(frames))
+            try:
+                post.alembic(take, dest, frames, name, installation.executable(), wm.progress_update)
+            finally:
+                wm.progress_end()
+            s.status, s.notice = f"Exported {dest.name}", "CHECKMARK"
+            self.report({'INFO'}, s.status)
+            return {'FINISHED'}
+        except PermissionError:
+            self.report({'ERROR'}, "Choose a folder where you can save the Alembic file.")
+            return {'CANCELLED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
 class SAND_OT_post(bpy.types.Operator):
     bl_idname = "sand.post"
     bl_label = "Process selected take"
@@ -767,7 +806,10 @@ def draw_export(layout, context):
         body.label(text="Beauty only, with timed births")
         body.prop(s, "shutter")
         body.prop(s, "observations")
-    body.operator("sand.post", text="Convert Take", icon='EXPORT')
+    if s.format == "Alembic":
+        body.operator("sand.export_alembic", text="Export Alembic…", icon='EXPORT')
+    else:
+        body.operator("sand.post", text="Convert Take", icon='EXPORT')
 
 
 def draw_running(layout, context, scene):
@@ -950,7 +992,7 @@ class SAND_PT_main(bpy.types.Panel):
 
 classes = (installation.SAND_Preferences, installation.SAND_OT_test, SandSettings, live.SAND_OT_live,
            SAND_OT_assign, SAND_OT_add_floor, SAND_OT_load, SAND_OT_cancel, SAND_OT_play_full, SAND_OT_job, SAND_OT_post,
-           SAND_MT_experimental, SAND_MT_material, SAND_PT_settings, SAND_PT_main)
+           SAND_OT_export_alembic, SAND_MT_experimental, SAND_MT_material, SAND_PT_settings, SAND_PT_main)
 
 
 def register():

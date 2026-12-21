@@ -16,7 +16,7 @@ class Distribution(unittest.TestCase):
     def test_link_map_requires_review_for_runtime_changes(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "worker.map"
-            names = ["sim", "cudart_static", "libcmt", "libcpmt", "libucrt", "libvcruntime"]
+            names = ["sim", "cudart_static", "libcmt", "libcpmt", "libucrt", "libvcruntime", "alembic", "imath-3_2"]
             data = "".join(f" 0001:00000010 symbol 0000000140001010 f {name.upper()}:file.obj\r\n"
                            for name in names)
             path.write_bytes((data + " symbol 0000000140001010 f worker.cpp.obj\r\n").encode())
@@ -63,6 +63,8 @@ class Distribution(unittest.TestCase):
                 self.assertIn(b"(1, 2, 3)", addon.read("granularity/__init__.py"))
                 self.assertIn(b"1.2.3-alpha.4", addon.read("granularity/version.py"))
                 self.assertNotIn("granularity/bin/sand-abc.exe", addon.namelist())
+                for name in ("Alembic", "Alembic-third-party", "Imath"):
+                    self.assertIn("granularity/notices/" + name + ".txt", addon.namelist())
                 self.assertFalse(any(p.endswith((".zip", ".dll")) for p in addon.namelist()))
             with ZipFile(base / release.PACKAGES[0]) as viewer:
                 self.assertEqual(["Granularity.exe"], [n for n in viewer.namelist() if n.endswith(".exe")])
@@ -94,11 +96,13 @@ class Distribution(unittest.TestCase):
                 paths = {m.name.removeprefix("Granularity/") for m in archive}
                 self.assertTrue({"LICENSE", "LICENSING.md", "BUILD.txt", "build.bat", "scripts/native.bat",
                                  "third_party/notices/Microsoft-STL-17.14.txt",
-                                 "CMakeLists.txt", "src/main.cpp", "src/sim.cu", "src/bake.cpp", "shaders/grain.vert",
+                                 "CMakeLists.txt", "src/main.cpp", "src/sim.cu", "src/bake.cpp", "src/alembic.cpp",
+                                 "third_party/alembic/lib/Alembic/AbcGeom/OPoints.cpp", "third_party/alembic/LICENSE.txt",
+                                 "third_party/imath/src/Imath/half.h", "third_party/imath/LICENSE.md", "shaders/grain.vert",
                                  "third_party/glfw/src/window.c", "third_party/imgui/imgui.cpp",
                                  "third_party/imgui/backends/imgui_impl_vulkan.cpp"} <= paths)
                 self.assertTrue(all(m.isfile() and not m.uname and not m.gname for m in archive))
-                self.assertFalse(any(p.startswith((".", "build/", "dist/")) or p.endswith((".exe", ".dll", ".blend"))
+                self.assertFalse(any(p.startswith((".", "build/", "dist/")) or p.endswith((".exe", ".dll", ".blend", ".abc"))
                                      for p in paths))
                 self.assertEqual({p.split("/")[1] for p in paths if p.startswith("blender/")}, {"granularity"})
                 self.assertFalse(paths & {"AGENTS.md", "PROJECT_STATUS.md", "ROADMAP.md", "ARCHITECTURE.md"})

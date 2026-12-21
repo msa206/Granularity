@@ -675,9 +675,16 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
     }
 }
 
+void writeAlembic(const std::string& name);
+
 int wmain(int argc,wchar_t** argv) try {
     setFatalQuiet(true);
     SetConsoleCtrlHandler(interrupt,TRUE);
+    if(argc==3 && std::wstring(argv[1])==L"--alembic") {
+        // Cache conversion is CPU-only, including when no GPU is available.
+        writeAlembic(fs::path(argv[2]).string());
+        return 0;
+    }
     if(argc==4 && std::wstring(argv[1])==L"--live")
         return live(argv[2],std::stoull(argv[3]));
     fs::path file,dir;

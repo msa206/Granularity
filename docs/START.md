@@ -42,6 +42,10 @@ Keep the exported `.blend` and `.pc2` animation files together with their origin
 
 Use **Playback → Play Full** to replay all baked particles.
 
+### Export Alembic
+
+Select a baked particle or effect object. Under **Granularity → Export**, choose **Alembic**, click **Export Alembic** and save the `.abc` file. Enable **Use scene frame range** to export a shorter clip. The file includes every particle even if you display fewer in the viewport.
+
 ### Materials
 
 Expand the source under **Objects** to choose a simulation material. To edit color, select the baked particles and open **Material Properties**.
