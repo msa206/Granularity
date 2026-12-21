@@ -42,16 +42,20 @@ def check_roles(scene):
     assign(source, 'fill')
     assert ramp.sand_role == 'collider' and source.sand_material == '6'
     assign(source, 'collider')
+    assert not source.hide_render and source.display_type != 'WIRE'
     assign(ramp, 'fill')
     for obj in (source, ramp):
         assign(obj, roles[obj.sand_source])
     assert source.sand_material == '6'
+    assert source.hide_render and source.display_type == 'WIRE'
     assign(source, 'solid')
     assert source.sand_material == '2'
     assign(source, 'cloth')
     assert source.sand_material == '3'
     assign(source, 'none')
+    assert not source.hide_render and source.display_type != 'WIRE'
     assign(source, 'fill')
+    assert source.hide_render and source.display_type == 'WIRE'
     assert source.sand_material == '1' and ramp.sand_role == 'collider'
     assert all(obj.select_get() for obj in (source, ramp))
     print("SIDEBAR ROLES OK", flush=True)
@@ -89,7 +93,22 @@ def check():
                 s = scene.sand_sim
                 assert s.sizing == "COUNT" and cube.display_type == "WIRE" and cube.hide_render
                 assert bpy.ops.sand.job(action="check") == {'FINISHED'}, s.status
+                assert "impacts" in s.estimate and s.estimate_inputs == ui.estimate_inputs(scene)
                 print("DEFAULT CUBE", s.estimate, flush=True)
+                s.target = 100
+                assert s.estimate_inputs != ui.estimate_inputs(scene)
+                assert sceneio.export(bpy.context, True)["radius"] <= .25
+                # A cloth-only scene has no count controls. Use evaluated vertices.
+                s.budget = 500
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=25, y_subdivisions=25, size=1)
+                cloth = bpy.context.active_object
+                bpy.ops.sand.assign(target=cube.name, role="none")
+                bpy.ops.sand.assign(target=cloth.name, role="cloth")
+                for preview in (True, False):
+                    assert sceneio.export(bpy.context, preview)["particles"] == len(cloth.data.vertices) > s.budget
+                bpy.data.objects.remove(cloth, do_unlink=True)
+                bpy.ops.sand.assign(target=cube.name, role="fill")
+                assert cube.hide_render and cube.display_type == 'WIRE'
                 # A second mesh supplied by the artist, outside the source.
                 cube.scale = (.15, .15, .25)
                 cube.location.z = .45
@@ -244,6 +263,15 @@ def check():
                 scene.frame_set(11)
                 bpy.context.preferences.filepaths.save_version = 0
                 bpy.ops.wm.save_as_mainfile(filepath=str(base / "Project.blend"))
+                s.effect = "dust"
+                s.threshold = 0
+                assert bpy.ops.sand.post(effects=True) == {'FINISHED'}
+                dust, = [o for o in scene.objects if o.get("sand_stream") == "dust"]
+                s.threshold = 100
+                assert bpy.ops.sand.post(effects=True) == {'CANCELLED'}
+                assert "Existing effects kept" in s.status
+                assert not dust.hide_render and not dust.hide_viewport
+                assert [o for o in scene.objects if o.get("sand_stream") == "dust"] == [dust]
                 (base / "passed.txt").write_text(s.take, encoding="utf8")
                 print("BUTTONS OK", s.take, flush=True)
                 bpy.ops.wm.quit_blender()

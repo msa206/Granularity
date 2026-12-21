@@ -8,47 +8,8 @@ import subprocess
 
 import numpy as np
 
-from .cache import Take, atomic_json
+from .cache import Take, atomic_json, geometry, mesh_points
 from .effects import generate
-
-
-def geometry(t):
-    path = t.root/"job.json"
-    if not path.exists():
-        return []
-    objects = {o["id"]:o for o in t.meta["objects"]}
-    shapes = []
-    for src in json.loads(path.read_text(encoding="utf8")).get("geometry",[]):
-        if src["role"] not in ("cloth","collider"):
-            continue
-        ref = objects[src["id"]]
-        vertices = np.asarray(src["vertices"],dtype="<f4")
-        faces = np.asarray(src["triangles"],dtype="<i4")
-        if (vertices.ndim != 2 or vertices.shape[1]!=3 or faces.ndim!=2 or faces.shape[1]!=3
-                or np.any(faces<0) or np.any(faces>=len(vertices))):
-            raise ValueError(f"Bad connectivity on {ref['name']}")
-        shapes.append((dict(ref,deformation=src.get("deformation")),vertices,faces,src.get("poses")))
-    return shapes
-
-
-def mesh_points(shape, t, frame, a):
-    ref, vertices, faces, poses = shape
-    if ref["role"]=="cloth":
-        first=ref["first_id"]
-        mask=(a["id"]>=first) & (a["id"]<first+ref["count"])
-        index=a["id"][mask]-first
-        if len(vertices)!=len(index) or not np.array_equal(np.sort(index),np.arange(len(vertices))):
-            raise ValueError(f"Incomplete cloth mapping on {ref['name']}")
-        result=np.empty_like(vertices)
-        result[index]=a["position"][mask]
-        return result
-    pose=poses[0 if len(poses)==1 else frame-t.start]
-    if ref["deformation"]:
-        vertices=np.asarray(ref["deformation"][frame-t.start])
-    q=np.asarray(pose["q"])
-    q=q/np.linalg.norm(q)
-    cross=np.cross(q[:3],vertices)
-    return np.ascontiguousarray(vertices+2*(q[3]*cross+np.cross(q[:3],cross))+pose["p"],np.float32)
 
 
 def usd(t, out, frames, name):

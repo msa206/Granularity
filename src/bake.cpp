@@ -423,16 +423,32 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         UINT64_MAX : intervals*perInterval*sizeof(SimEvent);
     const uint64_t loadBytes=sc.loadReferenceDensity>0 ?
         128ull*(1+sc.colliders.size()*((lastTick+sc.substeps-1)/sc.substeps)) : 0;
-    emit({{"status","estimate"},{"bytes",bytes},{"event_upper_bound",eventLimit},{"device_estimate",device},
+    // Estimate retained events, not the (potentially enormous) raw GPU limit.
+    // Budget one record per pair per 60 Hz interval. Fine grains share the
+    // same 3 cm bins. The actual number depends on motion and material.
+    const double scale=std::min(1.,job.input.value("radius",.03)/.03);
+    const double fraction=std::max(.05,scale*scale*scale);
+    const uint64_t eventBytes=std::min(eventLimit,
+        uint64_t(std::ceil(intervals*sc.pos.size()*.5*fraction))*sizeof(SimEvent));
+    auto jobText=job.input.dump(2);
+    const uint64_t metadata=jobText.size()+samples*512+16384;
+    const uint64_t disk=bytes+metadata+loadBytes+eventBytes;
+    emit({{"status","estimate"},{"bytes",bytes},{"disk_estimate",disk},{"event_estimate",eventBytes},
+          {"event_upper_bound",eventLimit},{"device_estimate",device},
           {"load_upper_bound",loadBytes},{"particles",sc.pos.size()},{"steps_per_second",60*sc.substeps}});
     if (estimate) return 0;
     check(!fs::exists(dir),"Take already exists. Choose a new directory");
     fs::create_directories(dir.parent_path());
-    check(fs::space(dir.parent_path()).available>bytes+loadBytes+1048576,"Insufficient disk space for this take. Shorten the frame range or choose a different output folder");
+    auto requireSpace=[&](uint64_t size) {
+        check(fs::space(dir.parent_path()).available>size+1048576,
+              "Insufficient disk space for this take. Shorten the frame range or choose a different output folder");
+    };
+    requireSpace(disk);
     Hardware hw;
     plan.fit(hw,base);
     check(fs::create_directory(dir),"Cannot reserve take directory");
-    publish(dir/"job.json",job.input.dump(2));
+    publish(dir/"job.json",jobText);
+    std::string{}.swap(jobText);
     Json manifest = {{"version",1},{"solver","Granularity " GRANULARITY_VERSION " " SAND_BUILD},{"fingerprint",digest(job.input)},
         {"state","writing"},{"start",job.start},{"end",job.end},{"preroll",job.preroll},{"seed",job.seed},
         {"axis","Y_UP"},{"units","m"},{"fps",{job.num,job.den}},{"time_origin","first_sample"},
@@ -490,6 +506,8 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         std::vector<SimEvent> batch;
         std::map<std::array<int,5>,SimEvent> bins;
         uint64_t overflow=0, peak=0;
+        uint64_t checkedBytes=eventBytes;
+        int frame=job.start;
         auto collect=[&](bool last) {
             const uint32_t lost=sim.readEvents(batch);
             if(lost && plan.automatic) {
@@ -511,15 +529,23 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
                 if(!prev.step || rank(e)>rank(prev))prev=e;
             }
             if(!last)return;
+            // Dense bursts can exceed the allowance. Keep space for the
+            // remaining motion without querying the filesystem every step.
+            const uint64_t nextBytes=(recorded+bins.size())*sizeof(SimEvent);
+            if(nextBytes>checkedBytes) {
+                const uint64_t remaining=uint64_t(job.end+1-frame)*(bytes/samples);
+                const uint64_t chunk=std::max<uint64_t>(8ull<<20,bins.size()*sizeof(SimEvent));
+                requireSpace(remaining+chunk);
+                checkedBytes=recorded*sizeof(SimEvent)+chunk;
+            }
             for(const auto& [key,event]:bins) {
                 events.write((const char*)&event,sizeof event);
                 eventCRC=crc32(eventCRC,&event,sizeof event);
             }
             recorded+=bins.size();
             bins.clear();
-            check(bool(events),"Event stream write failed");
+            check(bool(events),"Could not save recorded effects. Check free disk space and folder permissions.");
         };
-        int frame=job.start;
         std::vector<ParticleSample> previous;
         auto sample=[&](int64_t step) {
             if (frame>job.end) return;

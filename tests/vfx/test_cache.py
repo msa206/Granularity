@@ -97,6 +97,26 @@ class CacheTests(unittest.TestCase):
         self.assertIn(b"Insufficient disk space",p.stderr)
         self.assertFalse((self.root/"impossible").exists())
 
+    def test_recording_disk_preflight(self):
+        # A single output frame with a long settle period. Only the
+        # recording estimate makes this too large for the test volume.
+        estimates = []
+        for enabled in (False, True):
+            cmd = self.run_job("recording", particles=100000, start=1, end=1,
+                               fps=[1, 1], preroll=100000, events=enabled)
+            estimates.append(json.loads(subprocess.check_output(cmd[:3] + ["--estimate"])))
+        off, on = estimates
+        self.assertEqual(off["event_estimate"], 0)
+        self.assertEqual(on["bytes"], off["bytes"])
+        self.assertGreater(on["event_estimate"], 0)
+        self.assertGreaterEqual(on["disk_estimate"], on["bytes"] + on["event_estimate"])
+        free = shutil.disk_usage(self.root).free
+        if off["disk_estimate"] < free < on["disk_estimate"]:
+            p = subprocess.run(cmd, capture_output=True, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(b"Insufficient disk space", p.stderr)
+            self.assertFalse((self.root / "recording").exists())
+
     def test_cancel(self):
         cmd = self.run_job("incomplete", particles=40000, end=500)
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
