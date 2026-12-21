@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 bl_info = {
-    "name": "Granularity", "author": "Granularity", "version": (0, 2, 0),
+    "name": "Granularity", "author": "Granularity", "version": (0, 2, 1),
     "blender": (4, 5, 0), "location": "View3D > Sidebar > Granularity",
     "description": "Bake, seek and shade local particle takes", "category": "Physics"
 }

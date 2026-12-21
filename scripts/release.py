@@ -270,8 +270,9 @@ def main():
     (output / "SHA256SUMS.txt").write_text("".join(
         f"{item['sha256']}  {name}\n" for name, item in info["packages"].items()), encoding="ascii")
     shutil.copyfile(ROOT / "THIRD_PARTY.txt", output / "THIRD_PARTY.txt")
+    latest = text(ROOT / "CHANGELOG.md").split("\n# Granularity ", 1)[0]
     (output / "RELEASE-NOTES.md").write_text(
-        "# Granularity " + version + "\n\n" + text(ROOT / "CHANGELOG.md").split("\n", 1)[1].lstrip(),
+        "# Granularity " + version + "\n\n" + latest.split("\n", 1)[1].strip() + "\n",
         encoding="utf8")
     report(output, info)
     target = ROOT / "dist" / version
