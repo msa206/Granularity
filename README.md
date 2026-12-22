@@ -22,7 +22,7 @@ Extract the ZIP and double-click **Granularity.exe**. Press **2** and left-drag 
 
 ## Try the standalone app
 
-To try the banner simulation, choose **Scene → Wall shatter** and pause with **Space**. Ctrl-click **Grains**, enter **1200000** and press **Enter**. Set **World → Gravity** to **4.8** and press **Space** to play.
+To try the banner simulation, choose **Scene → Wall shatter** and pause with **Space**. Click **Grains**, enter **1.2M** and press **Enter**. Set **World → Gravity** to **4.8** and press **Space** to play.
 
 ![Granularity running Cloth catches sand, one of six built-in scenes](docs/images/windows.png)
 
@@ -31,7 +31,7 @@ To try the banner simulation, choose **Scene → Wall shatter** and pause with *
 | Grab, push a ball or pour | **1**, **2** or **3**, then left-drag |
 | Orbit, pan or zoom | Right-drag, middle-drag or scroll |
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
-| Choose a particle count | **Ctrl+click Grains**, enter a number and press **Enter** |
+| Choose a particle count | Click **Grains**, type a number such as **300k** or **1.5M** and press **Enter** |
 
 ### From your model to a Blender render
 

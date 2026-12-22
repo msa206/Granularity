@@ -8,7 +8,9 @@
 - Press **3** and hold the left mouse button to pour. Scroll to change the height.
 - Press **Space** to pause or resume, **R** to reset. [More controls](../README.md#try-the-standalone-app)
 
-In a built-in scene, Ctrl-click **Grains**, enter a particle count and press **Enter** to restart.
+In a built-in scene, click **Grains**, type a particle count such as **300k** or **1.5M** and press **Enter** to restart. The arrow beside it lists common counts.
+
+Large scenes play in slow motion so the view stays smooth. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
 
 ### Make a custom particle scene
 
@@ -49,6 +51,10 @@ Select a baked particle or effect object. Under **Granularity → Export**, choo
 ### Materials
 
 Expand the source under **Objects** to choose a simulation material. To edit color, select the baked particles and open **Material Properties**.
+
+Dry sand is **Realistic** by default. Choose **Faster** next to **Dry sand** for slightly softer sand with half the physics steps. In Blender it's under **Simulation**.
+
+Grains roll as well as slide. In the simulator's material settings, **Rolling resistance** controls how easily they roll. Higher values make steeper piles, and 0 makes grains roll like smooth beads. Grains inside solids and mud don't roll by themselves.
 
 ### Examples
 

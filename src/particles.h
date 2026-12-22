@@ -26,6 +26,7 @@ struct ParticleSetup {
     std::vector<ParticleObject> objects;
     float diameter = 14;                      // millimeters
     int limit = 500000;
+    bool fasterSand = false;                  // see PresetMaterial::fasterSteps
     float radius() const { return diameter * .0005f; }
 };
 
@@ -52,7 +53,8 @@ struct ParticleRun {
     bool emitting = true;
 
     void rewind();
-    void advance(Sim& sim, const SimParams& params, int steps, int substeps);
+    // With `live`, leaves the last part to Sim::work()
+    void advance(Sim& sim, const SimParams& params, int steps, int substeps, bool live = false);
 };
 
 ParticleRun prepareParticles(const ParticleSetup& setup);

@@ -145,6 +145,8 @@ def export(context, preview=False):
                solver={"gravity": s.gravity}, objects=True, geometry=[], preview=preview)
     if s.deep_contacts:
         job["solver"]["deep_contacts"] = True
+    if s.dry_sand == "FASTER":
+        job["solver"]["faster_sand"] = True
     if s.reproducible:
         job["solver"]["reproducible"] = True
     saved = scene.frame_current, scene.frame_subframe

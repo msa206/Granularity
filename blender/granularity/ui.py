@@ -92,6 +92,9 @@ class SandSettings(bpy.types.PropertyGroup):
     gravity: FloatProperty(name="Gravity (m/s²)", default=9.81, min=0, max=100)
     preroll: IntProperty(name="Settle first (frames)", default=24, min=0, max=100000,
         description="Use zero to see the full drop. Raise this to start with a more settled pile")
+    dry_sand: EnumProperty(name="Dry sand", default="REALISTIC", items=[
+        ("REALISTIC", "Realistic", "Sand barely squashes or bounces when it lands"),
+        ("FASTER", "Faster", "Slightly softer sand that needs about half the physics steps")])
     deep_contacts: BoolProperty(name="Deep contact correction *", default=False,
         description="Experimental position correction for deep overlaps. Slower and may change breakage")
     reproducible: BoolProperty(name="Repeatable GPU order", default=False,
@@ -497,6 +500,10 @@ class SAND_OT_job(bpy.types.Operator):
             show_primary(self.scene,obj)
             s.take=stored(manifest)
             s.status="Preview ready" if self.action == "preview" else "Bake ready"
+            warning = json.loads(Path(manifest).read_text(encoding="utf8")).get("warning")
+            if warning:
+                s.status = warning
+                self.report({'WARNING'}, warning)
             if self.play and self.action == "final" and context.scene == self.scene:
                 bpy.ops.sand.play_full()
             return {'FINISHED'}
@@ -725,6 +732,8 @@ def draw_simulation(layout, scene):
     row.prop(scene, "frame_start", text="Start")
     row.prop(scene, "frame_end", text="End")
     body.prop(s, "preroll")
+    if any(o.sand_role == "fill" and o.sand_material == "1" for o in scene.objects):
+        body.prop(s, "dry_sand")
     body.operator("sand.job", text="Check Setup", icon='VIEWZOOM').action = "check"
     body.operator("sand.job", text="Bake Quick Preview", icon='SHADING_WIRE').action = "preview"
     if s.estimate and s.estimate_inputs == estimate_inputs(scene):

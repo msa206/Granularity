@@ -12,7 +12,8 @@ Controls
   Ctrl+S        Save a .gran project
   Ctrl+O        Open a project
 
-In a built-in scene, Ctrl-click Grains, enter a count and press Enter.
+In a built-in scene, click Grains, type a count such as 300k or 1.5M
+and press Enter. The arrow beside it lists common counts.
 
 Custom scene
   Drag in an OBJ or STL and choose Collider. Click + Emitter, place it

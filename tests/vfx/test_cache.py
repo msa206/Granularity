@@ -116,7 +116,7 @@ class CacheTests(unittest.TestCase):
             cmd = self.run_job(tag, fps=[n,d])
             subprocess.run(cmd, check=True, capture_output=True)
             t = Take(self.root/tag)
-            self.assertEqual(t.meta["steps_per_second"], 720)
+            self.assertEqual(t.meta["steps_per_second"], 5760)
             for i,sample in t.samples.items():
                 self.assertAlmostEqual(sample["time"], (i+8)*d/n)
                 a = t.read(i, True)

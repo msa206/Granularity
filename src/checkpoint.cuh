@@ -16,11 +16,12 @@ void transferRange(StateIO& io, Buf<T>& buffer, std::vector<T>& values, size_t a
     io.bytes(values.data(),count*sizeof(T));
 }
 
-// Save occupied neighbors and only their initialized friction history.
+// Save occupied neighbors and only their initialized friction and rolling history.
 // Unoccupied GPU slots contain scratch data and must never be written.
 void contactRows(StateIO& io, uint32_t total, uint32_t cap, uint32_t base, uint32_t count,
-                 Buf<uint32_t>& used, Buf<uint32_t>& known, Buf<uint32_t>& list, Buf<uint32_t>& hist) {
-    std::vector<uint32_t> slots(count), touching(count), indices(count), slips(count), packed(count*2);
+                 Buf<uint32_t>& used, Buf<uint32_t>& known, Buf<uint32_t>& list, Buf<uint32_t>& hist,
+                 Buf<uint32_t>& roll, const std::vector<bool>& spins) {
+    std::vector<uint32_t> slots(count), touching(count), indices(count), slips(count), rolls(count), packed(count*3);
     transferRange(io,used,slots,base);
     transferRange(io,known,touching,base);
     uint32_t mask=0;
@@ -34,12 +35,16 @@ void contactRows(StateIO& io, uint32_t total, uint32_t cap, uint32_t base, uint3
         if (!io.reading) {
             downloadRange(list,indices.data(),at,count);
             downloadRange(hist,slips.data(),at,count);
+            if (roll.p) downloadRange(roll,rolls.data(),at,count);
         }
         const uint32_t bit=1u<<row;
         size_t size=0;
         for (uint32_t i=0;i<count;++i) if (slots[i]&bit) {
             packed[size++]=indices[i];
-            if (touching[i]&bit) packed[size++]=slips[i];
+            if (!(touching[i]&bit)) continue;
+            packed[size++]=slips[i];
+            // Pairs inside a solid never had one
+            packed[size++]=spins[base+i] || spins[indices[i]] ? rolls[i] : 0;
         }
         io.bytes(packed.data(),size*sizeof(uint32_t));
         if (io.reading) {
@@ -47,10 +52,11 @@ void contactRows(StateIO& io, uint32_t total, uint32_t cap, uint32_t base, uint3
             for (uint32_t i=0;i<count;++i) if (slots[i]&bit) {
                 indices[i]=packed[size++];
                 StateIO::require(indices[i]<total && indices[i]!=base+i);
-                if (touching[i]&bit) slips[i]=packed[size++];
+                if (touching[i]&bit) { slips[i]=packed[size++]; rolls[i]=packed[size++]; }
             }
             list.upload(indices.data(),count,at);
             hist.upload(slips.data(),count,at);
+            if (roll.p) roll.upload(rolls.data(),count,at);
         }
     }
     if (io.reading) {
@@ -64,6 +70,7 @@ void Sim::checkpoint(StateIO& io) {
     auto& m=*d;
     if (m.models || m.events.p || m.impulses.p)
         throw std::runtime_error("Only standalone simulations can be saved as projects.");
+    m.slice.settle(m.stream);
     m.flushRows();
     finish();
     // Keep the original scene intact for Reset, including any unbroken bonds.
@@ -95,16 +102,36 @@ void Sim::checkpoint(StateIO& io) {
     io.range(m.last.stickyLinks,0u,count*(kMaxNear/2));
     constexpr uint32_t chunk=131072;
     uint32_t awake=0,broken=0;
+    std::vector<bool> spins(count,true);
+    if (io.reading) {
+        m.anySpin=false;
+        m.last.minX=m.last.maxX=m.last.minZ=m.last.maxZ=0;
+    } else for (uint32_t base=0;base<count;base+=chunk) {
+        std::vector<float4> pos(std::min(chunk,count-base));
+        downloadRange(m.pos[m.cur],pos.data(),base,pos.size());
+        for (size_t i=0;i<pos.size();++i) {
+            uint32_t w;
+            memcpy(&w,&pos[i].w,sizeof w);
+            spins[base+i]=!(w&kNoSpin);
+        }
+    }
     for (uint32_t base=0;base<count;base+=chunk) {
         const uint32_t n=std::min(chunk,count-base);
         std::vector<float4> pos(n);
-        std::vector<uint64_t> move(n);
+        std::vector<uint64_t> move(n),spin(n);
         std::vector<uint32_t> phase(n);
         std::vector<uint8_t> calm(n);
         std::vector<float> pressure(n);
         std::vector<uint2> ids(m.identity.p?n:0);
         transferRange(io,m.pos[m.cur],pos,base);
         transferRange(io,m.move[m.cur],move,base);
+        if (!io.reading && m.spin[0].p) downloadRange(m.spin[m.cur],spin.data(),base,n);
+        for (uint32_t i=0;i<n;++i) {
+            uint32_t w;
+            memcpy(&w,&pos[i].w,sizeof w);
+            if (w&kSpinless) spin[i]=0;
+        }
+        io.bytes(spin.data(),n*sizeof(uint64_t));
         transferRange(io,m.phase,phase,base);
         transferRange(io,m.calm,calm,base);
         transferRange(io,m.pressure,pressure,base);
@@ -118,14 +145,24 @@ void Sim::checkpoint(StateIO& io) {
                                  (w&255) && materialOf(w)==(phase[i]&255) && std::isfinite(pressure[i]));
                 if (m.identity.p) StateIO::require(ids[i].x && ids[i].x<=count);
                 w&=~kGrabbed;  // a mouse drag ends when the project is closed
-                memcpy(&p.w,&w,sizeof w);
                 if (materialOf(w)) m.sandOnly=false;
+                m.last.minX=std::min(m.last.minX,p.x);
+                m.last.maxX=std::max(m.last.maxX,p.x);
+                m.last.minZ=std::min(m.last.minZ,p.z);
+                m.last.maxZ=std::max(m.last.maxZ,p.z);
+                if (!(w&kNoSpin)) {
+                    // Sand poured on a wall, saved where there was room for its spin
+                    m.allowSpin();
+                    if (m.spin[0].p) m.anySpin=true; else w|=kNoSpin;
+                }
+                memcpy(&p.w,&w,sizeof w);
                 if (!(w&kAsleep)) ++awake;
             }
             for (int k=0;k<2;++k) {
                 m.pos[k].upload(pos.data(),n,base);
                 m.move[k].upload(move.data(),n,base);
             }
+            if (m.spin[0].p) m.spin[m.cur].upload(spin.data(),n,base);
             m.phase.upload(phase.data(),n,base);
             m.calm.upload(calm.data(),n,base);
             m.pressure.upload(pressure.data(),n,base);
@@ -134,7 +171,7 @@ void Sim::checkpoint(StateIO& io) {
             // Recheck all potentially sleeping neighbors on the first rebuild.
             CK(cudaMemset(m.flag.p+base,1,n));
         }
-        contactRows(io,count,m.cap,base,n,m.used,m.known,m.list,m.hist);
+        contactRows(io,count,m.cap,base,n,m.used,m.known,m.list,m.hist,m.roll,spins);
     }
 
     // Explicit links follow the sorted particles. Rest lengths and materials
@@ -193,6 +230,7 @@ void Sim::checkpoint(StateIO& io) {
         m.last.brokenLinks=broken;
         m.broken.upload(&broken,1);
         ++m.revision;
+        ++m.starts;
         // Rebuild transient spatial indices from the restored state.
         m.clearLinkPasses();
         m.disturb();

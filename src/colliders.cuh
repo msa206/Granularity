@@ -1,13 +1,16 @@
 // Collision queries for rigid, prescribed surfaces. Samples are in local
 // meters. Pose 0 is the initial instant, pose n+1 ends substep n.
 HD float3 xyz(Vec3 x) { return f3(x.x,x.y,x.z); }
-HD float3 cross3(float3 a, float3 b) {
-    return f3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x);
-}
 HD float3 rotate(Vec4 q, float3 x, bool inverse=false) {
     const float3 axis = f3(q.x,q.y,q.z);
     const float3 t = cross3(axis,x)*2.f;
     return x + t*(inverse ? -q.w : q.w) + cross3(axis,t);
+}
+// Rotation vector from one orientation to the next, for the small angle of one substep.
+HD float3 turned(Vec4 from, Vec4 to) {
+    const float3 a = f3(from.x,from.y,from.z), b = f3(to.x,to.y,to.z);
+    const float w = from.w*to.w + dot(a,b);
+    return (exact(b,from.w) - exact(a,to.w) - cross3(b,a)) * (w<0 ? -2.f : 2.f);
 }
 // A stationary horizontal quad can use the fast sand and free-flight
 // kernels. Only fold the last collider, preserving the projection order.
@@ -42,8 +45,9 @@ static FloorPlane floorPlane(const Collider& g,float radius) {
 }
 
 template<bool effects>
-DEV void floorContact(const P& p,uint32_t i,uint32_t wi,float3 start,float r,float3& go) {
+DEV void floorContact(const P& p,uint32_t i,uint32_t wi,float3 start,float r,Motion& m) {
     const FloorPlane& f=p.plane;
+    const float3 go=m.move;
     float3 x=start+go;
     float side=start.y>=f.y?1.f:-1.f;
     float depth=r-side*(x.y-f.y);
@@ -61,7 +65,7 @@ DEV void floorContact(const P& p,uint32_t i,uint32_t wi,float3 start,float r,flo
         if(p.fx.events && -vn*p.invDt>=p.fx.threshold)
             record(p,SurfaceImpact,i,f.object,materialOf(wi),x-n*r,n,-vn*p.invDt,length(go-n*vn)*p.invDt,0);
     }
-    wall(go,f3(0,0,0),n,depth,f.friction);
+    wall(m,f3(0,0,0),f3(0,0,0),n,depth,f.friction);
 }
 
 DEV bool inGrid(const GridG& g, Pose pose, float3 point, float margin) {
@@ -188,9 +192,10 @@ __device__ __noinline__ bool triangleContact(const GridG& g,float3 x,float radiu
     return true;
 }
 
-DEV void surfaces(const P& p, uint32_t i, uint32_t wi, float3 pi, float ri, float3& go) {
+DEV void surfaces(const P& p, uint32_t i, uint32_t wi, float3 pi, float ri, Motion& m) {
     for(uint32_t j=0;j<p.fx.count;++j) {
         const GridG& g=p.fx.grids[j];
+        const float3 go=m.move;
         const Pose next=g.motion[min(p.seed+1,g.last)];
         if(!inGrid(g,next,pi+go,0)) continue;
         float3 x=rotate(next.rotation,pi+go-xyz(next.center),true);
@@ -221,8 +226,7 @@ DEV void surfaces(const P& p, uint32_t i, uint32_t wi, float3 pi, float ri, floa
         if (p.fx.events && -vn*p.invDt >= p.fx.threshold)
             record(p,SurfaceImpact,i,g.object,materialOf(wi),pi+go-normal*ri,normal,
                    -vn*p.invDt,length(rel-normal*vn)*p.invDt,0);
-        const float3 prior=go;
-        wall(go,carry,normal,depth,g.friction);
+        wall(m,carry,turned(prev.rotation,next.rotation)*ri,normal,depth,g.friction);
         if(g.impulse && p.seed<g.last) {
             // Equal and opposite reaction from this one projection only.
             // The prescribed collider never reads this accumulator.
@@ -231,9 +235,9 @@ DEV void surfaces(const P& p, uint32_t i, uint32_t wi, float3 pi, float ri, floa
             const double mass=4.188790204786391 * g.referenceDensity * p.mat[materialOf(wi)].density
                               * massRadius * massRadius * massRadius;
             const double factor=mass*p.invDt;
-            atomicAdd(&g.impulse->x,factor*(prior.x-go.x));
-            atomicAdd(&g.impulse->y,factor*(prior.y-go.y));
-            atomicAdd(&g.impulse->z,factor*(prior.z-go.z));
+            atomicAdd(&g.impulse->x,factor*(go.x-m.move.x));
+            atomicAdd(&g.impulse->y,factor*(go.y-m.move.y));
+            atomicAdd(&g.impulse->z,factor*(go.z-m.move.z));
         }
     }
 }

@@ -1,4 +1,5 @@
 #include "project.h"
+#include "cancel.h"
 #define NOMINMAX
 #include <windows.h>
 #include <io.h>
@@ -11,7 +12,7 @@
 
 namespace {
 constexpr char signature[]="Granularity";
-constexpr uint32_t version=1;
+constexpr uint32_t version=4;
 constexpr char invalid[]="This project is incomplete or damaged. Try another copy.";
 constexpr char writeError[]="Couldn't save the project. Check free space and choose a writable folder.";
 
@@ -82,6 +83,7 @@ ProjectFile::ProjectFile(const std::filesystem::path& path,Mode mode)
             size_t n=std::min<uint64_t>(left,buffer.size());
             if (fread(buffer.data(),1,n,file)!=n) throw std::runtime_error(invalid);
             check=checksum(check,buffer.data(),n);
+            stopIfCancelled();
             left-=n;
         }
         if (fread(&saved,sizeof saved,1,file)!=1 || saved!=check || _fseeki64(file,0,SEEK_SET))
@@ -98,6 +100,7 @@ ProjectFile::~ProjectFile() {
 void ProjectFile::bytes(void* data,size_t size) {
     if (!size) return;
     require(file && size<=UINT32_MAX);
+    stopIfCancelled();
     if (reading) {
         if (size>remaining || fread(data,1,size,file)!=size) throw std::runtime_error(invalid);
         remaining-=size;
@@ -184,7 +187,8 @@ void ProjectFile::settings(ProjectSettings& p) {
         mesh(o);
     }
     range(p.speed,.05f,2.f);
-    range(p.substeps,6,64);
+    range(p.substeps,6,kMaxSubsteps);
+    field(p.fasterSand);
     range(p.usedMask,0u,255u);
     range(p.params.gravity,-5.f,25.f);
     range(p.params.wallFriction,0.f,1.5f);
@@ -193,12 +197,14 @@ void ProjectFile::settings(ProjectSettings& p) {
     for (auto& mat:p.params.mat) {
         for (float& c:mat.color) range(c,0.f,1.f);
         range(mat.friction,0.f,1.5f);
+        range(mat.rolling,0.f,1.5f);
         range(mat.density,.1f,10.f);
         range(mat.linkStiffness,1e3f,1e9f);
         range(mat.linkDamping,0.f,.95f);
         range(mat.linkBreak,0.f,1.f);
         range(mat.stick,0.f,1.f);
         range(mat.stickBreak,.005f,.5f);
+        range(mat.contactSpeed,.01f,100.f);
     }
     position(*this,p.cam.target,1e5f);
     range(p.cam.yaw,-1e8f,1e8f);

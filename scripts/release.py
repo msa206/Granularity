@@ -111,7 +111,7 @@ def audit(build, version):
         deps = re.findall(r"(?im)^\s*([\w.-]+\.dll)\s*$", text(build / (role + "-imports.txt")).lower())
         allowed = {"kernel32.dll", "user32.dll"}
         if role == "viewer":
-            allowed.update(["vulkan-1.dll", "shell32.dll", "imm32.dll", "gdi32.dll", "comdlg32.dll"])
+            allowed.update(["vulkan-1.dll", "shell32.dll", "imm32.dll", "gdi32.dll", "comdlg32.dll", "comctl32.dll"])
         else:
             allowed.add("bcrypt.dll")
         if not deps or set(deps) - allowed:

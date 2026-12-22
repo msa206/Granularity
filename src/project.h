@@ -20,7 +20,8 @@ struct ProjectSettings {
     bool custom=false, editing=false;
     ParticleEditor editor;
     SimParams params;
-    int substeps=12;
+    int substeps=96;
+    bool fasterSand=false;
     float speed=1;
     uint32_t usedMask=0;
     Camera cam;

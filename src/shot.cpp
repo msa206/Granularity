@@ -1,8 +1,11 @@
 #include "shot.h"
+#include "cancel.h"
 #include "constitutive.h"
 #include <algorithm>
 #include <bit>
+#include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <set>
 #include <random>
@@ -10,13 +13,12 @@
 #include <stdexcept>
 #include <unordered_map>
 
-static float referenceRadius(Model m) { return m==Model::Slime ? .005f : .01f; }
 // Keep a roughly 40 mm anti-folding span as the lattice is refined.
 static int foamSpan(float radius) { return radius<=.0025f ? 8 : radius<=.005f ? 4 : 2; }
 
 Json describe(const PresetMaterial& m) {
     Json info={{"key",m.key},{"version",1},{"name",m.name},{"builder",m.builder},{"color",m.color},
-            {"friction",m.friction},{"density",m.density},{"stick",m.adhesion},{"stickBreak",m.stretch},
+            {"friction",m.friction},{"rolling",m.rolling},{"density",m.density},{"stick",m.adhesion},{"stickBreak",m.stretch},
             {"stiffness",m.stiffness},{"damping",m.damping},{"break",m.fracture},
             {"substeps",m.steps},{"effect",m.effect},{"experimental",m.experimental}};
     if(m.model==Model::Snow) info["law"]={{"type","plastic_cap"},{"yield",law::yield},
@@ -139,6 +141,7 @@ Collider voxelize(const std::vector<Vec3>& v,const std::vector<Face>& faces,floa
     std::vector<std::vector<float>> rows(size_t(g.ny)*g.nz);
     std::map<std::pair<unsigned,unsigned>,unsigned> edges;
     for(auto f:faces){
+        stopIfCancelled();
         for(int i=0;i<3;++i) ++edges[std::minmax(f[i],f[(i+1)%3])];
         const Vec3 a=v[f[0]],b=v[f[1]],c=v[f[2]];
         Vec3 n=cross(b-a,c-a);
@@ -276,6 +279,33 @@ void animate(Collider& g,const Json& source,const Json& job,int rate,float r,
     }
 }
 
+// Speed of the fastest launch or fall in the shot. Falls end at the floor or the lowest
+// collider. Without either they last as long as the shot.
+float landingSpeed(const Json& job) {
+    const float g=std::abs(job.value("solver",Json::object()).value("gravity",9.81f));
+    const double frames=double(job["end"].get<int>()-job["start"].get<int>())+job["preroll"].get<int>();
+    const float time=float(frames*job["fps"][1].get<double>()/job["fps"][0].get<double>());
+    float low=job.value("floor",FLT_MAX), launch=0, fall=0;
+    if(!job.contains("floor")) for(auto& o:job.at("geometry")) if(o.at("role")=="collider") {
+        for(auto& k:o.at("poses")) {
+            const auto& q=k.at("q");
+            const Vec4 a=norm({q.at(0),q.at(1),q.at(2),q.at(3)});
+            for(auto& item:o.at("vertices")) {
+                const Vec3 p=vec(item);
+                // Height of the rotated point: second row of the rotation matrix.
+                low=std::min(low,k.at("p").at(1).get<float>()+2*(a.x*a.y+a.w*a.z)*p.x+
+                             (1-2*(a.x*a.x+a.z*a.z))*p.y+2*(a.y*a.z-a.w*a.x)*p.z);
+            }
+        }
+    }
+    for(auto& o:job.at("geometry")) if(o.at("role")!="collider") {
+        launch=std::max(launch,length(vec(o.value("velocity",Json::array({0,0,0})))));
+        for(auto& item:o.at("vertices")) fall=std::max(fall,vec(item).y-low);
+    }
+    const float gained=low==FLT_MAX?g*time:std::min(g*time,std::sqrt(2*g*std::max(fall,0.f)));
+    return std::sqrt(launch*launch+gained*gained);
+}
+
 struct Build {
     Scene s;
     std::mt19937 rng;
@@ -327,6 +357,7 @@ struct Build {
         auto index=[&](int x,int y,int z){return (y*nz+z)*nx+x;};
         std::uniform_real_distribution<float> fraction(0.f,1.f);
         for(int y=0;y<ny;y++)for(int z=0;z<nz;z++)for(int x=0;x<nx;x++){
+            if(!x)stopIfCancelled();
             float shift=!solid && (y&1)?0.5f:0.f;
             Vec3 p=bb.lo+Vec3{r+pitch*(x+shift),r+rise*y,r+pitch*(z+shift)};
             float spread=key==7?.32f:.18f;
@@ -372,6 +403,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
     auto& s=b.s;
     float r=job.at("radius"),h=job.value("voxel",r*.75f);
     must(r>=.0001f && r<=.25f && h>=.25f*r && h<=r,"Use a radius between 0.1 and 250 mm and voxels between 0.25 and 1 radius");
+    const bool faster=job.value("solver",Json::object()).value("faster_sand",false);
     std::map<unsigned,unsigned> slots;
     for(auto& o:job.at("geometry")) if(o.at("role")!="collider"){
         unsigned key=o.at("material");
@@ -386,7 +418,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
             throw std::runtime_error(err.str());
         }
         slots[key]=i;
-        s.mat[i]=def->value();s.matName[i]=def->name;s.matCount++;
+        s.mat[i]=def->value(faster);s.matName[i]=def->name;s.matCount++;
         auto info=describe(*def);
         int steps=def->steps;
         if(def->model!=Model::Standard) {
@@ -406,13 +438,18 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
                 s.mat[i].linkStiffness*=7.f/weight;
                 info["brace_cells"]=foamSpan(r);
             }
-            steps=std::clamp(int(std::ceil(def->steps*ratio)),def->steps,128);
             info["stiffness"]=s.mat[i].linkStiffness;
-            info["substeps"]=steps;
         }
+        // Finer solids have more links in a row and crumble under their own weight at long steps.
+        if(std::strcmp(def->builder,"cloth")) info["substeps"]=steps=def->stepsFor(r,faster);
         s.substeps=std::max(s.substeps,steps);
         materials.push_back(info);
     }
+    // Malformed geometry gets a proper message below.
+    try {
+        s.expectedSpeed=landingSpeed(job);
+        s.substeps=std::max(s.substeps,stepsForSpeed(s.expectedSpeed,r));
+    } catch(const std::exception&) {}
     std::set<unsigned> names;
     Bounds domain;
     for(auto& o:job.at("geometry")){
@@ -463,6 +500,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
         };
         cells.reserve(s.pos.size());
         for(uint32_t i=0;i<s.pos.size();++i) {
+            if(!(i&0xffff))stopIfCancelled();
             Vec4 p=s.pos[i];
             int x=int(std::floor(p.x/(2*r))),y=int(std::floor(p.y/(2*r))),z=int(std::floor(p.z/(2*r)));
             for(int a=x-1;a<=x+1;++a) for(int b=y-1;b<=y+1;++b) for(int c=z-1;c<=z+1;++c) {
@@ -482,6 +520,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
         auto pose=grid.motion.front();
         Vec3 u{pose.rotation.x,pose.rotation.y,pose.rotation.z};
         for(size_t i=0;i<s.pos.size();i++){
+            if(!(i&0xffff))stopIfCancelled();
             auto p=s.pos[i];
             Vec3 delta=Vec3{p.x,p.y,p.z}-pose.center;
             if(dot(delta,delta)>grid.bound*grid.bound)continue;

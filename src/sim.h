@@ -1,6 +1,7 @@
 // Particle solver interface. The GPU runs every physics step. Large viewer
 // scenes can store neighbor tables and the reset snapshot in system memory.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -18,6 +19,7 @@ struct ViewerStorage {
     uint32_t capacity = 0; // zero keeps the worker's original allocation policy
     bool mapped = false;
     float emissionRadius = 0; // size reference for scenes that start with an empty emitter
+    bool startInRam = false;  // only what reset() needs; doesn't slow down the simulation
 };
 
 // Target at most half occupancy. Thin or loose groups can request extra
@@ -41,7 +43,10 @@ enum class Model : uint32_t { Standard, Snow, Mud, Slime, Foam };
 struct Material {
     Model model = Model::Standard;
     float color[3] = {0.8f, 0.6f, 0.35f};
-    float friction = 0.35f;              // 0.35 gives a slope of about 31 degrees
+    float friction = 0.35f;
+    // Resistance of a grain's uneven shape to rolling, as the tangent of the steepest slope a
+    // lone grain rests on without rolling away. Grains of a linked object turn with it instead.
+    float rolling = 0.0f;
     float density = 1.0f;                 // relative to sand
     // Links created with the object
     float linkStiffness = 1e7f;           // 1/compliance for a unit-mass grain; higher is stiffer
@@ -50,14 +55,29 @@ struct Material {
     // Links that form when grains of sticky materials touch
     float stick = 0.0f;                   // 0 = dry, 1 = pulls as hard as contacts push
     float stickBreak = 0.05f;             // stretch that tears them apart, at most 0.5
+    // Grain radii per second at which SimParams' contact tuning applies as is. Finer steps
+    // soften it, so contacts and sticking keep the same physical strength.
+    float contactSpeed = 12.0f;           // m/s, 10 mm radius at 20 substeps
+
+    float contactRatio(float dt, float radius) const { return contactSpeed * dt / radius; }
+    // Coarser steps cannot stiffen contacts further. Stronger sticking makes up for it up to this limit.
+    bool weakened(float dt, float radius) const {
+        const float a = contactRatio(dt, radius);
+        return stick * a * a > 1.001f;
+    }
 };
+
+constexpr int kMaxSubsteps = 512;            // per 1/60 s
+constexpr float kMaxTravel = 1.5f;           // radii a grain may move per substep, or it could jump over others
+inline float speedLimit(int substeps, float radius) { return 60.0f * substeps * kMaxTravel * radius; }
 
 struct SimParams {
     Vec3 boxMin{-1.5f, 0.0f, -1.5f};
     Vec3 boxMax{1.5f, 3.0f, 1.5f};
     float gravity = 9.81f;
     float dt = 1.0f / 720.0f;              // substep length
-    // Contact tuning, each shared between all contacts of a grain. Grains buzz unless
+    // Contact tuning per substep at Material::contactSpeed, each shared between all contacts
+    // of a grain. Grains buzz unless
     // contactStiffness + 2 frictionStiffness + 2/3 (contactDamping + 2 frictionDamping) < 4.
     float contactStiffness = 2.0f;
     float contactDamping = 0.5f;
@@ -137,6 +157,7 @@ struct Scene {
     std::vector<Collider> colliders;
     uint32_t eventCapacity = 0;
     float impactSpeed = 0.35f;
+    float expectedSpeed = 0;             // m/s, fastest fall or launch found on import
     float loadReferenceDensity = 0;      // kg/m^3 for a density multiplier of 1, 0 disables diagnostics
     std::vector<uint32_t> groupStart;     // links of group g: [groupStart[g], groupStart[g+1])
     Vec3 boxMin, boxMax;
@@ -164,6 +185,7 @@ struct SimStats {                         // one or two frames old
     float gpuMs = 0;                      // solver time of the last measured step() call
     int gpuSubsteps = 0;
     float maxY = 0;
+    float minX = 0, maxX = 0, minZ = 0, maxZ = 0;   // how far the grains reach, always around 0
     float meanSpeed = 0;
     float maxSpeed = 0;
     float meanOverlap = 0;                // fraction of grain diameter, over grains in contact
@@ -190,6 +212,13 @@ public:
     void reset();                                       // restore the loaded scene, including all links
     using Observer = std::function<void(int)>;          // read-only, completed substep in this interval
     void step(const SimParams& p, int substeps, const Observer& observer = {});
+    // The same step for live playback, which can take several displayed frames. work() keeps the
+    // GPU busy for about this long and returns true once the step is done. The scene can be drawn
+    // in between. Anything else that needs its state finishes the step first.
+    void begin(const SimParams& p, int substeps);
+    bool work(float ms);
+    bool busy() const;
+    uint32_t starts() const;                             // changes when a scene is loaded, reset or restored
     void finish();                                       // block until the GPU is done
     uint32_t count() const;
     uint32_t room() const;                               // grains that can still be added
@@ -217,8 +246,8 @@ public:
     void importBuffer(int slot, void* win32Handle, uint64_t bytes);
     void detachBuffers();
     void importSemaphore(void* win32Handle);
-    // Equal revisions mean the two draws have identical particle data.
-    uint64_t writeRender(int slot, const SimParams& p, ColorMode mode);
+    // Equal revisions mean identical particle data.
+    uint64_t writeRender(int buffer, const SimParams& p, ColorMode mode);
     void signal(uint64_t value);
 
     // Test support
@@ -235,6 +264,8 @@ public:
     struct ContactState { float pressure; uint32_t flags, neighbors; };
     void readContacts(std::vector<ContactState>& out); // same order as snapshot(false)
     void readState(std::vector<Vec4>& pos, std::vector<Vec4>& vel);
+    void readSpin(std::vector<Vec3>& spin);               // rad/s, in the order of readState
+    void writeSpin(const std::vector<Vec3>& spin);        // takes effect for grains that are awake
 
 private:
     struct Impl;

@@ -1,4 +1,5 @@
 #include "export_blender.h"
+#include "cancel.h"
 #include "blender_builder.h"
 #include "nlohmann/json.hpp"
 #define NOMINMAX
@@ -20,10 +21,6 @@ std::string utf8(const fs::path& path) {
     auto name=path.u8string();
     return {name.begin(),name.end()};
 }
-void checkCancel(const BlenderExport& task) {
-    check(!task.cancel,"Export cancelled. Your simulation is unchanged.");
-}
-
 // Keep unfinished output private. Clean up only files created by this export.
 struct Stage {
     fs::path root;
@@ -54,7 +51,7 @@ void startBlender(const BlenderExport& task,const fs::path& file,bool create) {
     CloseHandle(proc.hThread);
     if (create) {
         while (WaitForSingleObject(proc.hProcess,100)==WAIT_TIMEOUT) {
-            if (task.cancel) {
+            if (cancelFlag && *cancelFlag) {
                 // Only the private background scene builder launched above.
                 TerminateProcess(proc.hProcess,1);
                 WaitForSingleObject(proc.hProcess,5000);
@@ -64,7 +61,7 @@ void startBlender(const BlenderExport& task,const fs::path& file,bool create) {
         DWORD code=1;
         GetExitCodeProcess(proc.hProcess,&code);
         CloseHandle(proc.hProcess);
-        checkCancel(task);
+        stopIfCancelled();
         check(code==0,"Blender couldn't build the scene. Try Blender 4.5 or 5.2, a shorter path or fewer grains.");
     } else CloseHandle(proc.hProcess);
 }
@@ -110,6 +107,16 @@ uint32_t finalCount(const Sim& sim,const ParticleRun& run,int steps,int substeps
     return uint32_t(std::min<uint64_t>(count,sim.count()+sim.room()));
 }
 
+// Runs the steps between two exported frames in short parts, so a cancel never has to wait for all of them.
+void simulate(Sim& sim,ParticleRun& run,const SimParams& params,int steps,int substeps) {
+    while (steps) {
+        const int n=run.streams.empty() ? steps : std::min(steps,run.remaining ? run.remaining : substeps);
+        run.advance(sim,params,n,substeps,true);
+        while (!sim.work(20)) stopIfCancelled();
+        steps-=n;
+    }
+}
+
 void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
           const ParticleRun& run,bool mapped,Json& data) {
     const bool animated=task.mode!=BlenderExport::Still;
@@ -138,7 +145,7 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
             live.checkpoint(snapshot);
             snapshot.complete();
         }
-        checkCancel(task);
+        stopIfCancelled();
         if (p.custom) {
             playback=prepareParticles(p.editor.setup);
             if (task.mode==BlenderExport::FromHere) {
@@ -188,9 +195,9 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
     std::vector<Sim::RenderPoint> points;
     uint32_t used=0;
     for (int i=0;i<length;++i) {
-        checkCancel(task);
+        stopIfCancelled();
         task.progress.store(i+1);
-        if (i) playback.advance(sim,params,stepsAt(i)-stepsAt(i-1),p.substeps);
+        if (i) simulate(sim,playback,params,stepsAt(i)-stepsAt(i-1),p.substeps);
         sim.readRenderPoints(points);
         check(!sim.stats().badParticles && points.size()<=count && points.size()>=grains.size(),
               "Particle data changed unexpectedly. Reset the simulation and try again.");
@@ -262,7 +269,7 @@ void BlenderExport::write(Sim& live,ProjectSettings p,const ParticleRun& run,con
         data["materials"].push_back({{"name",scene.matName[i]},{"color",{mat.color[0],mat.color[1],mat.color[2]}}});
     }
     bake(*this,root,live,p,run,mapped,data);
-    checkCancel(*this);
+    stopIfCancelled();
     progress=-1;
     std::ofstream meshes(root/"colliders.bin",std::ios::binary);
     if (p.custom) for (auto& obj:p.editor.setup.objects) if (obj.role==ParticleRole::Collider) {
@@ -280,7 +287,7 @@ void BlenderExport::write(Sim& live,ProjectSettings p,const ParticleRun& run,con
     script<<blenderBuilder;
     finish(script);
     startBlender(*this,root/"builder.py",true);
-    checkCancel(*this);
+    stopIfCancelled();
     check(fs::is_regular_file(root/"result.blend") && fs::file_size(root/"result.blend")>0,
           "Blender did not save the scene. Check free disk space.");
     if (mode!=Still)

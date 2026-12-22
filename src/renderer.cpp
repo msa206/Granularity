@@ -94,19 +94,22 @@ struct Renderer::Impl {
         VkFence fence{};
         VkSemaphore acquired{};
         VkDescriptorSet set{};
-        Buffer ubo, grains;
+        int bound = -1;                    // the grain buffer in this set
+        Buffer ubo;
         VkQueryPool query{};
-        bool timed = false;
+        bool timed = false, scene = false, shadow = false;   // what it drew
     } fr[kFrames];
+    Buffer grains[kFrames];                // the picture shown and the next one
     int slot = 0;
     uint32_t imageIndex = 0;
     VkSemaphore simSem{};
     float ms = 0;
+    Cost cost;
     bool uiReady = false;
     FrameUbo lastView{};
     uint64_t lastRevision = 0;
     uint32_t grainLimit = 0;
-    bool lastShowBox = false;
+    bool lastShowBox = false, redraw = true, redrawShadow = true;
 
     // -------------------------------------------------------- helpers
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -275,6 +278,24 @@ struct Renderer::Impl {
         vkGetDeviceQueue(dev, family, 0, &queue);
     }
 
+    void makeGrains(uint32_t count) {
+        for (auto& b : grains) b = makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        for (auto& f : fr) f.bound = -1;
+        lastRevision = 0;
+    }
+    void bindGrains(PerFrame& f, int buffer) {   // only while the GPU isn't using this frame
+        if (f.bound == buffer) return;
+        f.bound = buffer;
+        VkDescriptorBufferInfo bi{grains[buffer].buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = f.set;
+        w.dstBinding = 1;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    }
     void createShared(uint32_t maxGrains) {
         VkExportSemaphoreCreateInfo ex{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         ex.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -334,18 +355,17 @@ struct Renderer::Impl {
             VK(vkCreateSemaphore(dev, &s2, nullptr, &f.acquired));
             VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qp.queryCount = 2;
+            qp.queryCount = 3;
             VK(vkCreateQueryPool(dev, &qp, nullptr, &f.query));
             f.ubo = makeBuffer(sizeof(FrameUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
-            f.grains = makeBuffer((uint64_t)maxGrains * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
             VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             da.descriptorPool = pool;
             da.descriptorSetCount = 1;
             da.pSetLayouts = &setLayout;
             VK(vkAllocateDescriptorSets(dev, &da, &f.set));
         }
+        makeGrains(maxGrains);
     }
     static VkDescriptorType descriptorType(uint32_t binding) {
         return binding == 0   ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
@@ -545,7 +565,8 @@ struct Renderer::Impl {
         depth = makeImage(in.width, in.height, kDepth,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         for (auto& f : fr) {
-            VkDescriptorBufferInfo bi[2] = {{f.ubo.buf, 0, VK_WHOLE_SIZE}, {f.grains.buf, 0, VK_WHOLE_SIZE}};
+            f.bound = 0;
+            VkDescriptorBufferInfo bi[2] = {{f.ubo.buf, 0, VK_WHOLE_SIZE}, {grains[0].buf, 0, VK_WHOLE_SIZE}};
             const VkImageLayout ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             VkDescriptorImageInfo im[5] = {{compare, shadow.view, ro}, {linear, color.view, ro},
                                            {linear, depth.view, ro}, {linear, normal.view, ro}, {linear, ao.view, ro}};
@@ -566,7 +587,18 @@ struct Renderer::Impl {
     }
 
     // -------------------------------------------------------- frame
-    bool updateView(const View& v) {
+    void wait(PerFrame& f) {
+        VK(vkWaitForFences(dev, 1, &f.fence, VK_TRUE, UINT64_MAX));
+        if (!f.timed) return;
+        f.timed = false;
+        uint64_t t[3];
+        if (vkGetQueryPoolResults(dev, f.query, 0, 3, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+        auto took = [&](int from, int to) { return (t[to] - t[from]) * tsPeriod * 1e-6f; };
+        ms = took(0, 2);
+        if (f.shadow) cost.shadow = took(0, 1);
+        if (f.scene) cost.scene = took(1, 2);
+    }
+    void updateView(const View& v) {
         FrameUbo u{};
         const float nearZ = 0.02f, ty = std::tan(v.fovY * 0.5f), tx = ty * out.width / out.height;
         // Reversed infinite projection: clip = (x/tx, -y/ty, near, z)
@@ -577,18 +609,33 @@ struct Renderer::Impl {
         put(u.viewProj, 2, {0, 0, 0}, nearZ);
         put(u.viewProj, 3, v.fwd, -dot(v.fwd, v.eye));
 
-        // Orthographic light fitted around everything that can cast a shadow
+        // Orthographic light fitted around everything that can cast a shadow. Grains can roll very far
+        // though, so stop where the shadows of all others would get too coarse. They fade out there.
+        const float widest = 0.25f * v.rMax * kShadowSize;
         Vec3 L = normalize({0.45f, 0.85f, 0.35f}), lu = normalize(cross(L, {0, 0, 1})), lv = cross(lu, L);
         const Vec3 axes[3] = {lu, lv, L * -1.0f};
         for (int k = 0; k < 3; ++k) {
-            float lo = 1e9f, hi = -1e9f;
-            for (int i = 0; i < 8; ++i) {
-                Vec3 c = {i & 1 ? v.boxMax.x : v.boxMin.x, i & 2 ? v.contentTop : v.boxMin.y, i & 4 ? v.boxMax.z : v.boxMin.z};
-                lo = std::min(lo, dot(c, axes[k]));
-                hi = std::max(hi, dot(c, axes[k]));
+            auto span = [&](Vec3 a, Vec3 b, float& lo, float& hi) {
+                lo = 1e9f, hi = -1e9f;
+                for (int i = 0; i < 8; ++i) {
+                    Vec3 c = {i & 1 ? b.x : a.x, i & 2 ? v.castMax.y : v.castMin.y, i & 4 ? b.z : a.z};
+                    lo = std::min(lo, dot(c, axes[k]));
+                    hi = std::max(hi, dot(c, axes[k]));
+                }
+            };
+            float lo, hi;
+            span(v.castMin, v.castMax, lo, hi);
+            float margin = 0.05f;
+            if (k < 2) {
+                float from, to;
+                span(v.boxMin, v.boxMax, from, to);
+                const float spare = std::max(0.0f, (widest - (to - from)) * 0.5f);
+                lo = std::max(lo, from - spare);
+                hi = std::min(hi, to + spare);
+                margin += 0.03f * (hi - lo);       // where shadowAt() fades
             }
-            lo -= 0.05f;
-            hi += 0.05f;
+            lo -= margin;
+            hi += margin;
             if (k < 2) put(u.lightViewProj, k, axes[k] * (2 / (hi - lo)), -(hi + lo) / (hi - lo));
             else put(u.lightViewProj, k, axes[k] * (1 / (hi - lo)), -lo / (hi - lo));
         }
@@ -609,12 +656,14 @@ struct Renderer::Impl {
         memcpy(fr[slot].ubo.map, &u, sizeof u);
         // The scene attachments are shared across frame slots. When the
         // simulation is asleep or paused, only composite them and draw the UI.
-        bool redraw = !lastRevision || lastRevision != v.particleRevision ||
-                      lastShowBox != v.showBox || memcmp(&lastView, &u, sizeof u);
+        // Shadows don't depend on the camera, so orbiting can reuse them.
+        const bool moved = !lastRevision || lastRevision != v.particleRevision;
+        redraw = moved || lastShowBox != v.showBox || memcmp(&lastView, &u, sizeof u);
+        redrawShadow = moved || memcmp(lastView.lightViewProj, u.lightViewProj, sizeof u.lightViewProj) ||
+                       memcmp(lastView.ball, u.ball, sizeof u.ball);
         lastView = u;
         lastRevision = v.particleRevision;
         lastShowBox = v.showBox;
-        return redraw;
     }
 
     static VkRenderingAttachmentInfo attach(VkImageView view, VkAttachmentLoadOp load, VkClearValue cv = {}) {
@@ -641,7 +690,7 @@ struct Renderer::Impl {
         vkCmdSetScissor(c, 0, 1, &sc);
     }
 
-    void record(VkCommandBuffer c, const View& v, ImDrawData* ui, bool redraw) {
+    void record(VkCommandBuffer c, const View& v, ImDrawData* ui) {
         constexpr auto UND = VK_IMAGE_LAYOUT_UNDEFINED, ATT = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
                        RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         constexpr VkImageAspectFlags COL = VK_IMAGE_ASPECT_COLOR_BIT, DEP = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -671,11 +720,10 @@ struct Renderer::Impl {
             vkCmdDraw(c, colliderVertices, 1, 0, 0);
         };
         VkClearValue zero{};
-        if (redraw) {
+        if (redrawShadow) {
             toAttach(shadow, true);
-            VkClearValue far1{}, far0{}, sky{};
+            VkClearValue far1{};
             far1.depthStencil.depth = 1;
-            sky.color = {{0.11f, 0.13f, 0.16f, 1}};   // kSky in frame.glsl
             auto sd = attach(shadow.view, CLEAR, far1);
             beginPass(c, {kShadowSize, kShadowSize}, {}, &sd);
             drawColliders(pColliderShadow);
@@ -684,7 +732,11 @@ struct Renderer::Impl {
             if (v.ballRadius > 0) vkCmdDraw(c, 3, 1, 0, 1);
             vkCmdEndRendering(c);
             toRead(shadow, true);
-
+        }
+        vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fr[slot].query, 1);
+        if (redraw) {
+            VkClearValue far0{}, sky{};
+            sky.color = {{0.11f, 0.13f, 0.16f, 1}};   // kSky in frame.glsl
             toAttach(color, false);
             toAttach(normal, false);
             toAttach(depth, true);
@@ -746,13 +798,13 @@ Renderer::~Renderer() {
     if (m.swap) vkDestroySwapchainKHR(m.dev, m.swap, nullptr);
     for (auto& f : m.fr) {
         m.destroy(f.ubo);
-        m.destroy(f.grains);
         vkDestroyCommandPool(m.dev, f.cmdPool, nullptr);
         vkDestroyFence(m.dev, f.fence, nullptr);
         vkDestroySemaphore(m.dev, f.acquired, nullptr);
         vkDestroyQueryPool(m.dev, f.query, nullptr);
     }
     m.destroy(m.colliders);
+    for (auto& b : m.grains) m.destroy(b);
     for (auto p : {m.pCollider, m.pColliderShadow, m.pGrain, m.pShadow, m.pFloor, m.pBox, m.pAo, m.pComposite}) vkDestroyPipeline(m.dev, p, nullptr);
     vkDestroyPipelineLayout(m.dev, m.layout, nullptr);
     vkDestroyDescriptorPool(m.dev, m.pool, nullptr);
@@ -795,35 +847,24 @@ void Renderer::resizeGrains(Sim& sim, uint32_t count) {
     sim.finish();
     finish();
     sim.detachBuffers();
-    for (auto& f : d->fr) d->destroy(f.grains);
+    for (auto& b : d->grains) d->destroy(b);
+    d->makeGrains(count);
     for (int i = 0; i < kFrames; ++i) {
-        auto& f = d->fr[i];
-        f.grains = d->makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        VkDescriptorBufferInfo bi{f.grains.buf, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = f.set;
-        w.dstBinding = 1;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &bi;
-        vkUpdateDescriptorSets(d->dev, 1, &w, 0, nullptr);
         uint64_t bytes;
         HANDLE h = grainBufferHandle(i, &bytes);
         sim.importBuffer(i, h, bytes);
         CloseHandle(h);
     }
-    d->lastRevision = 0;
 }
 
-void* Renderer::grainBufferHandle(int slot, uint64_t* bytes) {
+void* Renderer::grainBufferHandle(int buffer, uint64_t* bytes) {
     auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(d->dev, "vkGetMemoryWin32HandleKHR");
     VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-    gi.memory = d->fr[slot].grains.mem;
+    gi.memory = d->grains[buffer].mem;
     gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     HANDLE h;
     VK(get(d->dev, &gi, &h));
-    *bytes = d->fr[slot].grains.bytes;
+    *bytes = d->grains[buffer].bytes;
     return h;
 }
 void* Renderer::semaphoreHandle() {
@@ -836,16 +877,12 @@ void* Renderer::semaphoreHandle() {
     return h;
 }
 
+void Renderer::waitDrawn() { d->wait(d->fr[(d->slot + kFrames - 1) % kFrames]); }
+Renderer::Cost Renderer::cost() const { return d->cost; }
 int Renderer::beginFrame() {
     Impl& m = *d;
     auto& f = m.fr[m.slot];
-    VK(vkWaitForFences(m.dev, 1, &f.fence, VK_TRUE, UINT64_MAX));
-    if (f.timed) {
-        uint64_t t[2];
-        if (vkGetQueryPoolResults(m.dev, f.query, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-            m.ms = (t[1] - t[0]) * m.tsPeriod * 1e-6f;
-        f.timed = false;
-    }
+    m.wait(f);
     for (;;) {
         if (m.dirty && !m.resize()) return -1;
         if (!m.window) break;
@@ -860,18 +897,21 @@ int Renderer::beginFrame() {
 void Renderer::draw(const View& v, uint64_t simValue, ImDrawData* ui) {
     Impl& m = *d;
     auto& f = m.fr[m.slot];
-    bool redraw = m.updateView(v);
+    m.bindGrains(f, v.grains);
+    m.updateView(v);
     VK(vkResetFences(m.dev, 1, &f.fence));
     VK(vkResetCommandPool(m.dev, f.cmdPool, 0));
-    vkResetQueryPool(m.dev, f.query, 0, 2);
+    vkResetQueryPool(m.dev, f.query, 0, 3);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK(vkBeginCommandBuffer(f.cmd, &bi));
     vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, f.query, 0);   // after the simulation wait
-    m.record(f.cmd, v, ui, redraw);
-    vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.query, 1);
+    m.record(f.cmd, v, ui);
+    vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.query, 2);
     VK(vkEndCommandBuffer(f.cmd));
     f.timed = true;
+    f.scene = m.redraw;
+    f.shadow = m.redrawShadow;
 
     VkSemaphoreSubmitInfo wait[2]{}, sig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     for (auto& w : wait) w.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
