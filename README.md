@@ -6,9 +6,9 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Windows.zip"><strong>Download for Windows</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Blender.zip">Blender add-on</a> &nbsp;·&nbsp;
-  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Examples.zip">Example projects</a> &nbsp;·&nbsp;
+  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Windows.zip"><strong>Download for Windows</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Blender.zip">Blender add-on</a> &nbsp;·&nbsp;
+  <a href="https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Examples.zip">Example projects</a> &nbsp;·&nbsp;
   <a href="docs/START.md">Guide</a>
 </p>
 
@@ -16,13 +16,13 @@
 
 ## Download the alpha
 
-[Granularity for Windows 0.2.1](https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Windows.zip) requires 64-bit Windows and a compatible NVIDIA GPU with a current driver.
+[Granularity for Windows 0.2.2](https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Windows.zip) requires 64-bit Windows and a compatible NVIDIA GPU with a current driver.
 
 Extract the ZIP and double-click **Granularity.exe**. Press **2** and left-drag to push a ball through the sand.
 
 ## Try the standalone app
 
-To try the banner simulation, choose **Scene → Wall shatter** and pause with **Space**. Ctrl-click **Grains**, enter **1200000** and press **Enter**. Set **World → Gravity** to **4.8** and press **Space** to play.
+To try the banner simulation, choose **Scene → Wall shatter** and pause with **Space**. Click **Grains**, enter **1.2M** and press **Enter**. Set **World → Gravity** to **4.8** and press **Space** to play.
 
 ![Granularity running Cloth catches sand, one of six built-in scenes](docs/images/windows.png)
 
@@ -31,7 +31,7 @@ To try the banner simulation, choose **Scene → Wall shatter** and pause with *
 | Grab, push a ball or pour | **1**, **2** or **3**, then left-drag |
 | Orbit, pan or zoom | Right-drag, middle-drag or scroll |
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
-| Choose a particle count | **Ctrl+click Grains**, enter a number and press **Enter** |
+| Choose a particle count | Click **Grains**, type a number such as **300k** or **1.5M** and press **Enter** |
 
 ### From your model to a Blender render
 
@@ -45,7 +45,7 @@ Drag an OBJ or STL into Granularity and choose **Collider**. Click **+ Emitter**
 
 ## Optional Blender add-on
 
-[Download the add-on](https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Blender.zip) for Blender 4.5 LTS or 5.2 on Windows.
+[Download the add-on](https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Blender.zip) for Blender 4.5 LTS or 5.2 on Windows.
 
 ### Make your first Blender simulation
 
@@ -59,7 +59,7 @@ Drag an OBJ or STL into Granularity and choose **Collider**. Click **+ Emitter**
 
 ### Example gallery
 
-Extract [Granularity-Examples.zip](https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Examples.zip). With the add-on enabled, open a project and click **Simulate**. To render, click **Bake** and press **F12**.
+Extract [Granularity-Examples.zip](https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Examples.zip). With the add-on enabled, open a project and click **Simulate**. To render, click **Bake** and press **F12**.
 
 | <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dry-sand-pour.jpg"><img src="docs/images/dry-sand-pour.gif" alt="Golden grains tumble down a teal ramp and pile up on the floor."></picture> | <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/footprint.jpg"><img src="docs/images/footprint.gif" alt="A stamp presses into damp sand and lifts away, leaving a heel, an arch and five toe marks."></picture> |
 | --- | --- |
@@ -87,4 +87,4 @@ Open **Ready to play → Pour.blend** and press **Space** to play the baked demo
 
 Granularity uses [GPL-3.0-only](LICENSE) with a [limited linking permission](LICENSING.md#additional-permission-under-gnu-gpl-version-3-section-7) for the Windows app and worker. You can use it for paid work and keep your original scenes and renders private. The [example assets](examples/CC0-1.0.txt) are CC0. Use them in your own projects without credit.
 
-[Matching source](https://github.com/msa206/Granularity/releases/download/v0.2.1/Granularity-Source.tar.gz) · [Third-party notices](THIRD_PARTY.txt)
+[Matching source](https://github.com/msa206/Granularity/releases/download/v0.2.2/Granularity-Source.tar.gz) · [Third-party notices](THIRD_PARTY.txt)

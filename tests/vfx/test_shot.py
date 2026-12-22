@@ -200,7 +200,9 @@ class ShotTests(unittest.TestCase):
         shapes.append(dict(id=9,name="Patch",role="cloth",material=3,pins=[1,1,0,0],
             vertices=[[0,.24,0],[.04,.24,0],[0,.2,0],[.04,.2,0]],triangles=[[0,2,3],[0,3,1]]))
         t=self.run_job("mixed",shapes)
-        self.assertEqual(t.meta["steps_per_second"],1920)
+        self.assertEqual(t.meta["steps_per_second"],5760)
+        faster=self.run_job("faster",shapes,solver={"faster_sand":True})
+        self.assertEqual(faster.meta["steps_per_second"],2880)
         a=t.read(1)
         b=t.read(8)
         self.assertEqual(len(t.meta["materials"]),8)
@@ -226,9 +228,9 @@ class ShotTests(unittest.TestCase):
     def test_adaptive_events_match_full_recording(self):
         # A wide layer hits the plane almost simultaneously. At 6 m/s it
         # overflows the initial allocation. At 8 m/s it triggers early drains.
-        for speed, depth in [(6, .15), (8, .11)]:
+        for speed, half, depth in [(6, .8, .15), (8, .70, .08)]:
             with self.subTest(speed=speed):
-                layer=box(1,[-.8,.30,-.8],[.8,.30+depth,.8])
+                layer=box(1,[-half,.30,-half],[half,.30+depth,half])
                 layer["velocity"]=[0,-speed,0]
                 scene=[layer,plane(2,half=2)]
                 opts=dict(particles=100000,end=6,impact_speed=.35,solver={"reproducible":True})
@@ -265,7 +267,7 @@ class ShotTests(unittest.TestCase):
         press["deformation"][2].pop()
         self.run_job("topology",[pile,press],"topology")
         del press["deformation"]
-        press["poses"][-1]=dict(p=[0,-.5,0],q=[0,0,0,1])
+        press["poses"][-1]=dict(p=[0,-2,0],q=[0,0,0,1])
         self.run_job("fast",[pile,press],"half a radius")
         press["poses"]=[dict(p=[0,-.06,0],q=[0,0,0,1])]
         self.run_job("inside",[pile,press],"intersects")

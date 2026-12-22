@@ -1,4 +1,5 @@
 #include "particle_ui.h"
+#include "ui.h"
 #define NOMINMAX
 #define GLFW_INCLUDE_NONE
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -74,13 +75,15 @@ bool ParticleEditor::settings(int maxParticles, ParticleRun* live) {
         return false;
     }
     bool changed=false;
-    ImGui::PushItemWidth(180);
-    changed|=ImGui::DragFloat("Grain size", &setup.diameter,.1f,6,60,"%.1f mm",clampInput);
+    ui::row("Grain size");
+    changed|=ImGui::DragFloat("##Grain size", &setup.diameter,.1f,6,60,"%.1f mm",clampInput);
     ImGui::SetItemTooltip("Maximum diameter. Smaller grains give a more detailed fill.");
-    changed|=ImGui::DragInt("Particle limit", &setup.limit,1000,1,maxParticles,"%d",clampInput);
+    ui::row("Particle limit");
+    changed|=ImGui::DragInt("##Particle limit", &setup.limit,1000,1,maxParticles,"%d",clampInput);
     ImGui::SetItemTooltip("Room for all sources and emitters. Emission stops at this count. Ctrl+click to type.");
-    ImGui::SeparatorText("Objects");
-    ImGui::SetNextItemWidth(241);
+    ui::heading("Objects");
+    const float remove=ImGui::CalcTextSize("Remove").x+2*ImGui::GetStyle().FramePadding.x+ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(-remove);
     if (ImGui::BeginCombo("##Object",label(objects[selected],selected).c_str())) {
         for (int i=0;i<int(objects.size());++i) {
             if (ImGui::Selectable(label(objects[i],i).c_str(),i==selected)) selected=i;
@@ -92,14 +95,14 @@ bool ParticleEditor::settings(int maxParticles, ParticleRun* live) {
     if (ImGui::Button("Remove")) {
         objects.erase(objects.begin()+selected);
         selected=std::max(0,selected-1);
-        ImGui::PopItemWidth();
         return true;
     }
     auto& o=objects[selected];
     ImGui::PushID(selected);
     if (o.mesh) {
         int role=int(o.role);
-        if (ImGui::Combo("Use as",&role,"Source\0Emitter\0Collider\0")) {
+        ui::row("Use as");
+        if (ImGui::Combo("##Use as",&role,"Source\0Emitter\0Collider\0")) {
             o.role=ParticleRole(role);
             changed=true;
         }
@@ -108,20 +111,25 @@ bool ParticleEditor::settings(int maxParticles, ParticleRun* live) {
         if (o.role==ParticleRole::Emitter) ImGui::TextDisabled("Release grains from the surface.");
     }
     if (o.role==ParticleRole::Collider) {
-        changed|=ImGui::SliderFloat("Friction",&o.friction,0,1.5f,"%.2f",clampInput);
+        ui::row("Friction");
+        changed|=ImGui::SliderFloat("##Friction",&o.friction,0,1.5f,"%.2f",clampInput);
     } else {
         int wet=o.material==6;
-        if (ImGui::Combo("Material",&wet,"Dry sand\0Wet sand\0")) { o.material=wet?6:1; changed=true; }
+        ui::row("Material");
+        if (ImGui::Combo("##Material",&wet,"Dry sand\0Wet sand\0")) { o.material=wet?6:1; changed=true; }
     }
-    changed|=ImGui::DragFloat(o.mesh?"Size":"Outlet width",&o.size,.005f,.02f,10,"%.3f m",clampInput);
+    ui::row(o.mesh?"Size":"Outlet width");
+    changed|=ImGui::DragFloat("##size",&o.size,.005f,.02f,10,"%.3f m",clampInput);
     ImGui::SetItemTooltip(o.mesh?"Length of the longest side before rotation.":"Diameter of the round emitter.");
     float coords[]={o.center.x,o.center.y,o.center.z};
-    if (ImGui::DragFloat3("Position",coords,.01f,-10,10,"%.2f",clampInput)) {
+    ui::row("Position");
+    if (ImGui::DragFloat3("##Position",coords,.01f,-10,10,"%.2f",clampInput)) {
         o.center={coords[0],coords[1],coords[2]};
         changed=true;
     }
     ImGui::SetItemTooltip("X, Y, Z in meters. The middle number is height.");
-    changed|=ImGui::DragFloat3("Rotation",o.rotation,1,-360,360,"%.0f",clampInput);
+    ui::row("Rotation");
+    changed|=ImGui::DragFloat3("##Rotation",o.rotation,1,-360,360,"%.0f",clampInput);
     ImGui::SetItemTooltip("Rotate around X, Y, Z in degrees. A round emitter points down at zero rotation.");
     if (o.role==ParticleRole::Emitter) {
         if (o.mesh) {
@@ -129,24 +137,28 @@ bool ParticleEditor::settings(int maxParticles, ParticleRun* live) {
             ImGui::SetItemTooltip("Use the direction each face points. Otherwise rotation aims the entire stream.");
             if (o.normals) { ImGui::SameLine(); changed|=ImGui::Checkbox("Flip",&o.flip); }
         }
-        bool tune=ImGui::DragInt("Grains / sec",&o.rate,20,1,1000000,"%d",clampInput);
-        tune|=ImGui::SliderFloat("Launch speed",&o.speed,.2f,3.f,"%.2f m/s",clampInput);
-        tune|=ImGui::SliderFloat("Spread",&o.spread,0,60,"%.0f deg",clampInput);
+        ui::row("Grains / sec");
+        bool tune=ImGui::DragInt("##Grains / sec",&o.rate,20,1,1000000,"%d",clampInput);
+        ui::row("Launch speed");
+        tune|=ImGui::SliderFloat("##Launch speed",&o.speed,.2f,3.f,"%.2f m/s",clampInput);
+        ui::row("Spread");
+        tune|=ImGui::SliderFloat("##Spread",&o.spread,0,60,"%.0f deg",clampInput);
         if (live) for (auto& stream:live->streams) {
             if (stream.source!=selected+1) continue;
             if (tune) stream.tune(o);
             if (stream.rate<uint32_t(o.rate))
-                ImGui::TextColored({1,.75f,.3f,1},"Flow capped at %u/s. Widen the outlet\nor increase launch speed.",stream.rate);
+                ui::note(ui::kWarn,("Flow capped at "+std::to_string(stream.rate)+"/s. Widen the outlet or increase launch speed.").c_str());
         }
         if (ImGui::TreeNode("Timing")) {
-            changed|=ImGui::DragFloat("Start after",&o.start,.05f,0,600,"%.2f s",clampInput);
-            changed|=ImGui::DragFloat("Duration",&o.duration,.05f,0,600,"%.2f s",clampInput);
+            ui::row("Start after");
+            changed|=ImGui::DragFloat("##Start after",&o.start,.05f,0,600,"%.2f s",clampInput);
+            ui::row("Duration");
+            changed|=ImGui::DragFloat("##Duration",&o.duration,.05f,0,600,"%.2f s",clampInput);
             ImGui::TextDisabled("Zero duration runs until full.");
             ImGui::TreePop();
         }
     }
     ImGui::PopID();
-    ImGui::PopItemWidth();
     return changed;
 }
 

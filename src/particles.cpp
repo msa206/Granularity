@@ -132,10 +132,11 @@ ParticleRun prepareParticles(const ParticleSetup& setup) {
     ParticleRun run;
     const float radius=setup.radius();
     Json job={{"start",1},{"end",1},{"preroll",0},{"fps",{60,1}},{"seed",7},{"particles",setup.limit},
-              {"radius",radius},{"voxel",radius},{"floor",0},{"geometry",Json::array()}};
+              {"radius",radius},{"voxel",radius},{"floor",0},{"geometry",Json::array()},
+              {"solver",{{"faster_sand",setup.fasterSand}}}};
     std::map<int,uint32_t> slots;
     uint32_t id=0;
-    float half=1.5f,top=2.5f;
+    float half=1.5f,top=2.5f,fastest=0;
     double grids=0;
     for (auto& obj:setup.objects) {
         ++id;
@@ -145,6 +146,8 @@ ParticleRun prepareParticles(const ParticleSetup& setup) {
         auto points=obj.vertices();
         half=std::max(half,std::max(std::abs(obj.center.x),std::abs(obj.center.z))+obj.size);
         top=std::max(top,obj.center.y+obj.size);
+        if (obj.role!=ParticleRole::Collider)
+            fastest=std::max(fastest,std::sqrt(obj.speed*obj.speed+2*9.81f*std::max(0.f,obj.center.y+obj.size)));
         if (obj.role==ParticleRole::Emitter) {
             require(obj.rate>0 && obj.rate<=1000000 && obj.speed>=.2f && obj.speed<=3.f &&
                     obj.spread>=0 && obj.spread<=60 && obj.start>=0 && obj.start<=600 && obj.duration>=0 && obj.duration<=600,
@@ -202,10 +205,10 @@ ParticleRun prepareParticles(const ParticleSetup& setup) {
         require(def && (key==1 || key==6),"Choose Dry Sand or Wet Sand.");
         auto [it,added]=slots.try_emplace(key,uint32_t(slots.size()));
         if (added) {
-            s.mat[it->second]=def->value();
+            s.mat[it->second]=def->value(setup.fasterSand);
             s.matName[it->second]=def->name;
             ++s.matCount;
-            s.substeps=std::max(s.substeps,def->steps);
+            s.substeps=std::max(s.substeps,def->stepsFor(radius,setup.fasterSand));
         }
         return it->second;
     };
@@ -215,6 +218,7 @@ ParticleRun prepareParticles(const ParticleSetup& setup) {
             require(!touchesStaticMesh(grid,site.point,radius),"Move the emitter outlet clear of the collider.");
     }
     if (!s.matCount) material(1);
+    s.substeps=std::max(s.substeps,stepsForSpeed(fastest,radius));
     if (run.streams.empty() && s.pos.empty()) run.notice="Use Pour to add grains, or add an emitter.";
     run.rewind();
     return run;
@@ -231,8 +235,9 @@ void ParticleRun::rewind() {
     }
 }
 
-void ParticleRun::advance(Sim& sim,const SimParams& params,int steps,int substeps) {
-    if (streams.empty() || !sim.room()) { sim.step(params,steps); return; }
+void ParticleRun::advance(Sim& sim,const SimParams& params,int steps,int substeps,bool live) {
+    auto step=[&](const SimParams& p,int n) { live ? sim.begin(p,n) : sim.step(p,n); };
+    if (streams.empty() || !sim.room()) { step(params,steps); return; }
     // Split only at simulated emission times, independent of drawing speed.
     // Interpolate a dragged ball over the same path as the unsplit update.
     for (int done=0;done<steps;) {
@@ -248,7 +253,7 @@ void ParticleRun::advance(Sim& sim,const SimParams& params,int steps,int substep
             p.ballFrom=params.ballFrom+path*(float(done)/steps);
             p.ballTo=params.ballFrom+path*(float(done+n)/steps);
         }
-        sim.step(p,n);
+        step(p,n);
         remaining-=n;
         done+=n;
     }

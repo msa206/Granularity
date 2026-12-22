@@ -1,6 +1,7 @@
 #pragma once
 #include "scene.h"
 #include <algorithm>
+#include <cmath>
 
 // Free memory after reserving space for the display, driver and Windows.
 // The previous scene can be released after the new source geometry is built.
@@ -35,14 +36,18 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     // bytes before replacing the current scene. Only one copy is required.
     if (wall) plan.wallBytes = 4ull * n + 26ull * links / 10 + (2ull << 20);
     const auto explicitBytes = wall ? 0 : sizeof(Link) * links;
-    const uint64_t hot = (wall ? 120ull : 136ull) * cap + 4ull * (cells + 1) + explicitBytes + plan.wallBytes
+    const uint64_t hot = (wall ? 120ull : 152ull) * cap + 4ull * (cells + 1) + explicitBytes + plan.wallBytes
                        + 32ull * std::max(cap, kMaxParticles);
     // Grab offsets are accessed only while dragging selected particles.
-    const uint64_t cold = (4ull * sizeof(uint32_t) * kMaxNear + (wall ? 16 : 0)) * cap + 28ull * n + explicitBytes;
+    // A wall needs neither spin nor the memory of rolling until sand is poured on it.
+    const uint64_t start = 28ull * n + explicitBytes;   // only read by a reset, so the first to go to system RAM
+    const uint64_t cold = ((wall ? 4ull : 5ull) * sizeof(uint32_t) * kMaxNear + (wall ? 16 : 0)) * cap + start;
     const uint64_t build = 72ull * n + (wall ? 12ull : 64ull) * links;
-    plan.storage.mapped = hot + cold > budget.gpu && budget.canMap;
-    plan.gpu = hot + (plan.storage.mapped ? 0 : cold);
-    plan.ram = build + (plan.storage.mapped ? cold : 0);
+    plan.storage.startInRam = hot + cold > budget.gpu && budget.canMap;
+    plan.storage.mapped = hot + cold - start > budget.gpu && budget.canMap;
+    const uint64_t moved = plan.storage.mapped ? cold : plan.storage.startInRam ? start : 0;
+    plan.gpu = hot + cold - moved;
+    plan.ram = build + moved;
     if (plan.gpu > budget.gpu)
         plan.problem = "Not enough free GPU memory. Close other graphics apps or try fewer grains.";
     else if (build > budget.ram || plan.ram > budget.ram + budget.reclaimableRam)
@@ -53,27 +58,39 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     return plan;
 }
 
-// The solver always receives the same time step. Slow down the simulation
-// clock when a frame is expensive, without building up work for a later burst.
+// The solver always receives the same time step. When a scene is too heavy for real time, slow
+// down the simulation clock rather than the view, without building up work for a later burst.
 struct PlaybackClock {
     double remainder = 0, elapsed = 0, simulated = 0;
     float perStepMs = 0, rate = 1;
-    int advance(double wall, float speed, int substeps, float measuredMs, bool large, bool mapped) {
-        if (measuredMs > 0)
-            perStepMs = std::max(measuredMs, perStepMs * 0.95f + measuredMs * 0.05f);
-        const int cap = mapped ? 1 : perStepMs > 0 ?
-            int(std::clamp(14.0f / perStepMs, 1.f, 4.f * substeps)) : large ? 1 : 4;
-        const double dt = 1.0 / (60 * substeps);
-        remainder += std::min(wall, 0.1) * speed;
-        const int due = int(remainder / dt);
-        const int steps = std::min(due, cap);
-        remainder -= due * dt;
-        simulated += steps * dt;
+
+    void tick(double wall, float speed) {      // every displayed frame
+        const double now = std::min(wall, 0.1) * speed;
+        remainder = now + std::min(remainder, now);   // drop what there was no time for
         elapsed += wall * speed;
-        if (elapsed >= 0.25 * speed) {
+        if (elapsed >= (simulated < 0.01 * elapsed ? 2 : 0.5) * speed) {   // the slowest only run a few substeps a second
             rate = float(simulated / elapsed);
             elapsed = simulated = 0;
         }
+    }
+    void measure(float stepMs) {
+        if (stepMs > 0) perStepMs = perStepMs > 0 ? perStepMs + 0.15f * (stepMs - perStepMs) : stepMs;
+    }
+    // Substeps to run next: as many of those due as fit in this much time, but at least one.
+    int take(int substeps, float ms, bool large = false) {
+        const float fit = perStepMs > 0 ? 0.9f * ms / perStepMs : large ? 1.0f : 4.0f;
+        const double dt = 1.0 / (60 * substeps);
+        const int steps = std::min(int(remainder / dt + 1e-6), std::max(int(std::min(fit, 4.0f * substeps)), 1));
+        remainder -= steps * dt;
+        simulated += steps * dt;
         return steps;
     }
 };
+
+// How long a frame may take: the most refreshes of the screen that still look smooth
+inline float smoothFrameMs(int refreshRate, bool vsync) {
+    constexpr float most = 17.0f;              // about 60 per second
+    if (!vsync || refreshRate < 60) return 1000.0f / 60;
+    const float refresh = 1000.0f / refreshRate;
+    return refresh * std::floor(most / refresh);
+}

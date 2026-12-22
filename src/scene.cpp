@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "cancel.h"
 #include "catalog.h"
 
 #include <algorithm>
@@ -53,6 +54,7 @@ struct Builder {
         s.pos.push_back({p.x, p.y, p.z, r});
         s.vel.push_back({v.x, v.y, v.z, 0});
         s.phase.push_back(makePhase(mat, flags, rng() & 0xffff));
+        if (!(s.pos.size() & 0xfffff)) stopIfCancelled();
         return (uint32_t)s.pos.size() - 1;
     }
 
@@ -130,7 +132,7 @@ struct Builder {
             if ((int)groups.size() <= g) groups.resize(g + 1);
             groups[g][dirIndex].push_back({a, b, rest, mat});
         }
-        ++linkCount;
+        if (!(++linkCount & 0xfffff)) stopIfCancelled();
     }
 
     // Greedy coloring: within a group no particle appears twice, so the GPU can solve
@@ -157,10 +159,10 @@ struct Builder {
     }
 };
 
-void setMaterials(Scene& s) {
+void setMaterials(Scene& s, bool fasterSand) {
     s.matCount = 5;
     for(int i=0;i<s.matCount;i++) {
-        s.mat[i]=catalog[i].value();
+        s.mat[i]=catalog[i].value(fasterSand);
         s.matName[i]=i==SAND?"Sand":i==CLOTH?"Cloth":catalog[i].name;
     }
 }
@@ -209,7 +211,9 @@ const char* presetName(Preset p) {
     return n[(int)p];
 }
 
-Scene buildScene(Preset preset, uint32_t grains, uint32_t seed, bool packWall) {
+bool hasDrySand(Preset p) { return p != Preset::WetSand && p != Preset::Shatter; }
+
+Scene buildScene(Preset preset, uint32_t grains, uint32_t seed, bool packWall, bool fasterSand) {
     Builder b;
     if (packWall && preset == Preset::Shatter) b.s.wall.lengths.resize(kMaxMaterials * 128);
     b.rng.seed(seed);
@@ -217,7 +221,7 @@ Scene buildScene(Preset preset, uint32_t grains, uint32_t seed, bool packWall) {
     b.s.pos.reserve(size.particles);
     b.s.vel.reserve(size.particles);
     b.s.phase.reserve(size.particles);
-    setMaterials(b.s);
+    setMaterials(b.s, fasterSand);
     float h = 1.5f, top = 3.0f;
     switch (preset) {
         case Preset::SandDrop: {
@@ -271,6 +275,6 @@ Scene buildScene(Preset preset, uint32_t grains, uint32_t seed, bool packWall) {
     b.s.boxMin = {-h, 0.0f, -h};
     b.s.boxMax = {h, top, h};
     b.finishLinks();
-    b.s.substeps = preset == Preset::ClothCatch ? 32 : b.linkCount || preset == Preset::WetSand ? 20 : 12;
+    b.s.substeps = hasDrySand(preset) ? presetByKey(1)->stepsFor(R, fasterSand) : 20;
     return std::move(b.s);
 }

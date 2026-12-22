@@ -78,7 +78,10 @@ static int checkContacts() {
         sim.load(scene);
         SimParams p;
         p.dt = 1.0f / 1200.0f;
-        if (pinned) p.mat[0].stick = 0.35f;
+        if (pinned) {
+            p.mat[0].stick = 0.35f;
+            p.mat[0].stickBreak = 0.005f;  // or the lists would reach the next layer too
+        }
         std::vector<Vec4> pos, vel, refPos, refVel;
         // Stay within the first neighbor-list lifetime. One more pass after
         // the batch also exercises the friction history left by the batch.

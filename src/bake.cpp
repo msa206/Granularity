@@ -195,7 +195,7 @@ static Json table(const Scene& scene, bool wet) {
         const auto& m=scene.mat[i];
         materials.push_back({{"key",i==0 && wet ? 6 : i+1},{"version",1},
             {"name",i==0 ? (wet?"Wet Sand":"Dry Sand") : scene.matName[i]},
-            {"color",{m.color[0],m.color[1],m.color[2]}},{"density",m.density},{"friction",m.friction},
+            {"color",{m.color[0],m.color[1],m.color[2]}},{"density",m.density},{"friction",m.friction},{"rolling",m.rolling},
             {"stick",m.stick},{"stickBreak",m.stickBreak}});
         const auto* preset=presetByKey(materials.back().at("key").get<unsigned>());
         if(preset)materials.back()["evidence"]=describe(*preset).at("evidence");
@@ -257,6 +257,7 @@ struct Job {
             if(name=="sleeping") {params.sleeping=value.get<bool>();continue;}
             if(name=="reproducible") {params.reproducible=value.get<bool>();continue;}
             if(name=="deep_contacts") {params.deepContacts=value.get<bool>();continue;}
+            if(name=="faster_sand") {check(value.is_boolean(),"Expected true or false for faster_sand");continue;}  // see importShot
             check(value.is_number() && value>=0 && value<=100,"Invalid solver setting "+name);
             if(name=="gravity") params.gravity=value;
             else if(name=="wallFriction") params.wallFriction=value;
@@ -271,7 +272,7 @@ struct Job {
 
 static uint64_t deviceBytes(const Scene& sc) {
     const uint64_t capacity=std::min<uint64_t>(kMaxParticles,std::max(sc.pos.size()*2,sc.pos.size()+300000));
-    uint64_t device=capacity*600ull+sc.links.size()*32ull+sc.eventCapacity*sizeof(SimEvent);
+    uint64_t device=capacity*712ull+sc.links.size()*32ull+sc.eventCapacity*sizeof(SimEvent);
     // Include the largest possible hash table for this particle count.
     const auto buckets=gridBuckets(uint32_t(capacity),uint32_t(sc.pos.size())*kCloudCellsPerGrain);
     device+=(buckets+1)*sizeof(uint32_t);
@@ -455,6 +456,13 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         {"steps_per_second",60*sc.substeps},{"materials",job.materials},{"objects",job.sources},
         {"bounds",{vectorJson(sc.boxMin),vectorJson(sc.boxMax)}}};
     manifest["ground"]=sc.ground;
+    const float radius=job.input.value("radius",.01f);
+    if(sc.expectedSpeed>1.01f*speedLimit(sc.substeps,radius)) {
+        std::ostringstream text;
+        text.precision(2);
+        text<<"Grains this small are limited to "<<speedLimit(sc.substeps,radius)<<" m/s and fall too slowly. Increase the grain size";
+        manifest["warning"]=text.str();
+    }
     manifest["events"]={{"recorded",sc.eventCapacity>0},{"impact_speed",sc.impactSpeed}};
     manifest["reproducible"]=job.params.reproducible;
     manifest["deep_contacts"]=job.params.deepContacts;

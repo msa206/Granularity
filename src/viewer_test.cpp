@@ -1,7 +1,9 @@
+#include "cancel.h"
 #include "viewer.h"
 #include "fatal.h"
 #include <cstdio>
 #include <cstring>
+#include <future>
 
 #define REQUIRE(c) do { if (!(c)) { std::fprintf(stderr, "Failed at %d: %s\n", __LINE__, #c); return 1; } } while (false)
 
@@ -56,6 +58,12 @@ static int budgetAndPlayback() {
     auto large = sand(100000000);
     REQUIRE(!large.problem && large.storage.capacity >= 100000000 && large.storage.mapped);
     REQUIRE(!sand(5000000).problem && !sand(5000000).storage.mapped);
+    // Only the copies for Reset go to system RAM as long as that's enough
+    uint64_t need = planScene(Preset::SandDrop, 30000000, {96*gb, 80*gb, 0, kMaxIndexedParticles, true}).gpu;
+    auto tight = planScene(Preset::SandDrop, 30000000, {need - gb/2, 80*gb, 0, kMaxIndexedParticles, true});
+    REQUIRE(!tight.problem && tight.storage.startInRam && !tight.storage.mapped && tight.gpu <= need - gb/2 && tight.gpu > need - gb);
+    REQUIRE(planScene(Preset::SandDrop, 30000000, {need - gb, 80*gb, 0, kMaxIndexedParticles, true}).storage.mapped);
+    REQUIRE(planScene(Preset::SandDrop, 30000000, {need - gb/2, 80*gb, 0, kMaxIndexedParticles, false}).problem);
     auto wall = planScene(Preset::Shatter, 100000000, pc);
     REQUIRE(!wall.problem && wall.storage.mapped && wall.wallBytes > 0);
     REQUIRE(planScene(Preset::Shatter, 100000000, {16*gb, 80*gb, 0, kMaxIndexedParticles, true}).problem);
@@ -75,11 +83,25 @@ static int budgetAndPlayback() {
     REQUIRE(sand(100000000).problem);
 
     PlaybackClock clock;
-    REQUIRE(clock.advance(1. / 60, 1, 12, 0.5f, false, false) == 12);
-    REQUIRE(clock.advance(1., 1, 12, 50, true, true) == 1);
-    REQUIRE(clock.advance(0, 1, 12, 0, true, true) == 0); // no catch-up
+    clock.measure(0.5f);
+    clock.tick(1. / 60, 1);
+    REQUIRE(clock.take(12, 14) == 12 && clock.take(12, 14) == 0);
+    clock.perStepMs = 4;
+    clock.tick(1. / 60, 1);
+    REQUIRE(clock.take(12, 14) == 3 && clock.take(12, 2) == 1);
+    clock.perStepMs = 50;
+    clock.tick(1., 1);
+    REQUIRE(clock.take(12, 14, true) == 1);        // too heavy for one frame, but it still moves
+    for (int f = 0; f < 60; ++f) clock.tick(1. / 60, 1);   // the same step going on all this time
     REQUIRE(clock.rate < 0.05f);
-    REQUIRE(clock.advance(1. / 60, 1, 12, 0.5f, true, false) == 1);
+    REQUIRE(clock.remainder < 2.1 / 60);           // no catch-up
+    clock = {};
+    clock.tick(1. / 60, 1);
+    REQUIRE(clock.take(12, 14, true) == 1);
+    REQUIRE(std::abs(smoothFrameMs(60, true) - 16.67f) < 0.01f);
+    REQUIRE(std::abs(smoothFrameMs(144, true) - 13.89f) < 0.01f);
+    REQUIRE(std::abs(smoothFrameMs(240, true) - 16.67f) < 0.01f);
+    REQUIRE(std::abs(smoothFrameMs(144, false) - 16.67f) < 0.01f);
     return 0;
 }
 
@@ -200,6 +222,119 @@ static int compareStorage() {
     return 0;
 }
 
-int main(int argc, char**) {
+// A step split over many displayed frames has to give exactly the result of an uninterrupted one,
+// also when something else needs the scene, replaces it or resets it halfway.
+static int compareLiveSteps() {
+    setFatalQuiet(true);
+    constexpr float share = 0.3f;                  // ms per displayed frame, to interrupt often
+    for (auto [preset, grains] : {std::pair{Preset::SandColumn, 1500000u}, {Preset::WetSand, 600000u},
+                                  {Preset::JellyInSand, 600000u}, {Preset::Shatter, 600000u}}) {
+        const Scene scene = buildScene(preset, grains, 7, true);
+        const uint32_t cap = uint32_t(scene.pos.size()) + 1000;
+        SimParams params;
+        std::copy_n(scene.mat, kMaxMaterials, params.mat);
+        params.dt = 1.f / (60 * scene.substeps);
+        params.reproducible = true;
+        Sim sim;
+        std::vector<Vec4> x, v, refX, refV;
+        uint32_t broken = 0;
+        constexpr int batches = 6, steps = 7;
+        auto same = [&] {
+            sim.readState(x, v);
+            return !sim.stats().badParticles && x.size() == refX.size() && v.size() == refV.size()
+                && !std::memcmp(x.data(), refX.data(), x.size() * sizeof(Vec4))
+                && !std::memcmp(v.data(), refV.data(), v.size() * sizeof(Vec4)) && sim.stats().brokenLinks == broken;
+        };
+        for (bool mapped : {false, true}) {
+            sim.load(scene, false, {cap, mapped});
+            if (!mapped) {
+                for (int k = 0; k < batches; ++k) sim.step(params, steps);
+                sim.readState(refX, refV);
+                broken = sim.stats().brokenLinks;
+                sim.reset();
+            }
+            for (int pass = 0; pass < 3; ++pass) {
+                int pauses = 0;
+                for (int k = 0; k < batches; ++k) {
+                    sim.begin(params, steps);
+                    // The last pass only starts each step. The next begin() or readState() completes it.
+                    while (pass < 2 && !sim.work(share)) ++pauses;
+                    if (pass == 2) sim.work(share);
+                }
+                if (pass < 2) REQUIRE(pauses > batches && !sim.busy());
+                REQUIRE(same() && !sim.busy());
+                sim.begin(params, steps);
+                REQUIRE(!sim.work(share) && sim.busy());
+                // The app does this on another thread, so the window can keep responding
+                std::async(std::launch::async, [&] {
+                    if (pass == 1) sim.load(scene, false, {cap, mapped, 0, true});
+                    else sim.reset();
+                }).get();
+                REQUIRE(!sim.busy());
+            }
+            // Clicks and pouring in the middle of a step wait for it
+            std::vector<Vec4> after[2];
+            for (bool live : {false, true}) {
+                sim.reset();
+                for (int k = 0; k < 3; ++k) {
+                    if (live) { sim.begin(params, steps); sim.work(share); }
+                    else sim.step(params, steps);
+                    Vec3 hit;
+                    sim.pick({0, .3f, -3}, {0, 0, 1}, &hit);
+                    if (live) { sim.begin(params, steps); sim.work(share); }
+                    else sim.step(params, steps);
+                    sim.add({{0, scene.boxMax.y * .9f, 0, scene.pos[0].w}}, {{0, -1, 0, 0}}, {0});
+                }
+                sim.readState(after[live], v);
+            }
+            REQUIRE(after[0].size() == after[1].size());
+            REQUIRE(!std::memcmp(after[0].data(), after[1].data(), after[0].size() * sizeof(Vec4)));
+        }
+        // Usual playback settings, including grains going to sleep
+        params.reproducible = false;
+        sim.load(scene, false, {cap});
+        for (int k = 0; k < 20; ++k) {
+            sim.begin(params, steps);
+            while (!sim.work(share));
+        }
+        sim.finish();
+        REQUIRE(!sim.stats().badParticles && sim.count() == scene.pos.size());
+    }
+    return 0;
+}
+
+// Loading stops soon after a cancel, and the simulator still works afterwards.
+static int cancelLoading() {
+    const auto cancelled = [](auto job) {
+        return std::async(std::launch::async, [&] {
+            std::atomic<bool> stop = true;
+            cancelFlag = &stop;
+            bool stopped = false;
+            try { job(); } catch (const Cancelled&) { stopped = true; }
+            cancelFlag = nullptr;
+            return stopped;
+        }).get();
+    };
+    REQUIRE(cancelled([] { buildScene(Preset::SandDrop, 3000000); }));
+    REQUIRE(cancelled([] { buildScene(Preset::Shatter, 1500000, 7, true); }));
+    const Scene scene = buildScene(Preset::SandDrop, 200000);
+    SimParams params;
+    std::copy_n(scene.mat, kMaxMaterials, params.mat);
+    Sim sim;
+    for (bool mapped : {false, true}) {
+        sim.load(scene);
+        sim.begin(params, 4);
+        REQUIRE(cancelled([&] { sim.load(scene, false, {300000, mapped}); }));
+        sim.releaseScene();
+        sim.load(scene, false, {300000, mapped});
+        sim.step(params, 4);
+        sim.finish();
+        REQUIRE(!sim.stats().badParticles && sim.count() == scene.pos.size());
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--live")) return compareLiveSteps() || cancelLoading();
     return argc > 1 ? compareStorage() : budgetAndPlayback();
 }

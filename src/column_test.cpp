@@ -119,7 +119,7 @@ int main(int argc,char** argv) try {
     puts("seed,particles,d_mm,h_mm,aspect,mass_kg,packing,steps_per_60Hz,refresh,initial_speed_m_s,reference_mm,front_mm,error_pct,farthest_mm,speed_m_s,boundary,full,status");
     for(int k=4+int(refresh);k<argc;k++){
         int steps=std::stoi(argv[k]);
-        if(steps<12||steps>192)throw std::runtime_error("Use 12 to 192 substeps");
+        if(steps<12||steps>kMaxSubsteps)throw std::runtime_error("Use 12 to 512 substeps");
         Scene s=prepare(d,aspect,seed,steps);
         if(s.pos.empty())throw std::runtime_error("Empty column");
         Sim sim;
