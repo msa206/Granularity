@@ -1,6 +1,6 @@
 # Granularity (next version)
 
-Optional smooth surfaces instead of balls, many more grains without a new bake, flesh that rips, mud that flows like mud and a new layout for the simulator.
+Optional smooth surfaces instead of balls, upres for millions more grains at little cost, flesh that rips, mud that flows like mud and a new layout for the simulator.
 
 Surfaces
 
@@ -31,7 +31,7 @@ Simulator
 - Dry sand runs about 1.4 times as fast in scenes with a million grains.
 - Scenes too heavy for real time slow down only as much as your PC needs.
 - Double-click a slider to type an exact value.
-- New **Split grains** slider under **View**. It shows many small grains for each simulated one, so a scene looks far bigger than what your PC has to compute. **Export to Blender** takes them along.
+- New **Upres** slider under **View**. It shows many small grains for each simulated one. The physics take no longer, so it's a cheap way to get millions more grains on screen. **Export to Blender** takes them along.
 - Blocks of sand start with a flat top.
 - Fixed grains drifting out of a falling block in scenes with millions of grains.
 - Fixed shadows ending in a straight line across sand that spreads far. They now reach every grain, however far it goes.
@@ -39,7 +39,7 @@ Simulator
 
 Blender
 
-- New **Split each grain into** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes.
+- New **Upres** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes.
 - Dry sand bakes about 10% faster.
 - Fixed undo dropping a bake that is still running.
 

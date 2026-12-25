@@ -19,7 +19,7 @@ Set **Preset** to **Flesh ripping** to watch clamps tear a slab of meat apart. *
 
 To see mud, jelly, cloth, brick or flesh as smooth surfaces instead of grains, click **Surfaces** above the 3D view. The physics stay the same.
 
-To make a scene look like it has far more grains, select **View** in the Scene panel and raise **Split grains**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and take just as long, so raise **Grains** instead if you need finer detail in how the sand moves.
+For millions more grains at little cost, select **View** in the Scene panel and raise **Upres**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and take no longer, so raise **Grains** instead if you need finer detail in how the sand moves.
 
 Scenes too heavy for real time play in slow motion so the sand moves smoothly. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
 
@@ -56,9 +56,9 @@ Choose **Source** to fill a closed mesh with particles or **Emitter** to release
 
 If you see surfaces in Granularity, they come along as meshes with ready-made materials. To change one's color, edit the **Color** node of its material.
 
-If **Split grains** is on, the export has the small grains. The export window shows how big an animation will get, about 25 MB per frame for a million of them.
+If **Upres** is on, the export has the small grains. The export window shows how big an animation will get, about 25 MB per frame for a million of them.
 
-An animation has a `.pc2` file for its grains, a `.usdc` file for surfaces and split grains, or both. Keep them beside the `.blend` with their original names.
+An animation has a `.pc2` file for its grains, a `.usdc` file for surfaces and upres, or both. Keep them beside the `.blend` with their original names.
 
 ## Optional Blender add-on
 
@@ -71,9 +71,9 @@ An animation has a `.pc2` file for its grains, a `.usdc` file for surfaces and s
 
 Use **Playback → Play Full** to replay all baked particles.
 
-### More grains without a new bake
+### Get more grains with upres
 
-Raise **Split each grain into** to show and render many small grains in place of each baked one. A bake of 10,000 grains split into 100 looks like a million. It works on finished bakes and doesn't change them.
+Raise **Upres** to show and render many small grains in place of each baked one. At 100, a bake of 10,000 grains looks like a million. It works on finished bakes and doesn't change them.
 
 The small grains follow the baked ones, so the shape and motion of a pile stay the same. Bake more grains if you need finer detail in how it moves. The most is 1,000 for each grain and 20 million in total.
 
@@ -98,7 +98,7 @@ Grips are ordinary meshes. Move, scale and animate them to pull, twist or lift a
 
 ### Export Alembic
 
-Select a baked particle or effect object. Under **Granularity → Export**, choose **Alembic**, click **Export Alembic** and save the `.abc` file. Enable **Use scene frame range** to export a shorter clip. The file includes every particle even if you display fewer in the viewport, and the surfaces while they are shown. If grains are split, it has the small ones, so check the size per frame under **Export** first.
+Select a baked particle or effect object. Under **Granularity → Export**, choose **Alembic**, click **Export Alembic** and save the `.abc` file. Enable **Use scene frame range** to export a shorter clip. The file includes every particle even if you display fewer in the viewport, and the surfaces while they are shown. With **Upres** on, it has the small ones, so check the size per frame under **Export** first.
 
 ### Materials
 

@@ -430,7 +430,7 @@ struct App : ProjectSettings {
                         // Small grains have a speed and size in every frame. Their number changes
                         const double size=(split>1 ? 25.6 : 12.)*blendGrains*blender.frames/1e6;
                         snprintf(text,sizeof text,"%.1f MB%s",size,blendSurfaces ? " plus the surfaces" : "");
-                        ui::rowText("Motion file",text,split>1 ? "For the small grains that are there now. The file gets smaller with Split grains off."
+                        ui::rowText("Motion file",text,split>1 ? "For the small grains that are there now. The file gets smaller with Upres off."
                                                                : "For the grains that are there now.");
                     }
                 }
@@ -1846,9 +1846,9 @@ struct App : ProjectSettings {
         warn("sticky", tooWeak, tooWeak ? std::string(scene.matName[weak]) + " needs a higher Quality under World to reach full stickiness." : "");
         warn("surfaces", wrappable() && !skinFits, "Not enough graphics memory for surfaces. Try fewer grains.");
         const bool splitting = live && fineSplit == split && split > 1, all = splitting && fineMost && picture.count;
-        warn("split memory", splitting && !fineMost, "Not enough graphics memory to split the grains.");
-        warn("split", all && !picture.fine, "This scene has too many grains to split them.");
-        snprintf(text, sizeof text, "Split into %d. More of them would be too many to draw.", fine.each());
+        warn("split memory", splitting && !fineMost, "Not enough graphics memory for upres.");
+        warn("split", all && !picture.fine, "This scene has too many grains for upres.");
+        snprintf(text, sizeof text, "Upres is at %dx. More would be too many grains to draw.", fine.each());
         warn("split less", all && picture.fine && fine.each() < split, text);
         // This one can come and go all the time. It has to last, and once dismissed it stays away until the next scene
         if (!live || paused || clock.rate >= 0.97f) smoothAt = ImGui::GetTime();
@@ -2210,8 +2210,8 @@ struct App : ProjectSettings {
             int c = (int)color;
             if (ui::rowChoice("Color by", &c, "Material\0Speed\0Pressure\0Awake or resting\0")) color = (ColorMode)c;
             if (wrappable()) { ui::row("Show"); showSwitch(); }
-            ui::row("Split grains", &split, 1, Split::kMost, split > 1 ? "into %d" : "off",
-                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same, and take just as long.", kLog);
+            ui::row("Upres", &split, 1, Split::kMost, split > 1 ? "%dx" : "off",
+                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and take no longer.", kLog);
             if (!editing && picture.fine) ui::rowText("Shown as", withCommas(picture.count) + " grains");
             ui::row("Crevice shading", &ao, 0.0f, 2.0f, "%.2f");
             if (custom && !editing && !run.streams.empty()) ui::row("Show emitters", &editor.guides);

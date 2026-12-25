@@ -134,8 +134,8 @@ class SandSettings(bpy.types.PropertyGroup):
         ("SURFACES", "Surfaces", "Show solids, cloth and mud as smooth meshes. Loose grains stay grains. "
                                  "Making the meshes adds some time to each bake")],
         default="GRAINS", update=show_changed)
-    split: IntProperty(name="Split each grain into", default=1, min=1, max=split.MOST, soft_max=200, update=split_changed,
-        description="Show and render many small grains in place of each baked one, also known as upres or interpolation. "
+    split: IntProperty(name="Upres", default=1, min=1, max=split.MOST, soft_max=200, update=split_changed,
+        description="Show and render this many small grains in place of each baked one, for far more grains without more physics. "
                     "Works on finished bakes and needs no new one. The motion stays the same")
     surface_smooth: FloatProperty(name="Smoothness", default=3, min=1, max=6, precision=1, step=10,
         description="How far the surface of mud and other loose grains smooths over its bumps")
@@ -1203,7 +1203,7 @@ def draw_export(layout, context):
         take = playback.loaded(grains["sand_manifest"]) if grains else None
         if take and split.number(grains, take) > 1 and skins.uncovered(grains, take) != []:
             size = split.most(take) * split.number(grains, take) * split.BYTES
-            body.label(text=f"Small grains: ~{max(1, size / 1e6):,.0f} MB per frame", icon='INFO')
+            body.label(text=f"With upres: ~{max(1, size / 1e6):,.0f} MB per frame", icon='INFO')
     if s.format == "Alembic":
         body.operator("sand.export_alembic", text="Export Alembic…", icon='EXPORT')
     else:
