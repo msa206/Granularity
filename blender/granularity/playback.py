@@ -108,22 +108,26 @@ def grain_nodes(obj, materials, viewport_only=False):
 
     geo = node("NodeGroupInput", -860, 520).outputs[0]
     radius = attr("radius", "FLOAT", 190)
-    points = node("GeometryNodeMeshToPoints", 80, 480)
-    link(geo, points.inputs["Mesh"])
-    link(radius, points.inputs["Radius"])
+
+    def as_points(x, y):
+        n = node("GeometryNodeMeshToPoints", x, y)
+        link(geo, n.inputs["Mesh"])
+        link(radius, n.inputs["Radius"])
+        return n
+
     if viewport_only:
-        link(points.outputs[0], node("NodeGroupOutput", 310, 480).inputs[0])
+        link(as_points(80, 480).outputs[0], node("NodeGroupOutput", 310, 480).inputs[0])
         obj.modifiers.new("Granularity · live points", "NODES").node_group = tree
         return
     switch = node("GeometryNodeSwitch", 405, 260)
     switch.input_type = "GEOMETRY"
     link(node("GeometryNodeIsViewport", 90, 200).outputs[0], switch.inputs["Switch"])
-    link(points.outputs[0], switch.inputs["True"])
     link(switch.outputs[0], node("NodeGroupOutput", 660, 260).inputs[0])
     obj.modifiers.new("Granularity · display", "NODES").node_group = tree
     if obj["sand_stream"] in ("dust","powder"):
         # The preview stays cheap. At render time the particles describe
         # overlapping clouds of density, each with its own time-varying radius.
+        link(as_points(80, 480).outputs[0], switch.inputs["True"])
         mat = bpy.data.materials.new("Granularity · plume")
         mat.use_nodes = True
         shader = mat.node_tree
@@ -165,6 +169,7 @@ def grain_nodes(obj, materials, viewport_only=False):
         link(ball, smooth.inputs[0])
         ball = smooth.outputs[0]
     join = node("GeometryNodeJoinGeometry", 140, 0)
+    preview = node("GeometryNodeJoinGeometry", 140, 480)
     for j, desc in enumerate(materials):
         y = -550 * j
         mat = bpy.data.materials.new("Sand · " + desc["name"])
@@ -182,6 +187,11 @@ def grain_nodes(obj, materials, viewport_only=False):
         link(radius, inst.inputs["Scale"])
         link(next(s for s in orientation.outputs if s.enabled),inst.inputs["Rotation"])
         link(material.outputs[0], inst.inputs["Instance"])
+        points = as_points(-490, y + 480)
+        colored = node("GeometryNodeSetMaterial", -300, y + 480)
+        colored.inputs["Material"].default_value = mat
+        link(points.outputs[0], colored.inputs[0])
+        shown = colored.outputs[0]
         if len(materials) > 1:
             test = node("FunctionNodeCompare", -485, y)
             test.data_type = "INT"
@@ -191,7 +201,14 @@ def grain_nodes(obj, materials, viewport_only=False):
             link(key, left)
             right.default_value = desc["key"]
             link(test.outputs[0], inst.inputs["Selection"])
+            link(test.outputs[0], points.inputs["Selection"])
+            # Points that are joined can only have one material
+            apart = node("GeometryNodeGeometryToInstance", -110, y + 480)
+            link(shown, apart.inputs[0])
+            shown = apart.outputs[0]
+        link(shown, preview.inputs[0])
         link(inst.outputs["Instances"], join.inputs[0])
+    link(preview.outputs[0], switch.inputs["True"])
     link(join.outputs[0], switch.inputs["False"])
 
 

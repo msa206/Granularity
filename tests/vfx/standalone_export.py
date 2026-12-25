@@ -189,6 +189,15 @@ def verify(folder):
             assert len(scene.objects["Slide.obj"].data.polygons) == 2
         else:
             assert len(obj.data.materials) == 2
+        # Points in the viewport have the colors of the materials too
+        scene.frame_set(13)
+        colors = []
+        for instance in bpy.context.evaluated_depsgraph_get().object_instances:
+            if instance.object.type == "POINTCLOUD":
+                points = instance.object.data
+                assert len(set(value.value for value in points.attributes["grain_material"].data)) == 1
+                colors += [m.name for m in points.materials]
+        assert sorted(colors) == sorted(m.name for m in obj.data.materials), colors
         if mode == 0:
             assert len(obj.data.vertices) == 2500 and len(obj.modifiers) == 1
             first = np.empty((2500, 3), np.float32)

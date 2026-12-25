@@ -337,6 +337,9 @@ def check():
                 print("VIEWPORT INSTANCES", instances, flush=True)
                 s.viewport = "POINTS"
                 assert not modifier.show_viewport and len(obj.data.vertices) == count
+                shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).evaluated_geometry()
+                assert len(shown.pointcloud.points) == count
+                assert [m.original for m in shown.pointcloud.materials] == list(obj.data.materials)
                 s.viewport = "SPHERES"
                 assert modifier.show_viewport and len(obj.modifiers) == 2
                 check_roles(scene)

@@ -212,6 +212,7 @@ def display(obj, slots, growing):
     link(sphere.outputs[0], smooth.inputs[0])
     material_key = field("grain_material", "INT", -180)
     join = node("GeometryNodeJoinGeometry", 320, 210)
+    preview = node("GeometryNodeJoinGeometry", 320, 400)
     for index, slot in enumerate(slots):
         y = 60 - 460 * index
         info = data["materials"][slot]
@@ -224,6 +225,9 @@ def display(obj, slots, growing):
         link(points.outputs[0], inst.inputs["Points"])
         link(apply.outputs[0], inst.inputs["Instance"])
         link(radius, inst.inputs["Scale"])
+        colored = node("GeometryNodeSetMaterial", -50, y+230)
+        colored.inputs["Material"].default_value = mat
+        own, shown = points.outputs[0], colored.outputs[0]
         if len(slots) > 1:
             test = node("FunctionNodeCompare", -235, y+50)
             test.data_type = "INT"
@@ -232,11 +236,20 @@ def display(obj, slots, growing):
             link(material_key, left)
             right.default_value = slot
             link(test.outputs[0], inst.inputs["Selection"])
+            # Points lose their material when they are separated, and can only have one when they are joined
+            part = node("GeometryNodeSeparateGeometry", -235, y+230)
+            link(own, part.inputs[0])
+            link(test.outputs[0], part.inputs["Selection"])
+            apart = node("GeometryNodeGeometryToInstance", 135, y+230)
+            link(shown, apart.inputs[0])
+            own, shown = part.outputs[0], apart.outputs[0]
+        link(own, colored.inputs[0])
+        link(shown, preview.inputs[0])
         link(inst.outputs[0], join.inputs[0])
     switch = node("GeometryNodeSwitch", 560, 400)
     switch.input_type = "GEOMETRY"
     link(node("GeometryNodeIsViewport", 320, 520).outputs[0], switch.inputs["Switch"])
-    link(points.outputs[0], switch.inputs["True"])
+    link(preview.outputs[0], switch.inputs["True"])
     link(join.outputs[0], switch.inputs["False"])
     link(switch.outputs[0], node("NodeGroupOutput", 800, 400).inputs[0])
     obj.modifiers.new("Render grains", "NODES").node_group = tree
