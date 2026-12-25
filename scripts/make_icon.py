@@ -21,9 +21,10 @@ FPS, FRAMES = 60, 132
 TOP = .104                       # height of the sand, in a tray that is 1 wide
 # The letter runs along a circle of this radius and has this width. It rises this far through this depth of sand.
 # rings are how far from the letter the ripples are. The small sizes have a bolder letter and no ripples.
+# A G is open on the right and the sun is on its left, so it only looks centered a bit to the right and down.
 MODELS = {
-    "fine": dict(grain=.0036, radius=.275, bar=.065, width=.075, rise=.125, depth=.095, rings=(.115, .168, .221)),
-    "bold": dict(grain=.0050, radius=.285, bar=.055, width=.115, rise=.135, depth=.095, rings=())}
+    "fine": dict(grain=.0036, radius=.275, bar=.065, width=.075, rise=.125, depth=.095, rings=(.115, .168, .221), shift=(.03, -.012)),
+    "bold": dict(grain=.0050, radius=.285, bar=.055, width=.115, rise=.135, depth=.095, rings=(), shift=(.025, -.013))}
 PICTURES = {"fine": 2048, "bold": 1024}
 SIZES = {16: "bold", 20: "bold", 24: "bold", 32: "bold", 40: "fine", 48: "fine", 64: "fine", 128: "fine", 256: "fine"}
 # From the bottom of the sand to the top, and where each layer ends
@@ -37,7 +38,8 @@ def simulate(name):
     model = MODELS[name]
     radius, width, base = model["radius"], model["width"], TOP - model["depth"]
     around = np.radians(np.linspace(46, 362.5, 320))
-    letter = LineString([*zip(radius * np.cos(around), radius * np.sin(around)), (model["bar"], .012)])
+    letter = [*zip(radius * np.cos(around), radius * np.sin(around)), (model["bar"], .012)]
+    letter = LineString(np.array(letter) + model["shift"])
 
     def rounded(half, corner):
         return box(corner - half, corner - half, half - corner, half - corner).buffer(corner, 24)
