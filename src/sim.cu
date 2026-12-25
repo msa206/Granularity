@@ -1390,8 +1390,9 @@ DEV float3 ramp(float t) {                 // dark blue, teal, yellow, red
 }
 
 // Every grain looks a bit different from the others of its material, unless it's `even`
+// A past frame has a speed in place of the displacement
 __global__ void kRender(P p, int mode, bool even, uint32_t hidden, const float4* __restrict__ pos, const uint64_t* __restrict__ move,
-                        const uint32_t* __restrict__ phase, const float* __restrict__ pressure,
+                        const float* __restrict__ speed, const uint32_t* __restrict__ phase, const float* __restrict__ pressure,
                         float4* __restrict__ out) {
     uint32_t i = IDX;
     if (i >= p.n) return;
@@ -1399,7 +1400,7 @@ __global__ void kRender(P p, int mode, bool even, uint32_t hidden, const float4*
     uint32_t w = __float_as_uint(x.w);
     float3 col;
     if (mode == (int)ColorMode::Speed)
-        col = ramp(sqrtf(length(motionOf(p, w, unpackMove(move[i], p.unit))) * p.invDt / 5.0f));
+        col = ramp(sqrtf((speed ? speed[i] : length(motionOf(p, w, unpackMove(move[i], p.unit))) * p.invDt) / 5.0f));
     else if (mode == (int)ColorMode::Pressure) col = ramp(pressure[i] * 25.0f);
     else if (mode == (int)ColorMode::Awake) col = w & kAsleep ? f3(0.16f, 0.22f, 0.34f) : f3(0.96f, 0.62f, 0.20f);
     else col = p.mat[materialOf(w)].color * (even ? 1.0f : shadeOf((phase[i] >> 16) / 65535.0f));
@@ -1608,6 +1609,7 @@ struct Sim::Impl {
     // friction data, and the extra capacity for pouring, are not duplicated.
     Buf<float4> initialPos;
     Buf<uint2> identity, identityOut, initialIdentity;
+    bool numbered = false;                 // the scene was loaded with identity tracking. Otherwise it's only for pictures
     Buf<ParticleSample> samples;
     Buf<GridG> grids;
     Buf<double3> impulses;
@@ -1637,6 +1639,51 @@ struct Sim::Impl {
     SimStats initialStats;
     bool initialSandOnly = false, initialAnySpin = false;
 
+    // For the timeline, see past.cuh
+    std::function<void(const Moment&)> onFrame;
+    int frameLength = 0, frameDone = 0;    // substeps of a frame, and of the current one so far
+    bool frameMoved = true;                // since the last one was recorded
+    Buf<uint8_t> packed;                   // the frame that is on its way to system RAM
+    struct Past {
+        bool on = false;                   // it's shown in place of the current state
+        uint32_t n = 0, looked = 0;        // grains in it, and those that have a look here
+        uint64_t revision = 0, linked = 0; // linked: the one that `links` or `wall` are from
+        struct { Buf<uint8_t> data; uint32_t n = 0; } frame[2];
+        const uint32_t* brokenBits = nullptr;
+        Buf<uint32_t> look, phase, places; // places: of the scene's grains in a wall
+        Buf<float4> pos;
+        Buf<float> pressure, speed;
+        Buf<uint2> ids;
+        Buf<LinkG> links;
+        Buf<BondBlock> wall;
+    } past;
+    template <class F> void eachPast(F f) {
+        for (auto& k : past.frame) f(k.data);
+        f(past.look); f(past.phase); f(past.places); f(past.pos); f(past.pressure); f(past.speed); f(past.ids); f(past.links); f(past.wall);
+    }
+    int toFrame() const { return onFrame ? frameLength - frameDone : INT_MAX; }
+    void pass(int steps, const P& p) {     // so many more substeps are done
+        frameMoved = true;
+        frameDone += steps;
+        if (!onFrame || frameDone < frameLength) return;
+        frameDone = 0;
+        onFrame({last, std::exchange(frameMoved, false), {p.ball.x, p.ball.y, p.ball.z}, p.ballRadius});
+    }
+    void passStill(int steps) {            // nothing has moved in them
+        if (!onFrame) return;
+        for (frameDone += steps; frameDone >= frameLength; frameDone -= frameLength)
+            onFrame({last, std::exchange(frameMoved, false), {}, 0});
+    }
+    void number();                         // the grains, in the order they are in now
+    LinkView pastLinks();
+    void render(const SimParams& sp, ColorMode mode, bool even, uint32_t hidden, float4* out) {
+        P p = params(sp);
+        if (past.on) {
+            p.n = past.n;
+            run(kRender, p.n, p, (int)mode, even, hidden, past.pos.p, nullptr, past.speed.p, past.phase.p, past.pressure.p, out);
+        } else run(kRender, n, p, (int)mode, even, hidden, pos[cur].p, move[cur].p, nullptr, phase.p, pressure.p, out);
+    }
+
     template <class F> void eachBuffer(F f) {
         f(wall); f(wallLengths); f(wallIndices);
         f(initialSize); f(compaction); f(linkMemory); f(impulses); f(held); f(heldIndex);
@@ -1645,7 +1692,8 @@ struct Sim::Impl {
         f(reference); f(pos[0]); f(pos[1]); f(sorted); f(grabOff); f(move[0]); f(move[1]); f(spin[0]); f(spin[1]); f(hist); f(hist2); f(roll); f(list); f(list2);
         f(used); f(used2); f(known); f(known2); f(active); f(activeCount); f(phase); f(order); f(inv); f(cell); f(slot); f(cellStart); f(tmpU);
         f(broken); f(brokenBits); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan); f(tasks.counts);
-        f(initialPos); f(initialMove); f(initialPhase); f(initialLinks);
+        f(initialPos); f(initialMove); f(initialPhase); f(initialLinks); f(packed);
+        eachPast(f);
     }
 
     StatsG* statsHost = nullptr;           // pinned ring
@@ -2341,6 +2389,8 @@ void Sim::releaseScene() {
     d->contactSpan.alloc(1);
     d->heldStart.clear();
     d->n = d->cap = 0;
+    d->onFrame = {};
+    d->past = {};
 }
 
 void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
@@ -2348,6 +2398,9 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     finish();
     Impl& m = *d;
     m.clearLinkPasses();
+    m.onFrame = {};
+    m.eachPast([](auto& b) { b.release(); });
+    m.past = {};
     const uint32_t limit = storage.capacity ? storage.capacity : kMaxParticles;
     if (limit > kMaxIndexedParticles || s.pos.size() > limit)
         fatal("This scene has %zu particles, the limit is %u", s.pos.size(), limit);
@@ -2472,6 +2525,7 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
         nv+=g.deformation.size(); ni+=g.triangles.size();
     }
     m.grids.upload(grids.data(),grids.size());
+    m.numbered = trackIdentity;
     m.identity.alloc(trackIdentity ? n : 0);
     m.identityOut.alloc(trackIdentity ? n : 0);
     m.initialIdentity.alloc(trackIdentity ? m.n : 0);
@@ -2545,12 +2599,16 @@ void Sim::reset() {
     m.phase.restore(m.initialPhase, m.stream);
     m.identity.restore(m.initialIdentity, m.stream);
     m.nextId = uint64_t(m.n) + 1;
+    m.past.on = false;
+    m.frameDone = 0;
+    m.frameMoved = true;
     if (m.eventCount.p) CK(cudaMemsetAsync(m.eventCount.p,0,sizeof(uint32_t),m.stream));
     m.links.restore(m.initialLinks, m.stream);
     if (m.wall.p) {
         m.run(kWallIndices, m.n, m.n, m.wallIndices.p, (const uint32_t*)nullptr);
         m.run(kHealWall, uint32_t(m.wall.n * 32), uint32_t(m.wall.n), m.wall.p);
     }
+    if (m.identity.p && !m.numbered) m.number();
     if(m.impulses.p)CK(cudaMemsetAsync(m.impulses.p,0,m.impulses.n*sizeof(double3),m.stream));
     if(m.compaction.p)CK(cudaMemsetAsync(m.compaction.p,0,m.compaction.n*sizeof(float),m.stream));
     if(m.linkMemory.p)CK(cudaMemsetAsync(m.linkMemory.p,0,m.linkMemory.n*sizeof(float2),m.stream));
@@ -2599,7 +2657,12 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     m.reproducible=sp.reproducible;
     if(m.refreshContacts!=sp.refreshContacts){m.refreshContacts=sp.refreshContacts;m.disturb();m.wakeAll=true;}
     m.observing = bool(observer) || m.reproducible || sp.deepContacts || m.models || m.refreshContacts;
-    if (!m.n || substeps <= 0) return;
+    if (substeps <= 0) return;
+    if (const int length = std::max(1, (int)std::lround(1 / (60.0 * sp.dt))); length != m.frameLength) {
+        if (m.frameDone) m.frameDone = std::min((int)std::lround(double(m.frameDone) * length / m.frameLength), length - 1);
+        m.frameLength = length;
+    }
+    if (!m.n) { m.passStill(substeps); return; }
     m.poll();
     ++m.serial;
     if (sp.ball || m.grabbed) m.disturb();
@@ -2623,6 +2686,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.last.gpuMs = 0.001f;
         m.last.gpuSubsteps = substeps;
         if (observer) for (int i = 1; i <= substeps; ++i) observer(i);
+        m.passStill(substeps);
         return;
     }
     ++m.revision;
@@ -2666,7 +2730,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         p.ball = from + p.ballMove * (float)(k + 1);
         p.seed = m.substepCount;
         if (m.rebuildNow || m.listAge >= m.listLife) {
-            m.buildLists(p, substeps - k, cacheWall);
+            m.buildLists(p, std::min(substeps - k, m.toFrame()), cacheWall);
             p.fx.ids=m.identity.p;
         }
         if (cacheWall) m.cacheRows();
@@ -2676,7 +2740,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.mark("contacts");
         // Reuse positions and friction history in L2. A batch never crosses
         // a list rebuild, a link pass, a grab update or a frame boundary.
-        const int left = std::min(substeps - k, m.listLife - m.listAge);
+        const int left = std::min({substeps - k, m.listLife - m.listAge, m.toFrame()});
         const bool batch = p.tiled && !p.grabbing && !observer && !m.list.host;
         // Plain sand does all of it in one launch. The viewer needs the GPU back soon, so there one takes
         // about 2 ms. Elsewhere Windows still resets a GPU that is busy for 2 s, which leaves slow ones
@@ -2691,8 +2755,9 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         // The same with tasks and with tiles, because it decides about the table, and that changes the rounding
         batched |= steps > 1 && (tasks || tile < (int)m.n);
         const uint32_t* workList = m.flying ? m.active.p : m.activeList();
+        const int last = k + steps == substeps || steps == m.toFrame() ? steps - 1 : steps;   // the one that leaves the pressure behind
         if (tasks) {
-            m.runTasks(p, steps, substeps - 1 - k, workList);
+            m.runTasks(p, steps, last, workList);
             m.slice.launched((const void*)contacts, m.n * steps, m.stream);
         } else for (int base = 0; base < (int)m.n; base += tile) {
             const int end = std::min(base + tile, (int)m.n);
@@ -2708,7 +2773,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
                 if(sp.deepContacts)
                     p.fx.maxProjection=(m.listAge+t+1==m.listLife) ? .20f : kDeepShift/m.listLife;
                 const int i = m.cur ^ (t & 1), o = 1 - i;
-                m.launch(contacts, work, p, range, (int)(k + t + 1 == substeps), workList, m.activeCount.p,
+                m.launch(contacts, work, p, range, (int)(t == last), workList, m.activeCount.p,
                       m.pos[i].p, m.move[i].p, m.spin[i].p, m.list.p, m.used.p, m.hist.p, m.roll.p, m.known.p,
                       m.pos[o].p, m.move[o].p, m.spin[o].p, m.pressure.p);
                 m.slice.launched((const void*)contacts, end - base, m.stream);
@@ -2720,6 +2785,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.substepCount += steps;
         k += steps;
         if (observer) observer(k);
+        m.pass(steps, p);
     }
     m.grips = std::move(gripsTo);
     m.gripsMoved = gripsMove;
@@ -2748,7 +2814,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     m.ringMs[r] = m.slice.on && m.slice.paused ? float(1000 * (m.slice.spent + Slice::now() - m.slice.entered)) : 0.0f;
     m.ringSerial[r] = m.serial;
     m.ringBusy[r] = true;
-    if (m.afterStep) m.afterStep();
+    if (m.afterStep && !m.past.on) m.afterStep();
 }
 
 std::vector<Sim::Stage> Sim::profileStep(const SimParams& p, int substeps) {
@@ -2777,7 +2843,7 @@ void Sim::finish() {
     CK(cudaStreamSynchronize(d->stream));
     d->poll();
 }
-uint32_t Sim::count() const { return d->n; }
+uint32_t Sim::count() const { return d->past.on ? d->past.n : d->n; }
 uint32_t Sim::room() const { return d->cap - d->n; }
 void Sim::add(const std::vector<Vec4>& pos, const std::vector<Vec4>& vel, const std::vector<uint32_t>& phase,
               uint32_t source) {
@@ -2875,10 +2941,10 @@ void Sim::importSemaphore(void* handle) {
     h.handle.win32.handle = handle;
     CK(cudaImportExternalSemaphore(&d->extSem, &h));
 }
-uint64_t Sim::revision() const { return d->revision; }
+uint64_t Sim::revision() const { return d->past.on ? d->past.revision : d->revision; }
 uint64_t Sim::revision(const SimParams& sp, ColorMode mode, uint32_t hidden) {
     Impl& m = *d;
-    m.slice.settle(m.stream);
+    if (!m.past.on) m.slice.settle(m.stream);
     // Editing the view or colors while paused must still update the picture.
     bool changed = mode != m.lastMode || hidden != m.lastHidden;
     m.lastMode = mode;
@@ -2896,30 +2962,34 @@ uint64_t Sim::revision(const SimParams& sp, ColorMode mode, uint32_t hidden) {
         m.renderDt = sp.dt;
         m.renderGravity = sp.gravity;
     }
-    if (changed) ++m.revision;
-    return m.revision;
+    if (changed) {
+        ++m.revision;
+        if (m.past.on) m.past.revision = m.revision;
+    }
+    return revision();
 }
 uint64_t Sim::writeRender(int buffer, const SimParams& sp, ColorMode mode, uint32_t hidden) {
     Impl& m = *d;
-    if (m.rendered[buffer] == revision(sp, mode, hidden)) return m.revision;
-    m.run(kRender, m.n, m.params(sp), (int)mode, false, hidden, m.pos[m.cur].p, m.move[m.cur].p, m.phase.p, m.pressure.p, m.extPtr[buffer]);
-    m.rendered[buffer] = m.revision;
-    return m.revision;
+    const uint64_t now = revision(sp, mode, hidden);
+    if (m.rendered[buffer] == now) return now;
+    m.render(sp, mode, false, hidden, m.extPtr[buffer]);
+    return m.rendered[buffer] = now;
 }
 void Sim::writeColors(void* to, const SimParams& sp, ColorMode mode, uint32_t hidden) {
-    Impl& m = *d;
-    m.slice.settle(m.stream);
-    m.run(kRender, m.n, m.params(sp), (int)mode, true, hidden, m.pos[m.cur].p, m.move[m.cur].p, m.phase.p, m.pressure.p, (float4*)to);
+    if (!d->past.on) d->slice.settle(d->stream);
+    d->render(sp, mode, true, hidden, (float4*)to);
 }
 GrainView Sim::grains() {
+    if (d->past.on) return {(const Vec4*)d->past.pos.p, d->past.n, d->rMax, d->past.phase.p};
     d->slice.settle(d->stream);
     return {(const Vec4*)d->pos[d->cur].p, d->n, d->rMax, d->phase.p};
 }
 WallView Sim::walls(const SimParams& p) {
-    d->slice.settle(d->stream);
+    if (!d->past.on) d->slice.settle(d->stream);
     return {d->ground, d->boxMin.y, p.ballTo, p.ball ? p.ballRadius : 0, d->grids.p, (uint32_t)d->grids.n, d->substepCount};
 }
 LinkView Sim::links() {
+    if (d->past.on) return d->pastLinks();
     d->slice.settle(d->stream);
     LinkView v{(const Link*)d->links.p, d->wall.p ? 0 : d->nLinks, (const uint32_t*)d->identity.p};
     v.wall = d->wall.p;
@@ -3043,12 +3113,11 @@ void Sim::readContacts(std::vector<ContactState>& out) {
 void Sim::trackRenderPoints() {
     auto& m=*d;
     if (m.identity.p) return;
-    // Only used on an independent simulation made for animation export.
     finish();
     m.identity.alloc(m.cap);
-    m.identityOut.alloc(m.cap);
-    if (m.n) m.run(kIdentity,m.n,m.n,1u,0u,m.identity.p);
-    m.nextId=uint64_t(m.n)+1;
+    try { m.identityOut.alloc(m.cap); }
+    catch (...) { m.identity.release(); throw; }
+    m.number();
 }
 
 void Sim::readRenderPoints(std::vector<RenderPoint>& out, std::vector<Vec3>* speed) {
@@ -3056,25 +3125,29 @@ void Sim::readRenderPoints(std::vector<RenderPoint>& out, std::vector<Vec3>* spe
     auto& m=*d;
     // A full export must not require another frame-sized device allocation.
     constexpr uint32_t tile=65536;
-    out.assign(m.n,RenderPoint{});
-    if (speed) speed->resize(m.n);
-    std::vector<float4> pos(std::min(m.n,tile));
+    const uint32_t count=this->count();
+    const float4* from=m.past.on ? m.past.pos.p : m.pos[m.cur].p;
+    const uint2* numbers=m.past.on ? nullptr : m.identity.p;
+    if (speed && m.past.on) throw std::runtime_error("Past frames can't be animated.");
+    out.assign(count,RenderPoint{});
+    if (speed) speed->resize(count);
+    std::vector<float4> pos(std::min(count,tile));
     std::vector<uint64_t> move(speed ? pos.size() : 0);
-    std::vector<uint2> ids(m.identity.p ? pos.size() : 0);
+    std::vector<uint2> ids(numbers ? pos.size() : 0);
     P p{};
     p.rRef=m.rMax;
     p.gdt2=m.lastGdt2;
-    for (uint32_t base=0;base<m.n;base+=tile) {
-        uint32_t n=std::min(tile,m.n-base);
-        CK(cudaMemcpy(pos.data(),m.pos[m.cur].p+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
+    for (uint32_t base=0;base<count;base+=tile) {
+        uint32_t n=std::min(tile,count-base);
+        CK(cudaMemcpy(pos.data(),from+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
         if (speed) CK(cudaMemcpy(move.data(),m.move[m.cur].p+base,n*sizeof(uint64_t),cudaMemcpyDeviceToHost));
-        if (m.identity.p) CK(cudaMemcpy(ids.data(),m.identity.p+base,n*sizeof(uint2),cudaMemcpyDeviceToHost));
+        if (numbers) CK(cudaMemcpy(ids.data(),numbers+base,n*sizeof(uint2),cudaMemcpyDeviceToHost));
         for (uint32_t i=0;i<n;++i) {
-            const auto j=m.identity.p ? ids[i].x-1 : base+i;
+            const auto j=numbers ? ids[i].x-1 : base+i;
             const auto& a=pos[i];
             uint32_t info;
             memcpy(&info,&a.w,sizeof info);
-            if (j>=m.n || out[j].radius || !(info&255) || !std::isfinite(a.x) ||
+            if (j>=count || out[j].radius || !(info&255) || !std::isfinite(a.x) ||
                 !std::isfinite(a.y) || !std::isfinite(a.z))
                 throw std::runtime_error("Invalid particle data. Reset the simulation and try again.");
             out[j]={{a.x,a.y,a.z},radiusOf(p,info),materialOf(info)};
@@ -3088,12 +3161,13 @@ void Sim::readRenderPoints(std::vector<RenderPoint>& out, std::vector<Vec3>* spe
 
 std::vector<uint32_t> Sim::countMaterials() {
     finish();
+    const GrainView grains=this->grains();
     std::vector<uint32_t> counts(kMaxMaterials);
     constexpr uint32_t tile=1u<<20;
-    std::vector<float4> pos(std::min(d->n,tile));
-    for (uint32_t base=0;base<d->n;base+=tile) {
-        const uint32_t n=std::min(tile,d->n-base);
-        CK(cudaMemcpy(pos.data(),d->pos[d->cur].p+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
+    std::vector<float4> pos(std::min(grains.count,tile));
+    for (uint32_t base=0;base<grains.count;base+=tile) {
+        const uint32_t n=std::min(tile,grains.count-base);
+        CK(cudaMemcpy(pos.data(),(const float4*)grains.pos+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
         for (uint32_t i=0;i<n;++i) {
             uint32_t info;
             memcpy(&info,&pos[i].w,sizeof info);
@@ -3166,6 +3240,7 @@ void Sim::readState(std::vector<Vec4>& pos, std::vector<Vec4>& vel) {
 }
 
 #include "checkpoint.cuh"
+#include "past.cuh"
 
 void Sim::readSpin(std::vector<Vec3>& out) {
     finish();

@@ -292,6 +292,17 @@ struct SimStats {                         // one or two frames old
     uint32_t badParticles = 0;            // non-finite or outside the 1 km numerical range
 };
 
+// Where the parts of a packed frame are, in bytes. See past.cuh
+struct FrameLayout {
+    uint32_t grains = 0, added = 0;        // in it, and the last ones of them, which weren't in the frame before
+    uint32_t words = 0;                    // of 32 links
+    size_t pressure() const { return 8ull * grains; }   // after the places
+    size_t looks() const { return (pressure() + grains + 3) & ~size_t(3); }   // only of the added ones
+    size_t broken() const { return looks() + 4ull * added; }                  // one bit for each link
+    size_t count() const { return broken() + 4ull * words; }                  // of links that broke so far
+    size_t bytes() const { return count() + 4; }
+};
+
 class Sim {
 public:
     Sim();
@@ -321,7 +332,7 @@ public:
     void add(const std::vector<Vec4>& pos, const std::vector<Vec4>& vel, const std::vector<uint32_t>& phase,
              uint32_t source = 0);
     void snapshot(std::vector<ParticleSample>& out, bool byId = false);
-    // The export copy uses a stable vertex order across spatial re-sorts.
+    // A stable order across spatial re-sorts, for exports and for the timeline. Throws if there's no memory for it.
     struct RenderPoint { Vec3 position; float radius; uint32_t material; };
     void trackRenderPoints();
     void readRenderPoints(std::vector<RenderPoint>& out, std::vector<Vec3>* speed = nullptr);
@@ -364,6 +375,29 @@ public:
     CUstream_st* stream() const;
     void launched(const void* kernel, uint32_t rows);    // has to hear of every kernel that isn't its own
     double busyTime() const;                             // seconds, leaves out the pauses of an interrupted step
+
+    // The timeline of the app. After every 1/60 s, however the steps are split up, it calls `work`, which can stage
+    // the frame. That takes numbered grains, see trackRenderPoints(). Loading another scene ends it.
+    struct Moment {
+        const SimStats& stats;                           // of an earlier step
+        bool moved;                                      // false if it's the same as the last frame
+        Vec3 ball; float ballRadius;                     // 0 = there is none
+    };
+    void everyFrame(std::function<void(const Moment&)> work);
+    int substepsToFrame(int substeps) const;             // to the end of the current one, with so many in a whole one
+    bool betweenFrames() const;
+    // Packs the current state into pinned memory. `known`: grains that were there in an earlier frame
+    FrameLayout frameLayout(uint32_t known) const;
+    void stageFrame(void* host, uint32_t known, CUevent_st* complete);
+    // Brings a packed frame back, without any looks in it, to one of two slots. `read` fires once `frame` can be
+    // used again. `looks`: of all grains
+    void loadPast(int slot, const void* frame, uint32_t grains, const uint32_t* looks, CUevent_st* read);
+    // From here on count(), grains(), links() and all that draws or exports the current state show the past instead:
+    // `part` of the way between two frames that follow each other. Simulating goes on as usual. Loading or resetting
+    // the scene ends it as well.
+    void showPast(int before, int after, float part);
+    void showNow();
+    bool showsPast() const;
 
     // Test support
     struct Stage { const char* name; float ms; int calls; };

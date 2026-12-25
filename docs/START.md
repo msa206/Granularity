@@ -9,7 +9,7 @@
 - Double-click a slider to type an exact value.
 - Press **Space** to pause or resume, **R** to reset. [More controls](../README.md#try-the-standalone-app)
 
-The **Scene** panel on the left lists the scene, its materials, **World** and **View**. Click one to change its settings in **Properties** on the right. The mouse tools are above the 3D view and playback is below it.
+The **Scene** panel on the left lists the scene, its materials, **World** and **View**. Click one to change its settings in **Properties** on the right. The mouse tools are above the 3D view and the **Timeline** is below it.
 
 Drag a panel by its tab to move it, or drag its edge to resize it. **View → Reset layout** puts everything back.
 
@@ -22,6 +22,18 @@ To see mud, jelly, cloth, brick or flesh as smooth surfaces instead of grains, c
 To make a scene look like it has far more grains, select **View** in the Scene panel and raise **Split grains**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and take just as long, so raise **Grains** instead if you need finer detail in how the sand moves.
 
 Scenes too heavy for real time play in slow motion so the sand moves smoothly. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
+
+### Go back in time
+
+The **Timeline** keeps every frame that has been simulated. Drag along it to see an earlier moment, or press **,** and **.** to go one frame back or forward. **Home** goes to the first frame and **End** to the newest one.
+
+- **Bake** simulates the rest of the shot as fast as your PC can, then you can play it smoothly. Use it for scenes that are too heavy for real time. The number beside the frame sets how long the shot is, 60 frames for each second.
+- **Speed** also slows down frames that are already there. The clock button holds playback on a frame.
+- Orange bars show when links broke. The gray area shows how many grains were moving.
+
+Earlier frames are for watching. The mouse tools and settings work on the newest frame, and the simulation goes on from there. **Reset** starts over and forgets the frames.
+
+Frames stay in system RAM, about 9 MB for each one with a million moving grains. Grains at rest take almost none. When it gets too much, the oldest frames go. They aren't saved with the project.
 
 ### Make a custom particle scene
 

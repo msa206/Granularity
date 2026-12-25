@@ -13,7 +13,7 @@
 
 namespace {
 constexpr char signature[]="Granularity";
-constexpr uint32_t version=7, unsplit=6, grainsOnly=5, partialLayers=4;     // 4 is from 0.2.2
+constexpr uint32_t version=8, noTimeline=7, unsplit=6, grainsOnly=5, partialLayers=4;     // 4 is from 0.2.2
 constexpr char invalid[]="This project is incomplete or damaged. Try another copy.";
 constexpr char writeError[]="Couldn't save the project. Check free space and choose a writable folder.";
 
@@ -158,7 +158,7 @@ void ProjectFile::settings(ProjectSettings& p) {
     for (char c:signature) expect(c);
     uint32_t format=version;
     field(format);
-    if (format!=partialLayers && format!=grainsOnly && format!=unsplit) StateIO::same(format,version);
+    if (format<partialLayers || format>version) StateIO::same(format,version);
     field(p.custom);
     field(p.editing);
     require(!p.editing || p.custom);
@@ -217,7 +217,7 @@ void ProjectFile::settings(ProjectSettings& p) {
     range(p.cam.pitch,-1.56f,1.56f);
     range(p.cam.dist,.001f,1e5f);
     choice(*this,p.color,3);
-    if (format==version) range(p.split,1,Split::kMost);
+    if (format>=noTimeline) range(p.split,1,Split::kMost);
     if (format>=unsplit) {
         field(p.surfaces);
         range(p.pullSpeed,0.f,5.f);
@@ -231,6 +231,18 @@ void ProjectFile::settings(ProjectSettings& p) {
     range(p.pourWidth,.02f,.3f);
     range(p.pourOwed,0.,1.);
     generator(*this,p.rng);
+    if (format<=noTimeline) return;
+    range(p.length,kShortestShot,kLongestShot);
+    field(p.loop);
+    count=uint32_t(p.holds.size());
+    range(count,0u,10000u);
+    if (reading) p.holds.resize(count);
+    int after=0;
+    for (auto& h:p.holds) {
+        range(h.frame,after,INT32_MAX-1);
+        range(h.seconds,.05f,60.f);
+        after=h.frame+1;
+    }
 }
 
 void ProjectFile::playback(ParticleRun& run,int substeps) {

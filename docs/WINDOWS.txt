@@ -5,6 +5,9 @@ Extract the ZIP and double-click Granularity.exe.
 Controls
   1 / 2 / 3     Grab, push a ball or pour. Hold the left mouse button.
   Space         Pause or resume
+  , / .         One frame back or forward
+  Home / End    First or newest frame
+  B             Bake, to simulate the whole shot first
   R             Reset
   Right-drag    Orbit
   Middle-drag   Pan

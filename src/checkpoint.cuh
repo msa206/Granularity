@@ -78,7 +78,7 @@ void Sim::checkpoint(StateIO& io) {
     io.expect(uint32_t(m.initialPos.n));
     io.expect(m.nLinks);
     io.expect(uint32_t(m.wall.n));
-    io.expect(bool(m.identity.p));
+    io.expect(m.numbered);
     io.expect(m.rMax);
     uint32_t count=m.n;
     io.range(count,uint32_t(m.initialPos.n),m.cap);
@@ -123,7 +123,7 @@ void Sim::checkpoint(StateIO& io) {
         std::vector<uint32_t> phase(n);
         std::vector<uint8_t> calm(n);
         std::vector<float> pressure(n);
-        std::vector<uint2> ids(m.identity.p?n:0);
+        std::vector<uint2> ids(m.numbered?n:0);
         transferRange(io,m.pos[m.cur],pos,base);
         transferRange(io,m.move[m.cur],move,base);
         if (!io.reading && m.spin[0].p) downloadRange(m.spin[m.cur],spin.data(),base,n);
@@ -136,7 +136,7 @@ void Sim::checkpoint(StateIO& io) {
         transferRange(io,m.phase,phase,base);
         transferRange(io,m.calm,calm,base);
         transferRange(io,m.pressure,pressure,base);
-        if (m.identity.p) transferRange(io,m.identity,ids,base);
+        if (m.numbered) transferRange(io,m.identity,ids,base);
         if (io.reading) {
             for (uint32_t i=0;i<n;++i) {
                 auto& p=pos[i];
@@ -144,7 +144,7 @@ void Sim::checkpoint(StateIO& io) {
                 memcpy(&w,&p.w,sizeof w);
                 StateIO::require(std::abs(p.x)<=1001 && std::abs(p.y)<=1001 && std::abs(p.z)<=1001 &&
                                  (w&255) && materialOf(w)==(phase[i]&255) && std::isfinite(pressure[i]));
-                if (m.identity.p) StateIO::require(ids[i].x && ids[i].x<=count);
+                if (m.numbered) StateIO::require(ids[i].x && ids[i].x<=count);
                 w&=~kGrabbed;  // a mouse drag ends when the project is closed
                 if (materialOf(w)) m.sandOnly=false;
                 m.last.minX=std::min(m.last.minX,p.x);
@@ -167,7 +167,7 @@ void Sim::checkpoint(StateIO& io) {
             m.phase.upload(phase.data(),n,base);
             m.calm.upload(calm.data(),n,base);
             m.pressure.upload(pressure.data(),n,base);
-            if (m.identity.p) m.identity.upload(ids.data(),n,base);
+            if (m.numbered) m.identity.upload(ids.data(),n,base);
             CK(cudaMemset(m.wake.p+base,0,n));
             // Recheck all potentially sleeping neighbors on the first rebuild.
             CK(cudaMemset(m.flag.p+base,1,n));
@@ -245,6 +245,10 @@ void Sim::checkpoint(StateIO& io) {
         m.broken.upload(&broken,1);
         ++m.revision;
         ++m.starts;
+        m.past.on=false;
+        m.frameDone=0;
+        m.frameMoved=true;
+        if (m.identity.p && !m.numbered) m.number();
         // Rebuild transient spatial indices from the restored state.
         m.clearLinkPasses();
         m.disturb();

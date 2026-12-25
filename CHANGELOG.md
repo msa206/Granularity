@@ -22,7 +22,8 @@ Mud
 Simulator
 
 - New layout with panels around the 3D view. Pick something in the **Scene** list on the left and its settings show up in **Properties** on the right.
-- The mouse tools, **Color by** and **Show** are in a toolbar above the scene, and playback is at the bottom.
+- The mouse tools, **Color by** and **Show** are in a toolbar above the scene, and the timeline is at the bottom.
+- New **Timeline**. Granularity keeps the frames it simulates, so you can drag back to an earlier moment, step through it frame by frame, watch it in slow motion or repeat it. **Bake** simulates a whole shot first, so heavy scenes play back smoothly.
 - Move, resize or close the panels to suit your screen. Granularity remembers them, and **View → Reset layout** brings them back.
 - The status bar shows your graphics card, the grains and any warnings. Click a warning to dismiss it. Timings and memory are under **View → Performance**.
 - Opening another project no longer asks to save when you haven't changed anything.

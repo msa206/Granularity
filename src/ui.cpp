@@ -201,7 +201,7 @@ bool row(const char* label, bool* value, const char* text) {
 }
 
 template <class T>
-static bool drag(const char* id, T* value, float speed, T lo, T hi, const char* format) {
+static bool typedDrag(const char* id, T* value, float speed, T lo, T hi, const char* format) {
     T next = *value;
     const bool changed = ImGui::DragScalar(id, std::is_same_v<T, int> ? ImGuiDataType_S32 : ImGuiDataType_Float, &next, speed, &lo, &hi, format,
                                            ImGuiSliderFlags_AlwaysClamp);
@@ -210,11 +210,13 @@ static bool drag(const char* id, T* value, float speed, T lo, T hi, const char* 
     *value = next;
     return edited(true);
 }
+bool drag(const char* id, float* value, float speed, float lo, float hi, const char* format) { return typedDrag(id, value, speed, lo, hi, format); }
+bool drag(const char* id, int* value, float speed, int lo, int hi) { return typedDrag(id, value, speed, lo, hi, "%d"); }
 bool rowDrag(const char* label, float* value, float speed, float lo, float hi, const char* format, const char* text) {
     return labelled(label, text, [&] { return drag("##v", value, speed, lo, hi, format); });
 }
 bool rowDrag(const char* label, int* value, float speed, int lo, int hi, const char* text) {
-    return labelled(label, text, [&] { return drag("##v", value, speed, lo, hi, "%d"); });
+    return labelled(label, text, [&] { return drag("##v", value, speed, lo, hi); });
 }
 bool rowDrag3(const char* label, float* value, float speed, float lo, float hi, const char* format, const char* text) {
     return labelled(label, text, [&] {
@@ -257,11 +259,27 @@ void drawIcon(ImDrawList* d, Icon icon, ImVec2 c, float s, ImU32 col) {
     switch (icon) {
         case Icon::Play: d->AddTriangleFilled(at(-0.62f, -0.9f), at(0.92f, 0), at(-0.62f, 0.9f), col); break;
         case Icon::Pause: bar(-0.7f, -0.18f); bar(0.18f, 0.7f); break;
-        case Icon::Step: bar(0.5f, 0.85f); d->AddTriangleFilled(at(-0.75f, -0.85f), at(0.42f, 0), at(-0.75f, 0.85f), col); break;
-        case Icon::Reset:
+        case Icon::Forward: bar(0.5f, 0.85f); d->AddTriangleFilled(at(-0.75f, -0.85f), at(0.42f, 0), at(-0.75f, 0.85f), col); break;
+        case Icon::Back: bar(-0.85f, -0.5f); d->AddTriangleFilled(at(0.75f, -0.85f), at(0.75f, 0.85f), at(-0.42f, 0), col); break;
+        case Icon::Start:
             bar(-0.95f, -0.68f);
             d->AddTriangleFilled(at(0.15f, -0.8f), at(0.15f, 0.8f), at(-0.6f, 0), col);
             d->AddTriangleFilled(at(0.95f, -0.8f), at(0.95f, 0.8f), at(0.2f, 0), col);
+            break;
+        case Icon::End:
+            bar(0.68f, 0.95f);
+            d->AddTriangleFilled(at(-0.15f, -0.8f), at(0.6f, 0), at(-0.15f, 0.8f), col);
+            d->AddTriangleFilled(at(-0.95f, -0.8f), at(-0.2f, 0), at(-0.95f, 0.8f), col);
+            break;
+        case Icon::Loop:                   // an arrow around
+            d->PathArcTo(c, h * 0.75f, -0.5f, 4.4f, 24);
+            d->PathStroke(col, 0, t);
+            d->AddTriangleFilled(at(0.42f, -0.72f), at(1.02f, -0.72f), at(0.72f, -0.1f), col);
+            break;
+        case Icon::Hold:                   // clock
+            d->AddCircle(c, h * 0.85f, col, 24, t);
+            d->AddLine(c, at(0, -0.5f), col, t);
+            d->AddLine(c, at(0.38f, 0.2f), col, t);
             break;
         case Icon::Scene:                  // clapper
             d->AddRect(at(-1, -0.35f), at(1, 0.85f), col, h * 0.2f, 0, t);
@@ -286,14 +304,15 @@ void drawIcon(ImDrawList* d, Icon icon, ImVec2 c, float s, ImU32 col) {
     }
 }
 
-bool iconButton(const char* id, Icon icon, const char* text) {
+bool iconButton(const char* id, Icon icon, const char* text, bool active, float width) {
     const float height = ImGui::GetFrameHeight();
-    const ImVec2 size(height * 1.25f, height), p = ImGui::GetCursorScreenPos();
+    const ImVec2 size(width > 0 ? width : height * 1.25f, height), p = ImGui::GetCursorScreenPos();
     const bool pressed = ImGui::InvisibleButton(id, size), held = ImGui::IsItemActive();
     ImDrawList* d = ImGui::GetWindowDrawList();
-    if (held || ImGui::IsItemHovered())
-        d->AddRectFilled(p, {p.x + size.x, p.y + size.y}, IM_COL32(255, 255, 255, held ? 44 : 28), ImGui::GetStyle().FrameRounding);
-    drawIcon(d, icon, {p.x + size.x * 0.5f, p.y + size.y * 0.5f}, ImGui::GetFontSize() * 0.82f, ImGui::GetColorU32(ImGuiCol_Text));
+    const bool hovered = ImGui::IsItemHovered();
+    if (held || hovered || active)
+        d->AddRectFilled(p, {p.x + size.x, p.y + size.y}, IM_COL32(255, 255, 255, held ? 44 : hovered ? 28 : 16), ImGui::GetStyle().FrameRounding);
+    drawIcon(d, icon, {p.x + size.x * 0.5f, p.y + size.y * 0.5f}, ImGui::GetFontSize() * 0.82f, active ? ImGui::GetColorU32(kAccent) : ImGui::GetColorU32(ImGuiCol_Text));
     tip(text);
     return pressed;
 }

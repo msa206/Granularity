@@ -30,6 +30,7 @@ To try the banner simulation, set **Preset** to **Wall shatter** and pause with 
 | --- | --- |
 | Grab, push a ball or pour | **1**, **2** or **3**, then left-drag |
 | Orbit, pan or zoom | Right-drag, middle-drag or scroll |
+| Go back to an earlier moment | Drag along the **Timeline**, or press **,** and **.** |
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
 | Choose a particle count | Click **Grains**, type a number such as **300k** or **1.5M** and press **Enter** |
 

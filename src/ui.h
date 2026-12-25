@@ -31,9 +31,9 @@ void tip(const char* text);                // for the last item
 void heading(const char* text);
 void note(const ImVec4& color, const char* text);   // wrapped to the panel
 
-enum class Icon { Reset, Step, Play, Pause, Scene, Material, Source, Emitter, Collider, World, View };
+enum class Icon { Start, Back, Play, Pause, Forward, End, Loop, Hold, Scene, Material, Source, Emitter, Collider, World, View };
 void drawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 color);
-bool iconButton(const char* id, Icon icon, const char* text);
+bool iconButton(const char* id, Icon icon, const char* text, bool active = false, float width = 0);
 bool segments(const char* id, int* value, const char* const* names, const char* const* tips, int count);   // pick one of a few
 float segmentsWidth(const char* const* names, int count);
 bool primary(const char* label, float width = 0);
@@ -41,6 +41,9 @@ bool primary(const char* label, float width = 0);
 // Double-click or Ctrl+click to type a value. It stays inside the range.
 bool slider(const char* id, float* value, float lo, float hi, const char* format, ImGuiSliderFlags flags = 0);
 bool slider(const char* id, int* value, int lo, int hi, const char* format, ImGuiSliderFlags flags = 0);
+
+bool drag(const char* id, float* value, float speed, float lo, float hi, const char* format);
+bool drag(const char* id, int* value, float speed, int lo, int hi);
 
 bool takeEdits();                          // whether a value has changed since the last call
 }

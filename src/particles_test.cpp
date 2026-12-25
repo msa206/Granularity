@@ -90,6 +90,9 @@ static void fileTests() {
     original.params.mat[1].density=2.25f;
     original.params.gravity=7;
     original.split=77;
+    original.length=240;
+    original.loop=true;
+    original.holds={{0,.5f},{30,2}};
     auto save=[&](bool finish) {
         ProjectFile out(temp.path,ProjectFile::Save);
         out.settings(original);
@@ -110,6 +113,7 @@ static void fileTests() {
     CHECK(read.editor.setup.objects[0].mesh->flat);
     CHECK(read.editor.setup.objects[1].rotation[2]==32 && read.editor.setup.objects[1].duration==.3f);
     CHECK(read.cam.target.y==3 && read.params.gravity==7 && read.params.mat[1].density==2.25f && read.split==77);
+    CHECK(read.length==240 && read.loop && read.holds.size()==2 && read.holds[1].frame==30 && read.holds[1].seconds==2);
     CHECK(prepareParticles(read.editor.setup).streams.size()==1);
     save(true);
     auto length=std::filesystem::file_size(temp.path);
@@ -123,31 +127,40 @@ static void fileTests() {
     std::filesystem::resize_file(temp.path,length-1);
     reject([&]{ ProjectFile invalid(temp.path,ProjectFile::Open); });
 
-    // One from before grains could be split doesn't have that number in it
+    std::swap(original.holds[0],original.holds[1]);   // have to be in order
+    reject([&]{ save(true); });
+    original.holds.clear();
+
+    // Older ones: before the timeline there was nothing after the settings, and before grains could be split
+    // that number was missing too
     auto saved=[&](int split) {
         original.split=split;
         save(true);
         std::ifstream in(temp.path,std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in),{});
     };
-    auto old=saved(1);
     const auto other=saved(2);
-    old.erase(std::mismatch(old.begin(),old.end(),other.begin()).first-old.begin(),sizeof original.split);
-    old[sizeof "Granularity"]=6;
-    old.resize(old.size()-4);
-    uint32_t check=~0u;
-    for (unsigned char c:old) {
-        check^=c;
-        for (int bit=0;bit<8;++bit) check=check>>1^(check&1 ? 0xEDB88320u : 0);
+    const auto at=[&](const std::string& s) { return std::mismatch(s.begin(),s.end(),other.begin()).first-s.begin(); };
+    for (char version:{6,7}) {
+        auto old=saved(3);
+        if (version==6) old.erase(at(old),sizeof original.split);
+        old[sizeof "Granularity"]=version;
+        old.resize(old.size()-4-sizeof original.length-sizeof original.loop-sizeof(uint32_t));
+        uint32_t check=~0u;
+        for (unsigned char c:old) {
+            check^=c;
+            for (int bit=0;bit<8;++bit) check=check>>1^(check&1 ? 0xEDB88320u : 0);
+        }
+        check=~check;
+        old.append(reinterpret_cast<const char*>(&check),sizeof check);
+        std::ofstream(temp.path,std::ios::binary)<<old;
+        ProjectSettings before;
+        ProjectFile in(temp.path,ProjectFile::Open);
+        in.settings(before);
+        in.complete();
+        CHECK(before.split==(version==6 ? 1 : 3) && before.renderScale==original.renderScale && before.params.gravity==original.params.gravity);
+        CHECK(before.length==600 && !before.loop && before.holds.empty());
     }
-    check=~check;
-    old.append(reinterpret_cast<const char*>(&check),sizeof check);
-    std::ofstream(temp.path,std::ios::binary)<<old;
-    ProjectSettings before;
-    ProjectFile in(temp.path,ProjectFile::Open);
-    in.settings(before);
-    in.complete();
-    CHECK(before.split==1 && before.renderScale==original.renderScale && before.params.gravity==original.params.gravity);
 }
 
 static void resumeTests() {

@@ -13,6 +13,9 @@ struct Camera {
     void apply(View& v) const;
 };
 
+constexpr int kShortestShot=10, kLongestShot=36000;   // frames
+struct Hold { int frame; float seconds; };   // playback stays there for a while
+
 // Editable settings are independent of any window, CUDA buffers or active drag.
 struct ProjectSettings {
     Preset preset=Preset::SandDrop;
@@ -24,6 +27,9 @@ struct ProjectSettings {
     bool fasterSand=false;
     bool wholeLayers=true;     // false for a scene saved in 0.2.2, see buildScene()
     float speed=1;
+    int length=600;            // of the shot on the timeline, in frames of 1/60 s
+    bool loop=false;           // from there back to the first frame
+    std::vector<Hold> holds;   // in order
     uint32_t usedMask=0;
     Camera cam;
     ColorMode color=ColorMode::Material;
