@@ -27,6 +27,7 @@ Simulator
 - The status bar shows your graphics card, the grains and any warnings. Click a warning to dismiss it. Timings and memory are under **View → Performance**.
 - Opening another project no longer asks to save when you haven't changed anything.
 - **File → New** starts over.
+- Dry sand runs about 1.4 times as fast in scenes with a million grains.
 - Scenes too heavy for real time slow down only as much as your PC needs.
 - Double-click a slider to type an exact value.
 - New **Split grains** slider under **View**. It shows many small grains for each simulated one, so a scene looks far bigger than what your PC has to compute. **Export to Blender** takes them along.
@@ -36,6 +37,7 @@ Simulator
 Blender
 
 - New **Split each grain into** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes.
+- Dry sand bakes about 10% faster.
 - Fixed undo dropping a bake that is still running.
 
 # Granularity 0.2.2
