@@ -1,6 +1,7 @@
 // Streaming Alembic writer for the Blender worker.
 #include <Alembic/AbcGeom/All.h>
 #include <Alembic/AbcCoreOgawa/All.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -48,19 +49,84 @@ struct Mesh {
     std::vector<int32_t> indices, counts;
 };
 
-void streamTake(std::ostream& file, const std::string& name) {
+std::string readName() {
+    std::string name(scalar<uint32_t>(), '\0');
+    readExact(name.data(), name.size());
+    return name;
+}
+
+// A surface, which can have other faces in every frame. Those of each material are a set.
+class Skin {
+    G::OPolyMesh object;
+    std::vector<G::OFaceSet> materials;
+    bool textured;
+    std::vector<A::V3f> vertices, velocities, normals;
+    std::vector<A::V2f> uvs;
+    std::vector<int32_t> counts, indices, slots, chosen;
+
+public:
+    Skin(A::OArchive& archive, uint32_t clock) {
+        const auto name = readName();
+        object = G::OPolyMesh(transform(archive, name), name+"Shape", clock);
+        textured = scalar<uint32_t>();
+        const auto count = scalar<uint32_t>();
+        for(uint32_t i=0; i<count; ++i) {
+            materials.push_back(object.getSchema().createFaceSet(readName()));
+            materials.back().getSchema().setTimeSampling(clock);
+        }
+    }
+    void frame() {
+        const auto points = scalar<uint32_t>(), faces = scalar<uint32_t>(), corners = scalar<uint32_t>();
+        readArray(vertices, points);
+        readArray(velocities, points);
+        readArray(counts, faces);
+        readArray(indices, corners);
+        readArray(normals, corners);
+        if(textured) readArray(uvs, corners);
+        readArray(slots, faces);
+        // The other way around, like the triangles of the sources
+        size_t first = 0;
+        for(const int32_t n:counts) {
+            if(n<3 || first+n>corners) throw std::runtime_error("Invalid faces on a surface.");
+            std::reverse(indices.begin()+first, indices.begin()+first+n);
+            std::reverse(normals.begin()+first, normals.begin()+first+n);
+            if(textured) std::reverse(uvs.begin()+first, uvs.begin()+first+n);
+            first += n;
+        }
+        if(first!=corners) throw std::runtime_error("Invalid faces on a surface.");
+        G::OPolyMeshSchema::Sample sample{A::P3fArraySample(vertices), A::Int32ArraySample(indices), A::Int32ArraySample(counts)};
+        sample.setVelocities(A::V3fArraySample(velocities));
+        sample.setNormals(G::ON3fGeomParam::Sample(A::N3fArraySample(normals), G::kFacevaryingScope));
+        if(textured) sample.setUVs(G::OV2fGeomParam::Sample(A::V2fArraySample(uvs), G::kFacevaryingScope));
+        object.getSchema().set(sample);
+        for(size_t m=0; m<materials.size(); ++m) {
+            chosen.clear();
+            for(uint32_t f=0; f<faces; ++f) if(slots[f]==int32_t(m)) chosen.push_back(int32_t(f));
+            chosen.reserve(1);
+            materials[m].getSchema().set(G::OFaceSetSchema::Sample(A::Int32ArraySample(chosen)));
+        }
+    }
+};
+
+// Surfaces take the place of some of the grains, or of all of them.
+void streamTake(std::ostream& file, const std::string& name, bool surfaces) {
     const auto fps = scalar<double>();
     const auto start = scalar<int32_t>();
     const auto frames = scalar<uint32_t>();
     const auto shapes = scalar<uint32_t>();
+    const bool grains = !surfaces || scalar<uint32_t>();
     if(!std::isfinite(fps) || fps<=0 || !frames)
         throw std::runtime_error("Invalid Alembic frame range or frame rate.");
 
     A::OArchive archive(Alembic::AbcCoreOgawa::WriteArchive()(&file, A::MetaData{}));
     const auto clock = archive.addTimeSampling(A::TimeSampling(1./fps, start/fps));
-    G::OPoints points(transform(archive, name), name+"Shape", clock);
-    G::OUInt32GeomParam materials(points.getSchema().getArbGeomParams(),
-                                  "sand_material", false, G::kVertexScope, 1, clock);
+    G::OPoints points;
+    G::OUInt32GeomParam materials;
+    if(grains) {
+        points = G::OPoints(transform(archive, name), name+"Shape", clock);
+        materials = G::OUInt32GeomParam(points.getSchema().getArbGeomParams(),
+                                        "sand_material", false, G::kVertexScope, 1, clock);
+    }
     std::vector<Mesh> meshes;
     for(uint32_t i=0; i<shapes; ++i) {
         auto& mesh = meshes.emplace_back();
@@ -76,23 +142,27 @@ void streamTake(std::ostream& file, const std::string& name) {
         for(size_t j=0; j<mesh.indices.size(); j+=3)
             std::swap(mesh.indices[j],mesh.indices[j+2]);
     }
+    std::vector<Skin> skins;
+    for(uint32_t i=surfaces ? scalar<uint32_t>() : 0; i; --i) skins.emplace_back(archive, clock);
 
     std::vector<A::V3f> positions, velocities;
     std::vector<uint64_t> ids;
     std::vector<float> widths;
     std::vector<uint32_t> keys;
     for(uint32_t frame=0; frame<frames; ++frame) {
-        const auto count = scalar<uint32_t>();
-        readArray(positions,count);
-        readArray(velocities,count);
-        readArray(ids,count);
-        readArray(widths,count);
-        readArray(keys,count);
-        // Explicit zero-length arrays clear a stream when the last particle dies.
-        points.getSchema().set(G::OPointsSchema::Sample(
-            A::P3fArraySample(positions), A::UInt64ArraySample(ids), A::V3fArraySample(velocities),
-            G::OFloatGeomParam::Sample(A::FloatArraySample(widths), G::kVertexScope)));
-        materials.set(G::OUInt32GeomParam::Sample(A::UInt32ArraySample(keys), G::kVertexScope));
+        if(grains) {
+            const auto count = scalar<uint32_t>();
+            readArray(positions,count);
+            readArray(velocities,count);
+            readArray(ids,count);
+            readArray(widths,count);
+            readArray(keys,count);
+            // Explicit zero-length arrays clear a stream when the last particle dies.
+            points.getSchema().set(G::OPointsSchema::Sample(
+                A::P3fArraySample(positions), A::UInt64ArraySample(ids), A::V3fArraySample(velocities),
+                G::OFloatGeomParam::Sample(A::FloatArraySample(widths), G::kVertexScope)));
+            materials.set(G::OUInt32GeomParam::Sample(A::UInt32ArraySample(keys), G::kVertexScope));
+        }
         for(auto& mesh:meshes) {
             readExact(mesh.vertices.data(),mesh.vertices.size());
             G::OPolyMeshSchema::Sample sample(A::P3fArraySample(mesh.vertices));
@@ -102,19 +172,20 @@ void streamTake(std::ostream& file, const std::string& name) {
             }
             mesh.object.getSchema().set(sample);
         }
+        for(auto& skin:skins) skin.frame();
         if(!file) throw std::runtime_error("Cannot write Alembic. Check free disk space.");
     }
 }
 } // namespace
 
-void writeAlembic(const std::string& name) {
+void writeAlembic(const std::string& name, bool surfaces) {
     if(_setmode(_fileno(stdin), _O_BINARY)==-1)
         throw std::runtime_error("Cannot open the Alembic input stream.");
     // The caller supplies a fresh working directory beside the destination.
     if(std::filesystem::exists("take.abc")) throw std::runtime_error("Alembic file already exists.");
     std::ofstream file("take.abc",std::ios::binary);
     if(!file) throw std::runtime_error("Cannot create the Alembic file. Choose a writable folder.");
-    streamTake(file,name);
+    streamTake(file,name,surfaces);
     file.close();
     if(!file) throw std::runtime_error("Cannot finish Alembic. Check free disk space.");
 }

@@ -68,7 +68,8 @@ void contactRows(StateIO& io, uint32_t total, uint32_t cap, uint32_t base, uint3
 
 void Sim::checkpoint(StateIO& io) {
     auto& m=*d;
-    if (m.models || m.events.p || m.impulses.p)
+    // Snow, slime and foam remember more about each grain or link than this saves
+    if (m.initialSize.p || m.linkMemory.p || m.events.p || m.impulses.p)
         throw std::runtime_error("Only standalone simulations can be saved as projects.");
     m.slice.settle(m.stream);
     m.flushRows();
@@ -202,6 +203,19 @@ void Sim::checkpoint(StateIO& io) {
         if (io.reading) {
             for (auto id:order) StateIO::require(id<count);
             m.wallIndices.upload(order.data(),n,base);
+        }
+    }
+    if (m.held.n) {
+        for (auto& g:m.grips) {
+            for (float* c:{&g.center.x,&g.center.y,&g.center.z}) io.range(*c,-1000.f,1000.f);
+            for (float* q:{&g.rotation.x,&g.rotation.y,&g.rotation.z,&g.rotation.w}) io.range(*q,-1.001f,1.001f);
+        }
+        io.field(m.gripsMoved);
+        std::vector<uint32_t> index(m.heldIndex.n);
+        transferRange(io,m.heldIndex,index,0);
+        if (io.reading) {
+            for (auto i:index) StateIO::require(i<count);
+            m.heldIndex.upload(index.data(),index.size());
         }
     }
     // A packed wall needs just one bit per lane in the project.

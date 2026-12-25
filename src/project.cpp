@@ -1,5 +1,6 @@
 #include "project.h"
 #include "cancel.h"
+#include "split.h"
 #define NOMINMAX
 #include <windows.h>
 #include <io.h>
@@ -12,7 +13,7 @@
 
 namespace {
 constexpr char signature[]="Granularity";
-constexpr uint32_t version=4;
+constexpr uint32_t version=7, unsplit=6, grainsOnly=5, partialLayers=4;     // 4 is from 0.2.2
 constexpr char invalid[]="This project is incomplete or damaged. Try another copy.";
 constexpr char writeError[]="Couldn't save the project. Check free space and choose a writable folder.";
 
@@ -155,7 +156,9 @@ void ProjectFile::mesh(ParticleObject& o) {
 
 void ProjectFile::settings(ProjectSettings& p) {
     for (char c:signature) expect(c);
-    expect(version);
+    uint32_t format=version;
+    field(format);
+    if (format!=partialLayers && format!=grainsOnly && format!=unsplit) StateIO::same(format,version);
     field(p.custom);
     field(p.editing);
     require(!p.editing || p.custom);
@@ -189,6 +192,8 @@ void ProjectFile::settings(ProjectSettings& p) {
     range(p.speed,.05f,2.f);
     range(p.substeps,6,kMaxSubsteps);
     field(p.fasterSand);
+    if (format==partialLayers) p.wholeLayers=false;
+    else field(p.wholeLayers);
     range(p.usedMask,0u,255u);
     range(p.params.gravity,-5.f,25.f);
     range(p.params.wallFriction,0.f,1.5f);
@@ -201,16 +206,23 @@ void ProjectFile::settings(ProjectSettings& p) {
         range(mat.density,.1f,10.f);
         range(mat.linkStiffness,1e3f,1e9f);
         range(mat.linkDamping,0.f,.95f);
-        range(mat.linkBreak,0.f,1.f);
+        range(mat.linkBreak,0.f,4.f);
         range(mat.stick,0.f,1.f);
         range(mat.stickBreak,.005f,.5f);
         range(mat.contactSpeed,.01f,100.f);
+        if (format!=partialLayers) range(mat.yield,0.f,1e5f);
     }
     position(*this,p.cam.target,1e5f);
     range(p.cam.yaw,-1e8f,1e8f);
     range(p.cam.pitch,-1.56f,1.56f);
     range(p.cam.dist,.001f,1e5f);
     choice(*this,p.color,3);
+    if (format==version) range(p.split,1,Split::kMost);
+    if (format>=unsplit) {
+        field(p.surfaces);
+        range(p.pullSpeed,0.f,5.f);
+        range(p.pulled,0.f,1.f);
+    }
     range(p.ao,0.f,2.f);
     range(p.renderScale,.5f,2.f);
     choice(*this,p.tool,2);

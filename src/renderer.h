@@ -15,15 +15,21 @@ struct View {
     float ao = 1.0f;
     bool showBox = false;
     uint32_t count = 0;
-    int grains = 0;                        // the shared buffer they are in
+    int grains = 0;                        // which of the shared buffers of each kind they are in
+    bool split = false;                    // these are small ones in place of the simulated grains
+    uint32_t skinVertices = 0, skinIndices = 0;
     uint64_t particleRevision = 0;
     Vec3 ball{};
     float ballRadius = 0;                  // 0 = not shown
 };
 
+// Where the scene goes in the window, in pixels. An empty one is the whole window.
+struct Area { float x = 0, y = 0, width = 0, height = 0; };
+
 class Renderer {
 public:
-    static constexpr int kFrames = 2;      // frames in flight, and shared grain buffers
+    static constexpr int kFrames = 2;      // frames in flight, and shared buffers of each kind
+    static constexpr int kSkinSlot = kFrames, kSplitSlot = 2 * kFrames;   // of the first one for surfaces, and for small grains
 
     // window == nullptr renders offscreen at the given size.
     Renderer(GLFWwindow* window, uint32_t maxGrains, int width, int height);
@@ -36,12 +42,18 @@ public:
     uint32_t grainLimit() const;
     void setColliders(const std::vector<Vec3>& triangles);
     void resizeGrains(Sim& sim, uint32_t count);
+    // Makes room in the buffer of a slot that isn't on screen. False if there's no memory left
+    bool reserve(Sim& sim, int slot, uint64_t bytes);
+    void release(Sim& sim, int slot);      // both of that kind
+    uint64_t sharedBytes(int slot) const;
     void finish();
     void* grainBufferHandle(int buffer, uint64_t* bytes);   // Win32 handles for CUDA
     void* semaphoreHandle();
 
     void setVsync(bool on);
-    void setScale(float s);                // internal resolution relative to the window
+    void setScale(float s);                // internal resolution relative to the area
+    // The images only follow the size of the area once it is settled. Until then they are stretched to it.
+    void setArea(const Area& a, bool settled = true);
 
     int beginFrame();                      // waits for a free slot and returns it, -1 = minimized
     void waitDrawn();                      // until the GPU has finished the last frame

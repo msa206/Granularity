@@ -1,9 +1,11 @@
 #include "cancel.h"
 #include "viewer.h"
 #include "fatal.h"
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <future>
+#include <map>
 
 #define REQUIRE(c) do { if (!(c)) { std::fprintf(stderr, "Failed at %d: %s\n", __LINE__, #c); return 1; } } while (false)
 
@@ -43,6 +45,67 @@ static int checkWallEncoding(unsigned grains) {
     return 0;
 }
 
+// Sand starts out as a stack of equally full layers, with no step where the grains ran out.
+static int checkLayers(const Scene& scene) {
+    float low = 1e9f;
+    std::map<int, unsigned> layers;
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t i = 0; i < scene.pos.size(); ++i) {
+            if (scene.phase[i] & 0xff) continue;
+            if (pass) ++layers[int(std::lround((scene.pos[i].y - low) / 0.0144f))];   // the rise in Builder::sand()
+            else low = std::min(low, scene.pos[i].y);
+        }
+    REQUIRE(layers.size() > 1 && layers.rbegin()->first == int(layers.size()) - 1);
+    for (auto [index, count] : layers) REQUIRE(count == layers[0]);
+    return 0;
+}
+
+// Plays frames with a made-up cost per step. Every picture has to move the sand about equally far.
+static int evenPlayback() {
+    constexpr int substeps = 96;
+    PlaybackClock clock;
+    int least = 0, most = 0, total = 0;
+    auto play = [&](int pictures, float stepMs, PlaybackClock::Budget budget, float speed = 1, float jitter = 0) {
+        least = INT_MAX;
+        most = total = 0;
+        for (int i = 0; i < pictures; ++i) {
+            for (int k = clock.every; k--; jitter = -jitter) clock.tick((6.944f + jitter) / 1000, speed);
+            const int steps = clock.take(substeps, speed, budget);
+            clock.measure(stepMs);
+            least = std::min(least, steps);
+            most = std::max(most, steps);
+            total += steps;
+        }
+    };
+    // Real time on a 144 Hz screen is 40 steps per picture, also if the frames start unevenly.
+    // Loading right before the first one may not make it skip the start.
+    const PlaybackClock::Budget screen{5.4f, 1, 0.5f, 2};
+    clock.tick(5, 1);
+    REQUIRE(clock.take(substeps, 1, screen) <= 4);
+    play(20, 0.05f, screen, 1, 1.5f);
+    REQUIRE(most <= 44);
+    play(200, 0.05f, screen, 1, 1.5f);
+    REQUIRE(clock.every == 1 && least >= 38 && most <= 42 && std::abs(total - 8000) < 160 && clock.rate > 0.97f);
+    // The sand lands and every step takes much longer. A picture gets two frames and fewer steps.
+    play(20, 0.6f, screen);
+    play(200, 0.6f, screen);
+    REQUIRE(clock.every == 2 && least >= 12 && most <= 14 && most * 0.6f < screen.ms(2) && clock.rate < 0.3f);
+    // Far too heavy even for that. It still moves, and doesn't catch up afterwards.
+    play(20, 50, screen);
+    play(100, 50, screen);
+    REQUIRE(least == 1 && most == 1 && clock.rate < 0.05f);
+    play(200, 0.05f, screen);
+    REQUIRE(clock.every == 1 && most <= 41);
+    // Slow motion with less than one step per picture
+    play(20, 0.05f, screen, 0.02f);
+    play(1000, 0.05f, screen, 0.02f);
+    REQUIRE(most == 1 && std::abs(total - 800) < 10);
+    clock = {};
+    clock.tick(1. / 60, 1);
+    REQUIRE(clock.take(substeps, 1, screen, true) == 1);
+    return 0;
+}
+
 static int budgetAndPlayback() {
     for (auto n : {5000u, 250000u, 1000000u}) REQUIRE(!checkWallEncoding(n));
     for (int i = 0; i < int(Preset::Count); ++i) {
@@ -50,6 +113,32 @@ static int budgetAndPlayback() {
             auto bounds = sceneBounds(Preset(i), grains);
             auto scene = buildScene(Preset(i), grains);
             REQUIRE(scene.pos.size() <= bounds.particles && scene.links.size() <= bounds.links);
+            if (Preset(i) == Preset::Mud) REQUIRE(scene.pos.size() == grains && scene.mat[0].yield > 0);
+            // What a surface is made from has to match the grains
+            size_t inSolids = 0;
+            for (const Solid& s : scene.solids) {
+                REQUIRE(s.grain.size() == size_t(s.nx) * s.ny * s.nz && (s.paint.empty() || s.paint.size() == s.grain.size()));
+                REQUIRE(s.shift.empty() || s.shift.size() == size_t(s.nx + 1) * (s.ny + 1) * (s.nz + 1));
+                for (int y = 0, c = 0; y < s.ny; ++y) for (int z = 0; z < s.nz; ++z) for (int x = 0; x < s.nx; ++x, ++c) {
+                    if (s.grain[c] < 0) continue;
+                    ++inSolids;
+                    const Vec4& p = scene.pos.at(s.grain[c]);
+                    REQUIRE((scene.phase[s.grain[c]] & 7) == s.material);
+                    REQUIRE(std::hypot(p.x - s.origin.x - x * s.pitch, p.y - s.origin.y - y * s.pitch, p.z - s.origin.z - z * s.pitch) < 1e-4f);
+                }
+            }
+            const bool sandy = hasDrySand(Preset(i)) || Preset(i) == Preset::WetSand;
+            const size_t loose = std::count_if(scene.phase.begin(), scene.phase.end(), [](uint32_t p) { return !(p & 7); });
+            REQUIRE(inSolids == scene.pos.size() - (sandy || Preset(i) == Preset::Mud ? loose : 0));
+            if (Preset(i) == Preset::Flesh) {
+                const auto held = std::count_if(scene.phase.begin(), scene.phase.end(), [](uint32_t p) { return (p & heldBy(0)) == heldBy(0); });
+                REQUIRE(scene.grips.size() == 2 && scene.pulls.size() == 2 && held > 100);
+            }
+            if (!sandy) continue;
+            REQUIRE(!checkLayers(scene));
+            // Projects from 0.2.2 need the scene they were saved with
+            auto old = buildScene(Preset(i), grains, 7, false, false, false);
+            REQUIRE(std::count_if(old.phase.begin(), old.phase.end(), [](uint32_t p) { return !(p & 0xff); }) == grains);
         }
     }
     constexpr uint64_t gb = 1ull << 30;
@@ -68,6 +157,12 @@ static int budgetAndPlayback() {
     REQUIRE(!wall.problem && wall.storage.mapped && wall.wallBytes > 0);
     REQUIRE(planScene(Preset::Shatter, 100000000, {16*gb, 80*gb, 0, kMaxIndexedParticles, true}).problem);
     REQUIRE(planScene(Preset::Shatter, 100000000, {20*gb, 32*gb, 0, kMaxIndexedParticles, true}).problem);
+    // Surfaces only if there's room next to the scene
+    for (auto preset : {Preset::Mud, Preset::Flesh, Preset::Shatter, Preset::JellyInSand, Preset::ClothCatch}) {
+        const auto usual = planScene(preset, 1000000, pc);
+        REQUIRE(!usual.problem && usual.surfaces);
+        REQUIRE(!planScene(preset, 1000000, {usual.gpu + 1000000, 80 * gb, 0, kMaxIndexedParticles, true}).surfaces);
+    }
     REQUIRE(sand(kMaxIndexedParticles + 1).problem);
     pc.canMap = false;
     REQUIRE(sand(100000000).problem);
@@ -82,22 +177,7 @@ static int budgetAndPlayback() {
     pc.gpu = 8 * gb;
     REQUIRE(sand(100000000).problem);
 
-    PlaybackClock clock;
-    clock.measure(0.5f);
-    clock.tick(1. / 60, 1);
-    REQUIRE(clock.take(12, 14) == 12 && clock.take(12, 14) == 0);
-    clock.perStepMs = 4;
-    clock.tick(1. / 60, 1);
-    REQUIRE(clock.take(12, 14) == 3 && clock.take(12, 2) == 1);
-    clock.perStepMs = 50;
-    clock.tick(1., 1);
-    REQUIRE(clock.take(12, 14, true) == 1);        // too heavy for one frame, but it still moves
-    for (int f = 0; f < 60; ++f) clock.tick(1. / 60, 1);   // the same step going on all this time
-    REQUIRE(clock.rate < 0.05f);
-    REQUIRE(clock.remainder < 2.1 / 60);           // no catch-up
-    clock = {};
-    clock.tick(1. / 60, 1);
-    REQUIRE(clock.take(12, 14, true) == 1);
+    REQUIRE(!evenPlayback());
     REQUIRE(std::abs(smoothFrameMs(60, true) - 16.67f) < 0.01f);
     REQUIRE(std::abs(smoothFrameMs(144, true) - 13.89f) < 0.01f);
     REQUIRE(std::abs(smoothFrameMs(240, true) - 16.67f) < 0.01f);
@@ -194,8 +274,9 @@ static int compareStorage() {
     REQUIRE(!compareWalls());
     REQUIRE(!compareWallContacts(12000, 40, true));
     REQUIRE(!compareWallContacts(1000000, 26, false));
-    constexpr uint32_t n = (1u << 20) + 37; // include an incomplete second batch
-    Scene scene = buildScene(Preset::SandColumn, n);
+    const Scene scene = buildScene(Preset::SandColumn, (1u << 20) + 20000);
+    const uint32_t n = uint32_t(scene.pos.size());
+    REQUIRE(n > (1u << 20) && n % (1u << 20)); // include an incomplete second batch
     SimParams params;
     std::copy_n(scene.mat, kMaxMaterials, params.mat);
     params.reproducible = true;
@@ -228,7 +309,7 @@ static int compareLiveSteps() {
     setFatalQuiet(true);
     constexpr float share = 0.3f;                  // ms per displayed frame, to interrupt often
     for (auto [preset, grains] : {std::pair{Preset::SandColumn, 1500000u}, {Preset::WetSand, 600000u},
-                                  {Preset::JellyInSand, 600000u}, {Preset::Shatter, 600000u}}) {
+                                  {Preset::JellyInSand, 600000u}, {Preset::Shatter, 600000u}, {Preset::Mud, 600000u}}) {
         const Scene scene = buildScene(preset, grains, 7, true);
         const uint32_t cap = uint32_t(scene.pos.size()) + 1000;
         SimParams params;

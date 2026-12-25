@@ -16,7 +16,7 @@ PROFILES = {
     "chips": ((1,2,5), .003, 9.81, .5, [.42,.15,.06]),
     "fines": ((1,5), .0009, 9.81, 1.4, [.82,.64,.39]),
     "powder": ((1,5), .008, .3, 3.2, [.90,.87,.78]),
-    "droplets": ((4,), .0018, 9.81, .8, [.12,.32,.54]),
+    "droplets": ((2,4), .0018, 9.81, .8, [.12,.32,.54]),
     "erosion": ((3,4), .001, 9.81, 1, [.56,.41,.24]),
 }
 
@@ -111,11 +111,15 @@ def generate(path, dest, kind="dust", amount=1., lifetime=.75, threshold=.4,
     times = events["step"]/t.meta["steps_per_second"] - t.meta["preroll"]/t.fps
     strength = np.maximum(events["speed"], np.where(events["type"]==3, events["slide"], 0))
     strength = np.maximum(strength, 10*events["strain"])
+    blood = (events["type"] == 2) & (events["material"] == 16) if kind == "droplets" else np.zeros(len(events), bool)
+    # Torn flesh snaps back much faster than its blood gets away
+    strength = np.where(blood, np.minimum(.3*events["speed"], 1.5), strength)
     allowed = np.isin(events["type"], channels) & (times>=0) & (strength >= threshold)
     if kind in ("dust","powder","fines") and np.any(events["type"]==5):
         allowed &= events["type"]==5  # use direct boot hits, suppress internal compression
     if kind == "droplets":
-        allowed &= np.isin(events["material"], [6, 13])  # Wet Sand and Mud
+        # Water where the grains of Wet Sand and Mud let go, blood where Flesh tears
+        allowed &= blood | (events["type"] == 4) & np.isin(events["material"], [6, 13])
     if kind == "chips":
         # Linked materials fracture. Loose Gravel sheds chips on impact.
         allowed &= (events["type"] == 2) | (events["material"] == 7)
@@ -134,7 +138,8 @@ def generate(path, dest, kind="dust", amount=1., lifetime=.75, threshold=.4,
         raise EmptyEffect(f"No {kind} generated. Check the material, raise Amount or lower Minimum speed.")
     e = events[source]
     direction = rng.normal(size=(n,3))*.55 + e["normal"]*.5
-    direction[:,1] = np.abs(direction[:,1]) + .35
+    red = blood[source]                # flies any way, the rest splashes up
+    direction[~red,1] = np.abs(direction[~red,1]) + .35
     direction /= np.linalg.norm(direction,axis=1,keepdims=True)
     speed = np.maximum(.15, strength[source]) * rng.uniform(.55,2.2,n)
     initial = direction * speed[:,None]
@@ -149,6 +154,11 @@ def generate(path, dest, kind="dust", amount=1., lifetime=.75, threshold=.4,
     if not np.any((first <= t.end-t.start) & (first/t.fps < birth+life)):
         raise EmptyEffect(f"No {kind} visible on any frame. Increase Lifetime.")
     base = radius*rng.uniform(.65,1.25,n)
+    base[red] *= rng.lognormal(-.5,.5,red.sum())
+    shine = dict(roughness=.15) if kind == "droplets" else {}
+    materials = [dict(key=1,version=1,name=kind.title(),color=color,**shine)] if not red.all() else []
+    if red.any():
+        materials.append(dict(key=2,version=1,name="Blood",color=[.20,.004,.003],**shine))
     fields = ["birth","lifetime","type","event"]
     ids = np.arange(1,n+1,dtype=np.uint32)
     # As in the worker, planar colliders have at most 1,024 triangles.
@@ -174,7 +184,7 @@ def generate(path, dest, kind="dust", amount=1., lifetime=.75, threshold=.4,
         attenuation = np.exp(-age*drag)
         a = np.empty(len(age),layout(fields))
         a["id"], a["birth"], a["lifetime"] = ids[live],birth[live],life[live]
-        a["material"], a["type"], a["event"] = 1,list(PROFILES).index(kind)+1,source[live]+1
+        a["material"], a["type"], a["event"] = 1+red[live],list(PROFILES).index(kind)+1,source[live]+1
         a["position"] = e["position"][live] + terminal*age + v*((1-attenuation)/drag)
         a["velocity"] = terminal + v*attenuation
         a["radius"] = base[live]*((1+3*fraction)*(1-fraction**3) if mist else 1)
@@ -200,7 +210,7 @@ def generate(path, dest, kind="dust", amount=1., lifetime=.75, threshold=.4,
     manifest.update(state="complete",solver="Granularity visual effects 1",seed=seed,
                     fingerprint=fingerprint.hexdigest(),parent=t.meta["fingerprint"],settings=settings,
                     motion_version=t.motion_version,event_version=hashlib.sha256(memoryview(events)).hexdigest(),
-                    materials=[dict(key=1,version=1,name=kind.title(),color=color)],objects=[],
+                    materials=materials,objects=[],
                     streams={kind:dict(samples=samples,fields=fields)},emitted=n)
     atomic_json(dest/"manifest.json",manifest)
     return manifest

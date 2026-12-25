@@ -12,6 +12,7 @@ from mathutils import Matrix
 
 
 AXES = Matrix(((1, 0, 0), (0, 0, 1), (0, -1, 0)))
+RIGID = ("collider", "grip")       # roles that move along their own way instead of being made of grains
 
 
 def fingerprint(value):
@@ -69,7 +70,7 @@ def count_radius(geometry, target, preview):
     volume = 0.0
     fixed = 0
     for item in geometry:
-        if item["role"] == "collider":
+        if item["role"] in RIGID:
             continue
         if item["role"] == "cloth":
             fixed += len(item["vertices"])
@@ -136,7 +137,7 @@ def export(context, preview=False):
     if not np.isfinite(scale) or scale <= 0 or end < start or not 1 <= fps <= 240:
         raise ValueError("Check scene units, frame range and frame rate")
     objects = [o for o in scene.objects if o.type == 'MESH' and o.sand_role != "none"]
-    if not any(o.sand_role != "collider" for o in objects):
+    if not any(o.sand_role not in RIGID for o in objects):
         raise ValueError("Select a closed mesh and click Source")
     radius = s.preview_radius if preview else s.radius
     job = dict(version=1, seed=s.seed, start=start, end=end, fps=[fps.numerator, fps.denominator],
@@ -156,7 +157,7 @@ def export(context, preview=False):
             scene.frame_set(frame)
             depsgraph = context.evaluated_depsgraph_get()
             for obj in objects:
-                rigid = obj.sand_role == "collider"
+                rigid = obj.sand_role in RIGID
                 if frame != start and not rigid:
                     continue
                 coords, faces, pose, pins = evaluate(obj, depsgraph, scale, rigid)
@@ -167,9 +168,13 @@ def export(context, preview=False):
                     entry = dict(id=obj.sand_source, name=obj.name, role=obj.sand_role,
                                  vertices=coords.tolist(), triangles=faces.tolist())
                     if rigid:
-                        entry.update(poses=[pose], friction=obj.sand_friction)
+                        entry.update(poses=[pose])
+                        if obj.sand_role == "collider":
+                            entry.update(friction=obj.sand_friction)
                     else:
                         entry.update(material=int(obj.sand_material), version=1)
+                        if obj.sand_material == "16":
+                            entry.update(skin=obj.sand_skin.lower())
                     if pins:
                         entry["pins"] = pins
                     job["geometry"].append(entry)
@@ -179,6 +184,8 @@ def export(context, preview=False):
                     if not np.array_equal(faces, triangles) or coords.shape != ref.shape:
                         raise ValueError(f"{obj.name} changes topology at {frame}. Use a constant-topology proxy")
                     if "deformation" in entry or not np.allclose(coords,ref,atol=max(1e-7,radius*1e-4),rtol=1e-6):
+                        if obj.sand_role == "grip":
+                            raise ValueError(f"{obj.name} changes its shape. A grip can only move and turn")
                         if len(faces)>1024 or len(coords)*(end-start+1)>8000000:
                             raise ValueError(f"{obj.name} deforms. Use a simpler proxy with up to 1,024 triangles")
                         if "deformation" not in entry:
@@ -198,13 +205,13 @@ def export(context, preview=False):
                     # The worker cap is a guard, not the control for particle count.
                     job.update(radius=radius, voxel=fit_grid(job["geometry"], radius, s.grid),
                                particles=min(4000000, int(s.target * 1.25) + 100))
-            if not any(o.sand_role == "collider" for o in objects):
+            if not any(o.sand_role in RIGID for o in objects):
                 break
     finally:
         scene.frame_set(saved[0], subframe=saved[1])
-    # Static colliders need just their initial transform.
+    # What stays in place needs just its initial transform.
     for item in job["geometry"]:
-        if item["role"] == "collider" and "deformation" not in item:
+        if item["role"] in RIGID and "deformation" not in item:
             poses = item["poses"]
             if all(p == poses[0] for p in poses):
                 item["poses"] = poses[:1]

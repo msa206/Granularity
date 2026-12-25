@@ -1,5 +1,6 @@
 #pragma once
 #include "scene.h"
+#include "surface.h"
 #include <algorithm>
 #include <cmath>
 
@@ -15,6 +16,7 @@ struct ViewerPlan {
     ViewerStorage storage;
     uint64_t gpu = 0, ram = 0;
     uint64_t wallBytes = 0;
+    bool surfaces = true;                  // there's room to make them
     const char* problem = nullptr;
 };
 
@@ -36,7 +38,9 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     // bytes before replacing the current scene. Only one copy is required.
     if (wall) plan.wallBytes = 4ull * n + 26ull * links / 10 + (2ull << 20);
     const auto explicitBytes = wall ? 0 : sizeof(Link) * links;
-    const uint64_t hot = (wall ? 120ull : 152ull) * cap + 4ull * (cells + 1) + explicitBytes + plan.wallBytes
+    // Materials with a law of their own number their grains, and so do solids for their surfaces
+    const bool ids = preset == Preset::Mud || preset == Preset::Flesh || preset == Preset::JellyInSand || preset == Preset::ClothCatch;
+    const uint64_t hot = (wall ? 120ull : ids ? 168ull : 152ull) * cap + (ids ? 8ull * n : 0) + 4ull * (cells + 1) + explicitBytes + plan.wallBytes
                        + 32ull * std::max(cap, kMaxParticles);
     // Grab offsets are accessed only while dragging selected particles.
     // A wall needs neither spin nor the memory of rolling until sand is poured on it.
@@ -48,6 +52,10 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     const uint64_t moved = plan.storage.mapped ? cold : plan.storage.startInRam ? start : 0;
     plan.gpu = hot + cold - moved;
     plan.ram = build + moved;
+    // Surfaces take the most for a wall in tiny pieces. Next to sand, solids are the grains beyond the requested ones
+    const uint64_t solid = preset == Preset::JellyInSand || preset == Preset::ClothCatch ? n - grains : n;
+    const uint64_t skins = wall || ids ? 4ull * n + (wall || solid < n ? 450ull : 350ull) * solid : 0;
+    plan.surfaces = plan.gpu + skins <= budget.gpu;
     if (plan.gpu > budget.gpu)
         plan.problem = "Not enough free GPU memory. Close other graphics apps or try fewer grains.";
     else if (build > budget.ram || plan.ram > budget.ram + budget.reclaimableRam)
@@ -58,30 +66,111 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     return plan;
 }
 
-// The solver always receives the same time step. When a scene is too heavy for real time, slow
-// down the simulation clock rather than the view, without building up work for a later burst.
+// The radius that most of its grains have
+inline float usualRadius(const Scene& s) {
+    std::vector<float> some;
+    for (size_t i = 0; i < s.pos.size(); i += s.pos.size() / 5000 + 1) some.push_back(s.pos[i].w);
+    const auto middle = some.begin() + some.size() / 2;
+    std::nth_element(some.begin(), middle, some.end());
+    return some.empty() ? 0 : *middle;
+}
+
+// Surfaces find the grains of a solid by their numbers. A wall keeps track of its own
+inline bool numbersGrains(const Scene& s) { return !s.solids.empty() && !s.wall.count; }
+
+// The skins that take the place of grains, for the materials in `slots`
+struct SceneSkins {
+    std::vector<FluidSkin> fluids;
+    std::vector<SolidSkin> solids;         // one for each of the scene's. Those without a look are left out
+};
+inline SceneSkins skinsOf(const Scene& scene, const SimParams& params, uint32_t slots) {
+    SceneSkins out;
+    for (int i = 0; i < scene.matCount; ++i) {
+        if (!(slots >> i & 1) || scene.mat[i].model != Model::Mud) continue;
+        FluidSkin around;
+        around.materials = 1u << i;
+        around.onFloor = true;
+        around.floor = scene.boxMin.y;
+        around.look = scene.mat[i].look;
+        std::copy(params.mat[i].color, params.mat[i].color + 3, around.color);
+        out.fluids.push_back(around);
+    }
+    for (const Solid& s : scene.solids) {
+        SolidSkin around;
+        if (slots >> s.material & 1) around.look = scene.mat[s.material].look;
+        around.sharp = around.look == Look::Brick || (around.look == Look::Metal && s.shift.empty());
+        around.smooth = around.look == Look::Flesh ? 6 : around.sharp ? 0 : 2;
+        std::copy(params.mat[s.material].color, params.mat[s.material].color + 3, around.color);
+        out.solids.push_back(around);
+    }
+    return out;
+}
+
+// Moves the grips of a scene along. They start and stop gently. `done` is the part of the way behind them
+inline void pullGrips(const Scene& scene, SimParams& params, float& done, float pace, int steps) {
+    constexpr float usual = 0.4f, gentle = 0.08f;   // parts of the way
+    params.gripCount = (int)scene.grips.size();
+    const float speed = usual * pace * std::clamp(std::min(done, 1 - done) / gentle + 0.05f, 0.05f, 1.0f);
+    done = std::min(done + speed * steps * params.dt, 1.0f);
+    for (int k = 0; k < params.gripCount; ++k) params.grips[k] = gripAt(scene, k, done);
+}
+
+// The solver always receives the same time step, and every picture moves the sand on by the same
+// number of them. When a scene is too heavy for real time, each picture gets fewer steps. So the sand
+// plays slower rather than in jumps, by as much as this computer needs.
 struct PlaybackClock {
-    double remainder = 0, elapsed = 0, simulated = 0;
-    float perStepMs = 0, rate = 1;
+    double owed = 0, elapsed = 0, simulated = 0;
+    float perStepMs = 0, frameMs = 0, rate = 1;
+    float pace = 0;                            // steps per picture
+    int every = 1;                             // displayed frames per picture
+    int frames = 0, held = 0;
 
     void tick(double wall, float speed) {      // every displayed frame
-        const double now = std::min(wall, 0.1) * speed;
-        remainder = now + std::min(remainder, now);   // drop what there was no time for
+        // Frames don't start as evenly as the screen shows them. Follow the average.
+        float ms = std::min(float(wall * 1000), 100.0f);
+        if (frames > 3) ms = std::clamp(ms, 0.5f * frameMs, 2 * frameMs);
+        frameMs += (ms - frameMs) * (frames ? std::max(1.0f / frames, 0.1f) : 1);   // the first one includes loading
+        ++frames;
         elapsed += wall * speed;
         if (elapsed >= (simulated < 0.01 * elapsed ? 2 : 0.5) * speed) {   // the slowest only run a few substeps a second
             rate = float(simulated / elapsed);
             elapsed = simulated = 0;
         }
     }
-    void measure(float stepMs) {
-        if (stepMs > 0) perStepMs = perStepMs > 0 ? perStepMs + 0.15f * (stepMs - perStepMs) : stepMs;
+    void measure(float stepMs) {               // slow down at once when the sand lands, speed up with care
+        if (stepMs > 0) perStepMs += (stepMs - perStepMs) * (perStepMs == 0 ? 1 : stepMs > perStepMs ? 0.5f : 0.1f);
     }
-    // Substeps to run next: as many of those due as fit in this much time, but at least one.
-    int take(int substeps, float ms, bool large = false) {
-        const float fit = perStepMs > 0 ? 0.9f * ms / perStepMs : large ? 1.0f : 4.0f;
+
+    struct Budget {
+        float frame;                           // ms for physics in a displayed frame
+        float picture = 0;                     // ms of that to draw the grains when they have moved
+        float view = 0;                        // or when only the camera has
+        int most = 1;                          // frames per picture that still look smooth
+        float ms(int every) const { return std::max(every * frame - picture - (every - 1) * view, 1.0f); }
+    };
+    // Substeps for the next picture
+    int take(int substeps, float speed, const Budget& budget, bool large = false) {
         const double dt = 1.0 / (60 * substeps);
-        const int steps = std::min(int(remainder / dt + 1e-6), std::max(int(std::min(fit, 4.0f * substeps)), 1));
-        remainder -= steps * dt;
+        const float due = float(speed * frameMs * 1e-3 / dt), load = due * perStepMs / budget.ms(1);
+        const int spread = load > (every > 1 ? 0.6f : 0.85f) ? budget.most : 1;
+        if (spread != every) {
+            pace *= float(spread) / every;
+            every = spread;
+        }
+        const float fit = perStepMs > 0 ? std::max(0.85f * budget.ms(every) / perStepMs, 1.0f) : large ? 1.0f : 4.0f;
+        const float goal = std::min(every * due, fit), most = pace * (frames < 20 ? 1.5f : 1.03f);
+        pace = pace == 0 || goal < 0.85f * pace ? goal : goal < pace ? pace + 0.1f * (goal - pace) : std::min(goal, most);
+        int steps;
+        if (fit < every * due) {               // too heavy for the exact speed, so don't alternate between two numbers
+            if (held < 1 || pace < held || pace >= held + 1.3f) held = std::max(int(pace), 1);
+            steps = held;
+            owed = 0;
+        } else {
+            owed += pace;
+            steps = int(owed + 1e-6);
+            owed -= steps;
+            held = 0;
+        }
         simulated += steps * dt;
         return steps;
     }

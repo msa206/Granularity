@@ -89,6 +89,7 @@ static void fileTests() {
     original.editor.setup.objects[1].duration=.3f;
     original.params.mat[1].density=2.25f;
     original.params.gravity=7;
+    original.split=77;
     auto save=[&](bool finish) {
         ProjectFile out(temp.path,ProjectFile::Save);
         out.settings(original);
@@ -108,7 +109,7 @@ static void fileTests() {
     CHECK(read.editor.setup.objects[0].mesh->faces==original.editor.setup.objects[0].mesh->faces);
     CHECK(read.editor.setup.objects[0].mesh->flat);
     CHECK(read.editor.setup.objects[1].rotation[2]==32 && read.editor.setup.objects[1].duration==.3f);
-    CHECK(read.cam.target.y==3 && read.params.gravity==7 && read.params.mat[1].density==2.25f);
+    CHECK(read.cam.target.y==3 && read.params.gravity==7 && read.params.mat[1].density==2.25f && read.split==77);
     CHECK(prepareParticles(read.editor.setup).streams.size()==1);
     save(true);
     auto length=std::filesystem::file_size(temp.path);
@@ -121,6 +122,32 @@ static void fileTests() {
     save(true);
     std::filesystem::resize_file(temp.path,length-1);
     reject([&]{ ProjectFile invalid(temp.path,ProjectFile::Open); });
+
+    // One from before grains could be split doesn't have that number in it
+    auto saved=[&](int split) {
+        original.split=split;
+        save(true);
+        std::ifstream in(temp.path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),{});
+    };
+    auto old=saved(1);
+    const auto other=saved(2);
+    old.erase(std::mismatch(old.begin(),old.end(),other.begin()).first-old.begin(),sizeof original.split);
+    old[sizeof "Granularity"]=6;
+    old.resize(old.size()-4);
+    uint32_t check=~0u;
+    for (unsigned char c:old) {
+        check^=c;
+        for (int bit=0;bit<8;++bit) check=check>>1^(check&1 ? 0xEDB88320u : 0);
+    }
+    check=~check;
+    old.append(reinterpret_cast<const char*>(&check),sizeof check);
+    std::ofstream(temp.path,std::ios::binary)<<old;
+    ProjectSettings before;
+    ProjectFile in(temp.path,ProjectFile::Open);
+    in.settings(before);
+    in.complete();
+    CHECK(before.split==1 && before.renderScale==original.renderScale && before.params.gravity==original.params.gravity);
 }
 
 static void resumeTests() {
@@ -179,13 +206,14 @@ static void resumeTests() {
     sim.reset(); restored.rewind();
     CHECK(!sim.count() && !restored.ticks);
 
-    // Linked materials and the compact wall use different bond storage.
-    for (auto preset:{Preset::ClothCatch,Preset::Shatter}) {
+    // Linked materials and the compact wall use different bond storage. Mud numbers its grains.
+    for (auto preset:{Preset::ClothCatch,Preset::Shatter,Preset::Mud}) {
         auto scene=buildScene(preset,30000,7,true);
         ViewerStorage storage{uint32_t(scene.pos.size()+100),preset==Preset::Shatter};
         sim.load(scene,false,storage);
         SimParams params;
         std::copy_n(scene.mat,kMaxMaterials,params.mat);
+        if (preset==Preset::Mud) params.mat[0].yield=1234;
         params.dt=1.f/60/scene.substeps;
         for (int i=0;i<35;++i) sim.step(params,scene.substeps);
         sim.finish();
@@ -196,6 +224,7 @@ static void resumeTests() {
         ProjectSettings settings;
         settings.preset=preset;
         settings.grains=30000;
+        settings.wholeLayers=preset==Preset::Shatter;
         settings.params=params;
         settings.substeps=scene.substeps;
         {
@@ -209,7 +238,8 @@ static void resumeTests() {
             ProjectFile in(temp.path,ProjectFile::Open);
             ProjectSettings loaded;
             in.settings(loaded);
-            CHECK(loaded.preset==preset && loaded.grains==30000);
+            CHECK(loaded.preset==preset && loaded.grains==30000 && loaded.wholeLayers==settings.wholeLayers);
+            CHECK(loaded.params.mat[0].yield==params.mat[0].yield);
             sim.checkpoint(in);
             in.complete();
         }

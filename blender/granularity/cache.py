@@ -37,6 +37,15 @@ def crc(data):
     return f"{zlib.crc32(data):08x}"
 
 
+def coords(values, scale):
+    # The solver is Y up. Apply the inverse world transform in bulk.
+    out = np.empty((len(values), 3), dtype=np.float32)
+    out[:, 0], out[:, 1], out[:, 2] = values[:, 0], -values[:, 2], values[:, 1]
+    if scale != 1:
+        out /= scale
+    return out.ravel()
+
+
 def validate(a):
     if len(a) and (not np.all(a["id"]) or len(np.unique(a["id"])) != len(a)):
         raise ValueError("Particle IDs must be unique and nonzero")

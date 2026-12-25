@@ -22,9 +22,9 @@ Extract the ZIP and double-click **Granularity.exe**. Press **2** and left-drag 
 
 ## Try the standalone app
 
-To try the banner simulation, choose **Scene → Wall shatter** and pause with **Space**. Click **Grains**, enter **1.2M** and press **Enter**. Set **World → Gravity** to **4.8** and press **Space** to play.
+To try the banner simulation, set **Preset** to **Wall shatter** and pause with **Space**. Click **Grains**, enter **1.2M** and press **Enter**. Select **World** on the left, set **Gravity** to **4.8** and press **Space** to play.
 
-![Granularity running Cloth catches sand, one of six built-in scenes](docs/images/windows.png)
+![Granularity running Cloth catches sand, one of eight built-in scenes, with its Scene and Properties panels](docs/images/windows.png)
 
 | Try this | Controls |
 | --- | --- |
@@ -39,7 +39,7 @@ To try the banner simulation, choose **Scene → Wall shatter** and pause with *
 | --- | --- |
 | ![A stream of sand splits over a fluted mesh in Granularity](docs/images/emitter.png) | ![The same particles rendered in Cycles with a glazed pedestal and studio lights](docs/images/fountain.jpg) |
 
-Drag an OBJ or STL into Granularity and choose **Collider**. Click **+ Emitter**, position it above the mesh and click **Simulate**. Use **Export to Blender** to render the shot.
+Drag an OBJ or STL into Granularity and set **Use as** to **Collider**. Choose **Add → Emitter**, position it above the mesh and click **Simulate**. Use **File → Export to Blender** to render the shot.
 
 [Try the fountain mesh](examples/Fluted.obj) · [Build a custom scene](docs/START.md#make-a-custom-particle-scene) · [Render an animation](docs/START.md#render-a-standalone-simulation-in-blender)
 

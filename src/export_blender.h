@@ -9,7 +9,8 @@ struct BlenderExport {
     std::atomic<int> progress=0;
 
     static std::filesystem::path findBlender();
+    // Most grains have this radius
     void write(Sim& live, ProjectSettings settings, const ParticleRun& run, const Scene& scene,
-               const View& view, bool mapped);
+               const View& view, bool mapped, float radius);
     void openResult() const;
 };

@@ -8,8 +8,12 @@ struct ParticleEditor {
     bool guides = true;
     bool addMesh(const std::filesystem::path& path, std::string& warning);
     void addNozzle();
-    bool settings(int maxParticles, ParticleRun* live);
-    void overlay(const View& v, bool editing) const;
+    void remove();                         // the selected object
+    std::string label(int index) const;
+    // For the Properties panel. They return true once the simulation has to be set up again
+    bool sceneRows(int maxParticles);
+    bool objectRows(ParticleRun* live);    // of the selected object
+    void overlay(const View& v, const Area& area, bool editing, bool highlight) const;   // the highlight is for the selected object
 };
 
 std::filesystem::path chooseMesh(GLFWwindow* window);

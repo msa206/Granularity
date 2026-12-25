@@ -9,8 +9,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "Granularity-Source.tar.gz"
-PARTS = ("__init__", "version", "cache", "effects", "installation", "live", "playback",
-         "post", "sceneio", "shutter", "ui")
+PARTS = ("__init__", "version", "cache", "cells", "effects", "installation", "live", "looks", "playback",
+         "post", "sceneio", "shutter", "skins", "split", "surface", "ui")
 
 
 def addon_sources(root, version):

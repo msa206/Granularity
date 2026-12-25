@@ -1,5 +1,7 @@
 #include "export_blender.h"
+#include "export_skins.h"
 #include "cancel.h"
+#include "viewer.h"
 #include "blender_builder.h"
 #include "nlohmann/json.hpp"
 #define NOMINMAX
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 namespace fs=std::filesystem;
@@ -24,6 +27,7 @@ std::string utf8(const fs::path& path) {
 // Keep unfinished output private. Clean up only files created by this export.
 struct Stage {
     fs::path root;
+    int frames=0;
     explicit Stage(const fs::path& parent) {
         root=parent/(L".granularity-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
         std::error_code ec;
@@ -31,8 +35,10 @@ struct Stage {
     }
     ~Stage() {
         std::error_code ec;
-        for (auto name:{"scene.json","builder.py","grains.bin","colliders.bin","result.blend","motion.pc2","state.gran"})
+        for (auto name:{"scene.json","builder.py","looks.py","grains.bin","colliders.bin","surfaces.usdc",
+                        "result.blend","motion.pc2","state.gran"})
             fs::remove(root/name,ec);
+        for (int i=1;i<=frames;++i) fs::remove(root/("frame"+std::to_string(i)+".bin"),ec);
         fs::remove(root,ec);
     }
 };
@@ -108,20 +114,30 @@ uint32_t finalCount(const Sim& sim,const ParticleRun& run,int steps,int substeps
 }
 
 // Runs the steps between two exported frames in short parts, so a cancel never has to wait for all of them.
-void simulate(Sim& sim,ParticleRun& run,const SimParams& params,int steps,int substeps) {
+void simulate(Sim& sim,ParticleRun& run,const Scene& scene,ProjectSettings& p,SimParams& params,int steps) {
     while (steps) {
-        const int n=run.streams.empty() ? steps : std::min(steps,run.remaining ? run.remaining : substeps);
-        run.advance(sim,params,n,substeps,true);
+        int n=steps;
+        if (!run.streams.empty()) n=std::min(steps,run.remaining ? run.remaining : p.substeps);
+        if (!scene.grips.empty()) {
+            n=std::min(steps,p.substeps);
+            pullGrips(scene,params,p.pulled,p.pullSpeed,n);
+        }
+        run.advance(sim,params,n,p.substeps,true);
         while (!sim.work(20)) stopIfCancelled();
         steps-=n;
     }
 }
 
 void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
-          const ParticleRun& run,bool mapped,Json& data) {
+          const ParticleRun& run,const Scene& scene,bool mapped,float radius,Json& data) {
     const bool animated=task.mode!=BlenderExport::Still;
     const int length=animated ? task.frames : 1;
     auto stepsAt=[&](int i) { return (i*60*p.substeps+task.fps/2)/task.fps; };
+    // Whatever the app wraps in a surface has one here as well, instead of its grains
+    const uint32_t wrapped=p.surfaces ? SkinExport::covered(scene) : 0;
+    const bool split=p.split>1;    // and small grains
+    std::vector<Solid> solids;
+    size_t numbered=0;             // grains of the scene they are from
     std::unique_ptr<Sim> copy;
     ParticleRun playback;
     auto params=p.params;
@@ -154,9 +170,11 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
                 playback.emitting=run.emitting;
                 playback.streams=run.streams;
             }
-        } else playback.scene=buildScene(p.preset,p.grains,7,true);
+        } else playback.scene=buildScene(p.preset,p.grains,7,true,p.fasterSand,p.wholeLayers);
         copy=std::make_unique<Sim>();
-        copy->load(playback.scene,p.custom,{capacity,mapped,p.custom?p.editor.setup.radius():0});
+        copy->load(playback.scene,p.custom || numbersGrains(playback.scene),{capacity,mapped,p.custom?p.editor.setup.radius():0});
+        solids=std::move(playback.scene.solids);
+        numbered=playback.scene.pos.size();
         playback.scene={};
         playback.colliderFaces.clear();
         if (task.mode==BlenderExport::FromHere) {
@@ -167,18 +185,38 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
             snapshot.complete();
         }
         copy->trackRenderPoints();
+        if (task.mode==BlenderExport::FromStart) p.pulled=0;
+    } else if ((wrapped || split) && !scene.solids.empty()) {
+        Scene again=buildScene(p.preset,p.grains,7,true,p.fasterSand,p.wholeLayers);
+        solids=std::move(again.solids);
+        numbered=again.pos.size();
     }
     Sim& sim=copy ? *copy : live;
-    const uint32_t count=finalCount(sim,playback,stepsAt(length-1),p.substeps);
-    check(count>0,"No particles in this range. Let the emitter run or export more frames.");
+    std::vector<Sim::RenderPoint> points;
+    std::vector<Vec3> speed;
+    auto read=[&] { sim.readRenderPoints(points,wrapped && animated ? &speed : nullptr); };
+    read();
+    // Emitters only make loose grains, so the number of the others stays the same
+    const auto covered=std::count_if(points.begin(),points.end(),[&](const auto& g) { return wrapped>>g.material&1; });
+    const uint32_t total=finalCount(sim,playback,stepsAt(length-1),p.substeps), count=split ? 0 : uint32_t(total-covered);
+    check(total>0,"No particles in this range. Let the emitter run or export more frames.");
+    std::optional<SkinExport> skins;
+    if (covered) {
+        size_t free,all;
+        check(cudaMemGetInfo(&free,&all)==cudaSuccess && 4ull*total+450ull*covered+(256ull<<20)<free,
+              "Not enough graphics memory for the surfaces. Close other graphics apps, or set Show to Grains in the View settings.");
+    }
+    if (covered || split) skins.emplace(sim,scene,params,covered ? wrapped : 0,solids,numbered,root,animated);
+    if (split && total>covered) skins->split(p.split,radius,solids,numbered);
+    solids.clear();
     MEMORYSTATUSEX memory{sizeof memory};
     check(GlobalMemoryStatusEx(&memory) && uint64_t(count)*160+(512ull<<20)<memory.ullAvailPhys,
           "This scene may not fit in Blender. Close other apps or export fewer particles.");
-    const uint64_t cacheBytes=animated ? 32+12ull*count*length : 0;
+    const uint64_t cacheBytes=animated && count ? 32+12ull*count*length : 0;
     check(fs::space(root).available>cacheBytes+uint64_t(count)*96+(32ull<<20),
           "Not enough disk space. Choose another drive, fewer frames or a still.");
     std::ofstream cache;
-    if (animated) {
+    if (cacheBytes) {
         cache.open(root/"motion.pc2",std::ios::binary);
         CacheHeader h{};
         h.count=int(count);
@@ -192,18 +230,31 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
     std::vector<Grain> grains;
     grains.reserve(count);
     std::vector<Vec3> positions(animated?count:0);
-    std::vector<Sim::RenderPoint> points;
     uint32_t used=0;
+    uint64_t first=0;              // bytes for the surfaces of one frame
     for (int i=0;i<length;++i) {
         stopIfCancelled();
         task.progress.store(i+1);
-        if (i) simulate(sim,playback,params,stepsAt(i)-stepsAt(i-1),p.substeps);
-        sim.readRenderPoints(points);
-        check(!sim.stats().badParticles && points.size()<=count && points.size()>=grains.size(),
+        if (i) {
+            simulate(sim,playback,scene,p,params,stepsAt(i)-stepsAt(i-1));
+            read();
+        }
+        check(!sim.stats().badParticles && points.size()<=total && points.size()>=covered+grains.size(),
               "Particle data changed unexpectedly. Reset the simulation and try again.");
         if (points.empty()) data["preview"]=i+2;
-        for (size_t j=0;j<points.size();++j) {
-            auto& point=points[j];
+        if (skins) {
+            skins->add(points,speed);
+            // Whatever stays the same isn't written again, so the second frame tells more. Blender deletes these
+            // files one by one while it makes its own
+            if (!i) first=skins->bytes();
+            const uint64_t others=i==1 ? (skins->bytes()-first)*(length-2)*5/4 : 0;
+            if (i<2) check(fs::space(root).available>2*first+others+(64ull<<20),
+                           "Not enough disk space. Choose another drive, fewer frames or a still.");
+        }
+        size_t j=0;                // among the loose ones
+        for (auto& point:points) {
+            if (split || wrapped>>point.material&1) continue;
+            check(j<count,"The emitter count changed. Check the emitter settings.");
             auto xyz=convert(point.position);
             if (j==grains.size()) {
                 check(point.material<data["materials"].size(),"A grain is missing its material.");
@@ -211,14 +262,21 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
                 grains.push_back({xyz,point.radius,point.material,uint32_t(i+1)});
             }
             if (animated) positions[j]=xyz;
+            ++j;
         }
-        if (animated) writeArray(cache,positions);
+        if (cacheBytes) writeArray(cache,positions);
     }
     check(grains.size()==count,"The emitter count changed. Check the emitter settings.");
-    if (animated) {
+    if (cacheBytes) {
         finish(cache);
         check(fs::file_size(root/"motion.pc2")==cacheBytes,"The motion file is incomplete. Check disk space.");
-        if (data["preview"].get<int>()>1) data["preview"]=std::max(length/2,data["preview"].get<int>());
+    }
+    if (data["preview"].get<int>()>1) data["preview"]=std::max(length/2,data["preview"].get<int>());
+    if (skins) {
+        data["surfaces"]=skins->finish();
+        check(GlobalMemoryStatusEx(&memory) && 6*skins->largest()+(1ull<<30)<memory.ullAvailPhys,split ?
+              "This scene may not fit in Blender. Close other apps, or lower Split grains in the View settings." :
+              "These surfaces may not fit in Blender. Export fewer grains, or set Show to Grains in the View settings.");
     }
     for (uint32_t i=0;i<kMaxMaterials;++i) if ((used>>i)&1) data["slots"].push_back(i);
     std::ofstream out(root/"grains.bin",std::ios::binary);
@@ -249,26 +307,27 @@ fs::path BlenderExport::findBlender() {
 }
 
 void BlenderExport::write(Sim& live,ProjectSettings p,const ParticleRun& run,const Scene& scene,
-                          const View& view,bool mapped) {
+                          const View& view,bool mapped,float radius) {
     check(!p.editing,"Click Simulate before exporting.");
     check(mode>=Still && mode<=FromHere && frames>=2 && frames<=10000 && fps>=1 && fps<=120,
           "Set the length to 2-10,000 frames and the frame rate to 1-120 fps.");
     check(fs::is_regular_file(executable) && !_wcsicmp(executable.filename().c_str(),L"blender.exe"),
           "Choose your installed blender.exe first.");
     auto dest=fs::absolute(destination);
-    auto motion=fs::path(dest).replace_extension(L".pc2");
+    auto motion=fs::path(dest).replace_extension(L".pc2"), surfaces=fs::path(dest).replace_extension(L".usdc");
     check(!_wcsicmp(dest.extension().c_str(),L".blend"),"Use a .blend filename.");
-    check(!fs::exists(dest) && (mode==Still || !fs::exists(motion)),
+    check(!fs::exists(dest) && (mode==Still || (!fs::exists(motion) && !fs::exists(surfaces))),
           "That name is already in use. Choose a new name to keep both exports.");
     Stage stage(dest.parent_path());
+    stage.frames=mode==Still ? 1 : frames;
     auto& root=stage.root;
     Json data={{"eye",vector(view.eye)},{"target",vector(p.cam.target)},{"fov",view.fovY},
-               {"colliders",Json::array()},{"motion",utf8(motion.filename())}};
+               {"colliders",Json::array()},{"motion",utf8(motion.filename())},{"playback",utf8(surfaces.filename())}};
     for (int i=0;i<scene.matCount;++i) {
         const auto& mat=p.params.mat[i];
         data["materials"].push_back({{"name",scene.matName[i]},{"color",{mat.color[0],mat.color[1],mat.color[2]}}});
     }
-    bake(*this,root,live,p,run,mapped,data);
+    bake(*this,root,live,p,run,scene,mapped,radius,data);
     stopIfCancelled();
     progress=-1;
     std::ofstream meshes(root/"colliders.bin",std::ios::binary);
@@ -283,17 +342,20 @@ void BlenderExport::write(Sim& live,ProjectSettings p,const ParticleRun& run,con
     std::ofstream meta(root/"scene.json",std::ios::binary);
     meta<<data.dump();
     finish(meta);
-    std::ofstream script(root/"builder.py",std::ios::binary);
-    script<<blenderBuilder;
-    finish(script);
+    for (auto [name,text]:{std::pair{"builder.py",blenderBuilder},{"looks.py",blenderLooks}}) {
+        std::ofstream script(root/name,std::ios::binary);
+        script<<text;
+        finish(script);
+    }
     startBlender(*this,root/"builder.py",true);
     stopIfCancelled();
     check(fs::is_regular_file(root/"result.blend") && fs::file_size(root/"result.blend")>0,
           "Blender did not save the scene. Check free disk space.");
-    if (mode!=Still)
-        check(MoveFileW((root/"motion.pc2").c_str(),motion.c_str())!=0,"Choose a new name for the motion file.");
-    if (!MoveFileW((root/"result.blend").c_str(),dest.c_str())) {
-        if (mode!=Still) MoveFileW(motion.c_str(),(root/"motion.pc2").c_str());
+    std::vector<std::pair<fs::path,fs::path>> files;
+    for (auto [name,to]:{std::pair{"motion.pc2",motion},{"surfaces.usdc",surfaces},{"result.blend",dest}})
+        if (to==dest || (mode!=Still && fs::exists(root/name))) files.push_back({root/name,to});
+    for (size_t i=0;i<files.size();++i) if (!MoveFileW(files[i].first.c_str(),files[i].second.c_str())) {
+        while (i--) MoveFileW(files[i].second.c_str(),files[i].first.c_str());
         throw std::runtime_error("Could not save the Blender scene. Try another filename.");
     }
 }

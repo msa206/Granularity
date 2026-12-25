@@ -40,7 +40,8 @@ static double tearOff(const PresetMaterial& entry, float r, int substeps) {
         sim.snapshot(q, true);
         // The damper also resists the predicted fall away from the pinned grain, which free
         // neighbors would share. Both take a quarter of the contact tuning in a sparse contact.
-        const float assist = 0.25f * p.contactDamping * std::min(s.mat[0].contactRatio(p.dt, r), 1.0f);
+        // The limit on the pull of mud includes it.
+        const float assist = entry.model == Model::Mud ? 0 : 0.25f * p.contactDamping * std::min(s.mat[0].contactRatio(p.dt, r), 1.0f);
         if (q[0].position.y - q[1].position.y > 2 * r * (1.02f + entry.stretch)) return p.gravity * (1 - assist);
     }
     return 0;
@@ -153,9 +154,15 @@ static void landing() {
         p.reproducible = true;
         std::copy_n(s.mat, kMaxMaterials, p.mat);
         double low = 1e9, rebound = 0;
+        bool airborne = true;
+        size_t strays = 0;
         for (int f = 0; f < 90; ++f) {
             sim.step(p, s.substeps);
             sim.snapshot(q);
+            // Nothing touches until the lowest grains land, so nothing may leave the block
+            for (auto& g : q) airborne &= g.position.y > 1.5f * g.radius;
+            if (airborne) strays = std::count_if(q.begin(), q.end(), [](const ParticleSample& g) {
+                return std::hypot(g.velocity.x, g.velocity.z) > 0.001f; });
             double mean = 0;
             for (auto& g : q) mean += g.position.y / q.size();
             low = std::min(low, mean);
@@ -163,6 +170,8 @@ static void landing() {
         }
         printf("%s sand, %d substeps: rebounds %.1f mm\n", faster ? "Faster" : "Realistic", s.substeps, 1000 * rebound);
         check(rebound < (faster ? 0.02 : 0.004), "Dry sand bounces when it lands");
+        printf("%zu of %zu grains left the falling block\n", strays, q.size());
+        check(!strays, "Grains push each other apart before anything has landed");
     }
     for (int n : {20, 96, 200, kMaxSubsteps}) {
         Scene s = block(1, 0.003f, 2, 1, 1, {{0, 0}});
@@ -187,6 +196,7 @@ int main() try {
         for (float r : {0.01f, 0.005f, 0.02f})
             for (int n : {12, 20, 40, 128}) {
                 if (entry.value().weakened(1.0f / 60 / n, r)) continue;
+                if (entry.model == Model::Mud && n < entry.stepsFor(r)) continue;   // too soft to pull at full strength before it tears
                 if (n == 128 && r > 0.01f) continue;   // gravity per step nears the resolution of a move
                 const double g = tearOff(entry, r, n);
                 printf("%s, %g mm radius, %d substeps: tears at %.2f m/s2\n", entry.name, 1000 * r, n, g);
@@ -195,7 +205,7 @@ int main() try {
                       std::string(entry.name) + " changes strength with the substeps or grain size");
             }
     }
-    for (Preset preset : {Preset::SandColumn, Preset::WetSand}) {
+    for (Preset preset : {Preset::SandColumn, Preset::WetSand, Preset::Mud}) {
         const int first = buildScene(preset, 5000).substeps;
         Shape a;
         for (int n : {first, 2 * first, 4 * first}) {

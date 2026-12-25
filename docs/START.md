@@ -6,32 +6,47 @@
 
 - Press **2** and left-drag to push a ball through the sand.
 - Press **3** and hold the left mouse button to pour. Scroll to change the height.
+- Double-click a slider to type an exact value.
 - Press **Space** to pause or resume, **R** to reset. [More controls](../README.md#try-the-standalone-app)
 
-In a built-in scene, click **Grains**, type a particle count such as **300k** or **1.5M** and press **Enter** to restart. The arrow beside it lists common counts.
+The **Scene** panel on the left lists the scene, its materials, **World** and **View**. Click one to change its settings in **Properties** on the right. The mouse tools are above the 3D view and playback is below it.
 
-Large scenes play in slow motion so the view stays smooth. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
+Drag a panel by its tab to move it, or drag its edge to resize it. **View → Reset layout** puts everything back.
+
+In a built-in scene, click **Grains** in Properties, type a particle count such as **300k** or **1.5M** and press **Enter** to restart. The arrow beside it lists common counts.
+
+Set **Preset** to **Flesh ripping** to watch clamps tear a slab of meat apart. **Pull speed** sets how fast they move.
+
+To see mud, jelly, cloth, brick or flesh as smooth surfaces instead of grains, click **Surfaces** above the 3D view. The physics stay the same.
+
+To make a scene look like it has far more grains, select **View** in the Scene panel and raise **Split grains**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and take just as long, so raise **Grains** instead if you need finer detail in how the sand moves.
+
+Scenes too heavy for real time play in slow motion so the sand moves smoothly. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
 
 ### Make a custom particle scene
 
 1. Drag an OBJ or STL into Granularity. Try the [sample fountain](../examples/Fluted.obj) via **Download raw file**.
-2. Select the mesh under **Objects** and set **Use as** to **Collider**. For the fountain, set the middle **Position** value to **0.55**.
-3. Click **+ Emitter**, place it above the mesh and click **Simulate**. Adjust **Grains / sec** and **Spread** as it runs.
+2. In Properties, set **Use as** to **Collider**. For the fountain, set the middle **Position** value to **0.55**.
+3. In the Scene panel, choose **Add → Emitter**. Place it above the mesh and click **Simulate**. Adjust **Grains / sec** and **Spread** as it runs.
 
 Choose **Source** to fill a closed mesh with particles or **Emitter** to release them from its surface.
 
 ### Save and resume a simulation
 
-**Ctrl+S** saves the scene, meshes and current simulation state in one `.gran` file. Press **Ctrl+O** to reopen it, then **Space** to resume.
+**Ctrl+S** saves the scene, meshes and current simulation state in one `.gran` file. Press **Ctrl+O** to reopen it, then **Space** to resume. **Ctrl+N** starts over with a new project.
 
 ### Render a standalone simulation in Blender
 
-1. Frame the shot and click **Export to Blender**.
-2. Choose **Current frame** for a still. For an animation, choose where to start and set **Frames** and **FPS**.
-3. Click **Export**, choose a filename, then click **Open in Blender**.
+1. Frame the shot and choose **File → Export to Blender**.
+2. Choose **Current frame** for a still. For an animation, choose where to start and set **Frames** and **Frames per second**.
+3. Click **Choose file and export**, name the file, then click **Open in Blender**.
 4. Press **F12** for a still or **Ctrl+F12** for the animation.
 
-Keep the exported `.blend` and `.pc2` animation files together with their original names.
+If you see surfaces in Granularity, they come along as meshes with ready-made materials. To change one's color, edit the **Color** node of its material.
+
+If **Split grains** is on, the export has the small grains. The export window shows how big an animation will get, about 25 MB per frame for a million of them.
+
+An animation has a `.pc2` file for its grains, a `.usdc` file for surfaces and split grains, or both. Keep them beside the `.blend` with their original names.
 
 ## Optional Blender add-on
 
@@ -44,9 +59,34 @@ Keep the exported `.blend` and `.pc2` animation files together with their origin
 
 Use **Playback → Play Full** to replay all baked particles.
 
+### More grains without a new bake
+
+Raise **Split each grain into** to show and render many small grains in place of each baked one. A bake of 10,000 grains split into 100 looks like a million. It works on finished bakes and doesn't change them.
+
+The small grains follow the baked ones, so the shape and motion of a pile stay the same. Bake more grains if you need finer detail in how it moves. The most is 1,000 for each grain and 20 million in total.
+
+The viewport shows fewer of them if there are too many to stay smooth, mostly while an animation plays. Renders and exports always contain all of them.
+
+### Surfaces
+
+Set **Show** to **Surfaces** to see solids, cloth and mud as smooth meshes instead of grains. Granularity makes them for the current bake and every new one. You can switch back to **Grains** at any time.
+
+Any material works on these meshes. Objects keep their own, and those without one get a ready-made material whose color you can change under **Surfaces**.
+
+Turn on **Surface** under **Objects** to wrap other sources too. If mud looks too bumpy or too soft, adjust **Smoothness** and **Face size** under **Surfaces** and click **Make Surfaces Again**. The motion stays the same.
+
+### Tear something apart
+
+1. Select a mesh, open the menu beside **Collider** and choose **Linked Solid**. Set **Material** to **Flesh**.
+2. Click **Add Grips**. They hold both ends of the mesh and pull them apart during the shot.
+3. Set **Show** to **Surfaces** for smooth flesh and click **Bake**.
+4. For blood, open **Effects**, choose **Droplets** and click **Rebuild Effects**.
+
+Grips are ordinary meshes. Move, scale and animate them to pull, twist or lift any solid or cloth. For flesh, **Skin** sets where it has skin and fat.
+
 ### Export Alembic
 
-Select a baked particle or effect object. Under **Granularity → Export**, choose **Alembic**, click **Export Alembic** and save the `.abc` file. Enable **Use scene frame range** to export a shorter clip. The file includes every particle even if you display fewer in the viewport.
+Select a baked particle or effect object. Under **Granularity → Export**, choose **Alembic**, click **Export Alembic** and save the `.abc` file. Enable **Use scene frame range** to export a shorter clip. The file includes every particle even if you display fewer in the viewport, and the surfaces while they are shown. If grains are split, it has the small ones, so check the size per frame under **Export** first.
 
 ### Materials
 
@@ -55,6 +95,8 @@ Expand the source under **Objects** to choose a simulation material. To edit col
 Dry sand is **Realistic** by default. Choose **Faster** next to **Dry sand** for slightly softer sand with half the physics steps. In Blender it's under **Simulation**.
 
 Grains roll as well as slide. In the simulator's material settings, **Rolling resistance** controls how easily they roll. Higher values make steeper piles, and 0 makes grains roll like smooth beads. Grains inside solids and mud don't roll by themselves.
+
+For mud, choose the **Mud** preset and select **Mud** in the Scene panel. **Thickness** is the stress it takes to make the mud flow. At 100 Pa it runs out into a wide puddle, at 1,000 Pa it slumps into a mound and at 5,000 Pa a block bulges but stays up. Very runny mud doesn't spread as thin as the real thing.
 
 ### Examples
 

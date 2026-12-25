@@ -1,3 +1,43 @@
+# Granularity (next version)
+
+Optional smooth surfaces instead of balls, many more grains without a new bake, flesh that rips, mud that flows like mud and a new layout for the simulator.
+
+Surfaces
+
+- Set **Show** to **Surfaces** to see mud, jelly, cloth, brick and other solids as smooth meshes, in the simulator and in Blender.
+- Brick, concrete and glass break into sharp pieces. Brick and concrete are rough inside.
+- In Blender, objects keep their own materials and textures. Those without one get a ready-made material with one color to change.
+- **Export to Blender**, Alembic and USD take the surfaces along while they are shown. Animations from the simulator keep them in a `.usdc` file beside the `.blend`.
+
+Flesh
+
+- New **Flesh ripping** scene. Clamps tear a slab of meat apart, one bundle of fibers after the other.
+- New **Flesh** material and **Add Grips** button in Blender. Grips are animated meshes that hold, pull or twist any solid or cloth.
+- The **Droplets** effect makes blood where flesh tears.
+
+Mud
+
+- New **Mud** scene. Mud now slumps, spreads and comes to rest according to its **Thickness**.
+
+Simulator
+
+- New layout with panels around the 3D view. Pick something in the **Scene** list on the left and its settings show up in **Properties** on the right.
+- The mouse tools, **Color by** and **Show** are in a toolbar above the scene, and playback is at the bottom.
+- Move, resize or close the panels to suit your screen. Granularity remembers them, and **View → Reset layout** brings them back.
+- The status bar shows your graphics card, the grains and any warnings. Click a warning to dismiss it. Timings and memory are under **View → Performance**.
+- Opening another project no longer asks to save when you haven't changed anything.
+- **File → New** starts over.
+- Scenes too heavy for real time slow down only as much as your PC needs.
+- Double-click a slider to type an exact value.
+- New **Split grains** slider under **View**. It shows many small grains for each simulated one, so a scene looks far bigger than what your PC has to compute. **Export to Blender** takes them along.
+- Blocks of sand start with a flat top.
+- Fixed grains drifting out of a falling block in scenes with millions of grains.
+
+Blender
+
+- New **Split each grain into** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes.
+- Fixed undo dropping a bake that is still running.
+
 # Granularity 0.2.2
 
 More realistic sand, smooth playback of huge scenes and a new control panel.

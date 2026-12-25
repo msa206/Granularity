@@ -7,7 +7,8 @@ import bpy
 from bpy.app.handlers import persistent
 import numpy as np
 
-from .cache import Take
+from . import skins, split
+from .cache import Take, coords
 
 _readers = {}
 _rendering = False
@@ -23,6 +24,8 @@ def viewport_style(obj, style):
     """Instance one smooth sphere per point, downstream of the original display modifier."""
     if obj.get("sand_stream") != "grains" or not obj.is_editable:
         return
+    if split.modifier(obj):
+        style = "POINTS"                 # the small grains are round by themselves
     for mod in obj.modifiers:
         if mod.type == 'NODES' and mod.node_group and mod.node_group.get("granularity_spheres"):
             mod.show_viewport = style == "SPHERES"
@@ -149,6 +152,12 @@ def grain_nodes(obj, materials, viewport_only=False):
     ico = node("GeometryNodeMeshIcoSphere", -860, -320)
     ico.inputs["Subdivisions"].default_value = 1
     ico.inputs["Radius"].default_value = 1
+    ball = ico.outputs[0]
+    if obj["sand_stream"] == "droplets":
+        ico.inputs["Subdivisions"].default_value = 2
+        smooth = node("GeometryNodeSetShadeSmooth", -680, -320)
+        link(ball, smooth.inputs[0])
+        ball = smooth.outputs[0]
     join = node("GeometryNodeJoinGeometry", 140, 0)
     for j, desc in enumerate(materials):
         y = -550 * j
@@ -157,11 +166,11 @@ def grain_nodes(obj, materials, viewport_only=False):
         mat.use_nodes = True
         bsdf = mat.node_tree.nodes.get("Principled BSDF")
         bsdf.inputs["Base Color"].default_value = mat.diffuse_color
-        bsdf.inputs["Roughness"].default_value = 0.75
+        bsdf.inputs["Roughness"].default_value = desc.get("roughness", 0.75)
         obj.data.materials.append(mat)
         material = node("GeometryNodeSetMaterial", -490, y - 255)
         material.inputs["Material"].default_value = mat
-        link(ico.outputs[0], material.inputs[0])
+        link(ball, material.inputs[0])
         inst = node("GeometryNodeInstanceOnPoints", -210, y)
         link(geo, inst.inputs["Points"])
         link(radius, inst.inputs["Scale"])
@@ -178,15 +187,6 @@ def grain_nodes(obj, materials, viewport_only=False):
             link(test.outputs[0], inst.inputs["Selection"])
         link(inst.outputs["Instances"], join.inputs[0])
     link(join.outputs[0], switch.inputs["False"])
-
-
-def coords(values, scale):
-    # The solver is Y up. Apply the inverse world transform in bulk.
-    out = np.empty((len(values), 3), dtype=np.float32)
-    out[:, 0], out[:, 1], out[:, 2] = values[:, 0], -values[:, 2], values[:, 1]
-    if scale != 1:
-        out /= scale
-    return out.ravel()
 
 
 def upload(mesh, a, scale):
@@ -215,6 +215,9 @@ def upload(mesh, a, scale):
 
 
 def update(scene, obj, force_full=False):
+    if obj["sand_stream"] == "surface":
+        skins.update(scene, obj)
+        return
     if obj.mode != "OBJECT":
         raise RuntimeError(f"Leave Edit Mode on {obj.name} before playback")
     path = bpy.path.abspath(obj["sand_manifest"])
@@ -235,11 +238,28 @@ def update(scene, obj, force_full=False):
     frame = scene.frame_current + scene.frame_subframe
     if obj.get("sand_preview"):
         frame = min(frame, max(t.samples))
-    a = t.sample(frame)
-    fraction = obj.get("sand_display", 1.0)
-    if fraction < 1.0 and not (force_full or _rendering):
-        a = a[(a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)]
-    upload(obj.data, a, scene.unit_settings.scale_length)
+    loose = skins.uncovered(obj, t)
+    a = np.empty(0, t.dtype) if loose == [] else t.sample(frame)
+    fraction = 1.0 if force_full else obj.get("sand_display", 1.0)
+    each, fewer, room = split.number(obj, t), 1, {}
+    if each > 1:
+        fewer = split.visible(t, each, fraction)
+        # Surfaces take up some of it, so look at all grains
+        room = split.room(t, frame, a) if fewer > 1 or _rendering else split.nowhere(len(a))
+    shown = np.ones(len(a), bool)
+    if loose:
+        shown = np.isin(a["object"], np.array(loose, np.uint32))
+    if fraction < 1.0 and each == 1 and not _rendering:
+        shown &= (a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)
+    unit = scene.unit_settings.scale_length
+    upload(obj.data, a if shown.all() else a[shown], unit)
+    small = split.modifier(obj)
+    if each > 1:
+        split.update(obj, t, each, fewer, {name: values[shown] for name, values in room.items()}, unit)
+    elif small:
+        split.end(obj)
+    if bool(small) != (each > 1):
+        viewport_style(obj, scene.sand_sim.viewport)
     if "sand_error" in obj:
         del obj["sand_error"]
 
@@ -258,6 +278,8 @@ def attach(scene, path, stream=None, fraction=1.0, clock=True, preview=False):
     if preview:
         obj["sand_preview"] = True
     obj["sand_display"] = fraction
+    if stream == "grains":
+        obj["sand_split"] = scene.sand_sim.split
     obj["sand_fingerprint"] = t.meta["fingerprint"]
     try:
         grain_nodes(obj, t.meta["materials"])
@@ -282,14 +304,18 @@ def change(scene, *args):
     if scene == live_scene:
         return
     for obj in scene.objects:
-        if "sand_manifest" not in obj:
+        # Importers can give the properties of a mesh to an empty
+        if "sand_manifest" not in obj or obj.type != "MESH":
             continue
         if obj.hide_render and obj.hide_viewport:
             continue
         try:
             update(scene, obj)
         except Exception as exc:
-            if obj.mode == "OBJECT":
+            if obj.get("sand_stream") == "surface":
+                if obj.mode == "OBJECT":
+                    skins.blank(obj)
+            elif obj.mode == "OBJECT":
                 obj.data.clear_geometry()
                 obj.data.update()
             obj["sand_error"] = str(exc)
@@ -301,6 +327,8 @@ def load(*args):
     global _rendering
     _rendering = False
     _readers.clear()
+    skins.clear()
+    split.clear()
     if bpy.context.scene:
         change(bpy.context.scene)
 
@@ -318,10 +346,16 @@ def end(scene, *args):
     _rendering = False
 
 
+@persistent
+def stopped(scene, *args):
+    if any(split.modifier(obj) for obj in scene.objects):
+        change(scene)                    # there are fewer small grains while the animation plays
+
+
 def handlers():
     h = bpy.app.handlers
     return [(h.frame_change_pre, change), (h.load_post, load), (h.render_init, begin),
-            (h.render_complete, end), (h.render_cancel, end)]
+            (h.render_complete, end), (h.render_cancel, end), (h.animation_playback_post, stopped)]
 
 
 def register():
@@ -335,3 +369,5 @@ def unregister():
         if fn in group:
             group.remove(fn)
     _readers.clear()
+    skins.clear()
+    split.clear()

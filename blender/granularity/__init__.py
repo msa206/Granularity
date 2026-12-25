@@ -12,7 +12,7 @@ def _refresh_loaded_modules():
     import importlib
     import sys
 
-    for name in ("version", "cache", "effects", "playback", "sceneio",
+    for name in ("version", "cache", "effects", "surface", "looks", "sceneio", "skins", "cells", "split", "playback",
                  "shutter", "post", "installation", "live", "ui"):
         module = sys.modules.get(f"{__name__}.{name}")
         if module is not None:

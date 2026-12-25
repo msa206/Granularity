@@ -29,9 +29,12 @@ public:
         field(value);
         require(value>=low && value<=high);
     }
+    template<class T> static void same(T value, T expected) {
+        if (value!=expected) throw std::runtime_error("The saved simulation does not match this version of Granularity.");
+    }
     template<class T> void expect(T expected) {
         T value=expected;
         field(value);
-        if (value!=expected) throw std::runtime_error("The saved simulation does not match this version of Granularity.");
+        same(value,expected);
     }
 };

@@ -1,6 +1,7 @@
 """Build a native Blender scene from Granularity's private export staging files."""
 import json
 from pathlib import Path
+import sys
 
 import bpy
 import numpy as np
@@ -55,6 +56,122 @@ def geometry(name, coords, faces=None):
 def attribute(mesh, name, kind, values):
     field = mesh.attributes.new(name, kind, "POINT")
     field.data.foreach_set("value", np.ascontiguousarray(values))
+
+
+def store(file, parts):
+    """Write the surfaces and small grains as USD. Blender can play that back even though their number changes."""
+    from pxr import Sdf, Usd, UsdGeom, Vt
+
+    kinds = {"float3": ("<f4", 3, Vt.Vec3fArray, Sdf.ValueTypeNames.Float3Array),
+             "float": ("<f4", 1, Vt.FloatArray, Sdf.ValueTypeNames.FloatArray),
+             "int": ("<i4", 1, Vt.IntArray, Sdf.ValueTypeNames.IntArray)}
+    stage = Usd.Stage.CreateNew(str(file))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.)
+    moving = data["frames"] > 1
+    if moving:
+        stage.SetTimeCodesPerSecond(data["fps"])
+        stage.SetFramesPerSecond(data["fps"])
+        stage.SetStartTimeCode(1)
+        stage.SetEndTimeCode(data["frames"])
+    fields = []
+    for i, part in enumerate(parts):
+        if "grains" in part:
+            if part["grains"]:                               # the most in any frame
+                cloud = UsdGeom.Points.Define(stage, f"/surface_{i}")
+                cloud.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
+            fields.append({"points": cloud.GetPointsAttr(), "velocity": cloud.GetVelocitiesAttr(),
+                           "width": cloud.GetWidthsAttr()} if part["grains"] else {})
+            continue
+        mesh = UsdGeom.Mesh.Define(stage, f"/surface_{i}")
+        mesh.CreateSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
+        mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+        extra = UsdGeom.PrimvarsAPI(mesh)
+        own = {"points": mesh.GetPointsAttr(), "velocity": mesh.GetVelocitiesAttr(), "normal": mesh.GetNormalsAttr(),
+               "corners": mesh.GetFaceVertexIndicesAttr(), "counts": mesh.GetFaceVertexCountsAttr()}
+        if part["flat"]:
+            own["sharp_face"] = extra.CreatePrimvar("sharp_face", Sdf.ValueTypeNames.BoolArray, UsdGeom.Tokens.uniform)
+        for name, kind in part["arrays"]:
+            if name not in own:
+                per = UsdGeom.Tokens.uniform if name in {"rest_normal", "material_index"} else UsdGeom.Tokens.vertex
+                own[name] = extra.CreatePrimvar(name, kinds[kind][3], per)
+        fields.append(own)
+    last, unsaved = [{} for _ in parts], 0
+    for frame in range(1, data["frames"]+1):
+        source = root / f"frame{frame}.bin"
+        with source.open("rb") as f:
+            for part, own, values in zip(parts, fields, last):
+                for name, kind in part["arrays"]:
+                    count = int(np.fromfile(f, "<u4", 1)[0])
+                    if count == 0xffffffff:                  # like in the last frame
+                        continue
+                    number, width, array, _ = kinds[kind]
+                    read = np.fromfile(f, number, count*width)
+                    values[name] = array.FromNumpy(read.reshape(-1, width) if width > 1 else read)
+                    if name == "corners":
+                        values["counts"] = Vt.IntArray(count//4, 4)
+                        if part["flat"]:
+                            values["sharp_face"] = Vt.BoolArray(count//4, True)
+                for name in own.keys() & values.keys():
+                    own[name].Set(values[name], frame if moving else Usd.TimeCode.Default())
+            unsaved += f.tell()
+            if f.read(1):
+                raise ValueError("Incomplete surface data")
+        source.unlink()
+        if unsaved > 1 << 26:                                # so that never all of it has to fit in memory
+            stage.GetRootLayer().Save()
+            unsaved = 0
+    stage.GetRootLayer().Save()
+
+
+def paint(obj, mat):
+    """Points lose their material in Blender when there are more or fewer of them than in the first frame."""
+    tree = bpy.data.node_groups.new(f"Granularity | {mat.name}", "GeometryNodeTree")
+    tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    source, apply, out = (tree.nodes.new(kind) for kind in ("NodeGroupInput", "GeometryNodeSetMaterial", "NodeGroupOutput"))
+    apply.inputs["Material"].default_value = mat
+    apply.location.x, out.location.x = 200, 400
+    tree.links.new(source.outputs[0], apply.inputs[0])
+    tree.links.new(apply.outputs[0], out.inputs[0])
+    obj.modifiers.new("Material", "NODES").node_group = tree
+
+
+def surfaces(parts):
+    """Objects for all surfaces, and for the small grains of each material."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(root))
+    import looks
+
+    file = root / "surfaces.usdc"
+    store(file, parts)
+    if "FINISHED" not in bpy.ops.wm.usd_import(filepath=str(file), set_frame_range=False):
+        raise RuntimeError("Could not read the surfaces")
+
+    objects, materials = [], {}
+    for i, part in enumerate(parts):
+        if part.get("grains") == 0:
+            continue
+        surface = bpy.data.objects[f"surface_{i}"]
+        if "grains" in part:
+            surface.name = surface.data.name = part["name"] + " grains"
+            mat = material(part["name"], part["color"])
+            surface.data.materials.append(mat)
+            if data["frames"] > 1:
+                paint(surface, mat)
+            objects.append(surface)
+            continue
+        surface.name = surface.data.name = part["name"]
+        surface["sand_grain"] = part["grain"]                 # the size of one, for the materials
+        key = part["material"]
+        if key not in materials:
+            materials[key] = [m for m in (looks.look(key), looks.inside(key)) if m]
+            looks.recolor(key, part["usual"], part["color"])
+        broken = any(name == "material_index" for name, _ in part["arrays"])
+        for mat in materials[key][:2 if broken else 1]:
+            surface.data.materials.append(mat)
+        objects.append(surface)
+    return objects
 
 
 def display(obj, slots, growing):
@@ -125,21 +242,24 @@ def display(obj, slots, growing):
     obj.modifiers.new("Render grains", "NODES").node_group = tree
 
 
+shown = surfaces(data["surfaces"]) if data.get("surfaces") else []
 fields = np.dtype([("coord", "<f4", 3), ("radius", "<f4"), ("slot", "<i4"), ("birth", "<i4")])
 grains = np.fromfile(root / "grains.bin", dtype=fields)
 if len(grains) != data["count"]:
     raise ValueError("Incomplete grain data")
-obj = geometry("Granularity | Particles", grains["coord"])
-attribute(obj.data, "grain_radius", "FLOAT", grains["radius"])
-attribute(obj.data, "grain_material", "INT", grains["slot"])
-attribute(obj.data, "first_frame", "INT", grains["birth"])
-attribute(obj.data, "id", "INT", np.arange(1, len(grains)+1, dtype=np.int32))
-if data["frames"] > 1:
-    motion = obj.modifiers.new("Particle motion", "MESH_CACHE")
-    motion.cache_format = "PC2"
-    motion.frame_start = 1.
-    motion.filepath = "//" + data["motion"]
-display(obj, sorted(data["slots"]), grains["birth"].max() > 1)
+if len(grains):
+    obj = geometry("Granularity | Particles", grains["coord"])
+    attribute(obj.data, "grain_radius", "FLOAT", grains["radius"])
+    attribute(obj.data, "grain_material", "INT", grains["slot"])
+    attribute(obj.data, "first_frame", "INT", grains["birth"])
+    attribute(obj.data, "id", "INT", np.arange(1, len(grains)+1, dtype=np.int32))
+    if data["frames"] > 1:
+        motion = obj.modifiers.new("Particle motion", "MESH_CACHE")
+        motion.cache_format = "PC2"
+        motion.frame_start = 1.
+        motion.filepath = "//" + data["motion"]
+    display(obj, sorted(data["slots"]), grains["birth"].max() > 1)
+    shown.append(obj)
 del grains
 
 if data["colliders"]:
@@ -182,8 +302,8 @@ for name, offset, strength, width, color in (
     light.data.color = color
 
 bpy.ops.object.select_all(action="DESELECT")
-bpy.context.view_layer.objects.active = obj
-obj.select_set(True)
+bpy.context.view_layer.objects.active = shown[0]
+shown[0].select_set(True)
 scene.frame_set(data["preview"])
 for screen in bpy.data.screens:
     for area in screen.areas:
@@ -192,6 +312,9 @@ for screen in bpy.data.screens:
             space.region_3d.view_perspective = "CAMERA"
             space.overlay.show_overlays = False
             space.shading.color_type = "MATERIAL"
+for cache in bpy.data.cache_files:
+    cache.name = data["playback"]
+    cache.filepath = "//" + data["playback"]
 bpy.context.preferences.filepaths.save_version = 0
 if "FINISHED" not in bpy.ops.wm.save_as_mainfile(filepath=str(root / "result.blend"),
                                                    relative_remap=False, check_existing=False):

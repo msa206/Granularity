@@ -22,14 +22,18 @@ struct ProjectSettings {
     SimParams params;
     int substeps=96;
     bool fasterSand=false;
+    bool wholeLayers=true;     // false for a scene saved in 0.2.2, see buildScene()
     float speed=1;
     uint32_t usedMask=0;
     Camera cam;
     ColorMode color=ColorMode::Material;
+    bool surfaces=false;       // around materials that have one, instead of their grains
+    int split=1;               // small grains that each of the others is shown as
     float ao=1, renderScale=1;
     Tool tool=Tool::Grab;
     float ballRadius=.15f, pourWidth=.08f, grabRadius=.12f;
     double pourOwed=0;
+    float pullSpeed=1, pulled=0;      // of the grips in scenes that have some: relative to the usual, and part of the way
     std::mt19937 rng{11};
 };
 

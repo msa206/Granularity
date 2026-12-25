@@ -3,15 +3,16 @@
 // Output times only select snapshots. They never modify the integrator.
 #include "scene.h"
 #include "shot.h"
+#include "take.h"
 #include "fatal.h"
 #include "hardware.h"
+#include "wrap.h"
 #include "nlohmann/json.hpp"
-#define NOMINMAX
-#include <windows.h>
 #include <bcrypt.h>
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,19 +28,11 @@
 #include <sstream>
 #include <stdexcept>
 
-using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
-namespace fs = std::filesystem;
 static double seconds(Clock::time_point start) { return std::chrono::duration<double>(Clock::now()-start).count(); }
 static volatile LONG stopping = 0;
 static BOOL WINAPI interrupt(DWORD) { InterlockedExchange(&stopping, 1); return TRUE; }
 static constexpr auto particleError = "A particle is invalid or beyond 1 km. Add a collider to catch falling grains or shorten the shot.";
-static void check(bool ok, const std::string& msg) { if (!ok) throw std::runtime_error(msg); }
-static std::string hex32(uint32_t v) {
-    std::ostringstream out;
-    out << std::hex << std::setfill('0') << std::setw(8) << v;
-    return out.str();
-}
 static std::string digest(const Json& value) {
     std::string s = value.dump();
     unsigned char result[32];
@@ -53,51 +46,17 @@ static std::string digest(const Json& value) {
     return out.str();
 }
 
-static uint32_t crc32(uint32_t seed,const void* data,ULONG size) {
-    using Crc = ULONG (WINAPI*)(ULONG,const void*,ULONG);
-    static auto fn = reinterpret_cast<Crc>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlComputeCrc32"));
-    check(fn!=nullptr,"CRC-32 not available");
-    return fn(seed,data,size);
-}
-
-static void publish(const fs::path& path, const std::string& text, bool replace = false) {
-    fs::path tmp = path;
-    tmp += L".part";
-    std::ofstream f(tmp, std::ios::binary);
-    f.write(text.data(), text.size());
-    f.close();
-    check(bool(f) && fs::file_size(tmp)==text.size(), "Write failed. Check free space and permissions");
-    // A preview reader may briefly hold the previous manifest open on Windows.
-    for (int retry=0; ; ++retry) {
-        if (MoveFileExW(tmp.c_str(),path.c_str(),replace ? MOVEFILE_REPLACE_EXISTING : 0)) break;
-        const auto error=GetLastError();
-        check(replace && retry<50 && (error==ERROR_SHARING_VIOLATION || error==ERROR_ACCESS_DENIED),
-              "Cannot publish file (Windows error " + std::to_string(error) + ")");
-        Sleep(10);
-    }
-}
-
-struct Header {
-    char magic[8] = {'S','A','N','D','P','C','0','1'};
-    uint32_t version = 1, stride = 36;
-    int64_t frame;
-    uint32_t count, flags = 0;
-};
-static_assert(sizeof(Header)==32 && offsetof(ParticleSample,source)==36);
-
-struct Output {
-    Json sample;
-    double elapsed, transfer;
-};
 // Two slots stay alive until both writers have joined, including on failure.
 // The solver stream orders packing and DMA before reusing its device scratch.
 struct Stage {
     ParticleSample* host=nullptr;
+    uint32_t* broken=nullptr;              // one bit for each link, if they can break
     cudaEvent_t begin=nullptr,complete=nullptr;
     Stage()=default;
     Stage(const Stage&)=delete;
-    void allocate(size_t n) {
+    void allocate(size_t n,size_t words) {
         check(cudaMallocHost(reinterpret_cast<void**>(&host),sizeof(ParticleSample)*n)==cudaSuccess &&
+              (!words || cudaMallocHost(reinterpret_cast<void**>(&broken),sizeof(uint32_t)*words)==cudaSuccess) &&
               cudaEventCreate(&begin)==cudaSuccess &&
               cudaEventCreateWithFlags(&complete,cudaEventBlockingSync)==cudaSuccess,
               "Cannot allocate snapshot queue. Reduce the particle budget");
@@ -106,7 +65,13 @@ struct Stage {
         if(complete){cudaEventSynchronize(complete);cudaEventDestroy(complete);}
         if(begin)cudaEventDestroy(begin);
         if(host)cudaFreeHost(host);
+        if(broken)cudaFreeHost(broken);
     }
+};
+struct Output {
+    Json sample;
+    double elapsed, transfer;
+    Stage* slot;
 };
 struct Frame {
     Stage* slot=nullptr;
@@ -142,13 +107,16 @@ static Output saveFrame(const fs::path& dir, Frame frame, bool objects) {
     const auto tic = Clock::now();
     interpolate(frame);
     uint32_t expectedId=0;
+    std::vector<float> lowest(frame.keys.size(),1e9f);
     for(auto& v:frame.data) {
-        v.material=frame.keys.at(v.material);
+        auto& low=lowest.at(v.material);
+        low=std::min(low,v.position.y-v.radius);
+        v.material=frame.keys[v.material];
         check(v.id==++expectedId && std::isfinite(v.position.x)&&std::isfinite(v.position.y)&&std::isfinite(v.position.z)
               &&std::isfinite(v.velocity.x)&&std::isfinite(v.velocity.y)&&std::isfinite(v.velocity.z)
               &&std::isfinite(v.radius)&&v.radius>0,"Invalid particle in snapshot");
     }
-    Header h{};
+    FrameHeader h{};
     h.frame = frame.index;
     h.count = uint32_t(frame.data.size());
     if (objects) h.stride = 40;
@@ -156,7 +124,6 @@ static Output saveFrame(const fs::path& dir, Frame frame, bool objects) {
     fs::path file = dir/name, tmp = dir/(name+".part");
     std::ofstream f(tmp, std::ios::binary);
     f.write(reinterpret_cast<const char*>(&h),sizeof h);
-    // The Windows CRC routine uses the standard reflected CRC-32 polynomial.
     uint32_t crc = crc32(0,&h,sizeof h);
     std::vector<char> block(4096*h.stride);
     for (size_t i = 0; i < frame.data.size(); i+=4096) {
@@ -164,7 +131,7 @@ static Output saveFrame(const fs::path& dir, Frame frame, bool objects) {
         for (size_t j=0;j<n;++j)
             memcpy(block.data()+j*h.stride,&frame.data[i+j],h.stride);
         f.write(block.data(),n*h.stride);
-        crc=crc32(crc,block.data(),ULONG(n*h.stride));
+        crc=crc32(crc,block.data(),n*h.stride);
     }
     f.close();
     const size_t bytes = sizeof h + size_t(h.count)*h.stride;
@@ -173,14 +140,14 @@ static Output saveFrame(const fs::path& dir, Frame frame, bool objects) {
     uint32_t sum=0;
     while (verify) {
         verify.read(block.data(),block.size());
-        sum=crc32(sum,block.data(),ULONG(verify.gcount()));
+        sum=crc32(sum,block.data(),size_t(verify.gcount()));
     }
     check(verify.eof() && !verify.bad() && sum==crc,"Frame verification failed");
     verify.close();
     fs::rename(tmp,file);
     Json record = {{"frame",h.frame},{"time",frame.seconds},{"file",name},
-                   {"count",h.count},{"bytes",bytes},{"crc32",hex32(crc)}};
-    return {record,seconds(tic),ms*.001};
+                   {"count",h.count},{"bytes",bytes},{"crc32",hex32(crc)},{"lowest",lowest}};
+    return {record,seconds(tic),ms*.001,frame.slot};
 }
 
 static int integer(const Json& j, const char* key, int lo, int hi) {
@@ -189,12 +156,12 @@ static int integer(const Json& j, const char* key, int lo, int hi) {
     return x.get<int>();
 }
 static Json vectorJson(Vec3 a) {return {a.x,a.y,a.z};}
-static Json table(const Scene& scene, bool wet) {
+static Json table(const Scene& scene, unsigned first) {   // first: key of slot 0
     Json materials=Json::array();
     for(int i=0;i<scene.matCount;++i) {
         const auto& m=scene.mat[i];
-        materials.push_back({{"key",i==0 && wet ? 6 : i+1},{"version",1},
-            {"name",i==0 ? (wet?"Wet Sand":"Dry Sand") : scene.matName[i]},
+        materials.push_back({{"key",i ? i+1 : first},{"version",1},
+            {"name",i ? scene.matName[i] : presetByKey(first)->name},
             {"color",{m.color[0],m.color[1],m.color[2]}},{"density",m.density},{"friction",m.friction},{"rolling",m.rolling},
             {"stick",m.stick},{"stickBreak",m.stickBreak}});
         const auto* preset=presetByKey(materials.back().at("key").get<unsigned>());
@@ -229,9 +196,9 @@ struct Job {
             objects=true;
             scene=importShot(input,materials,sources);
         } else {
-            preset=integer(input,"preset",0,5);
+            preset=integer(input,"preset",0,int(Preset::Count)-1);
             scene=buildScene(Preset(preset),budget,seed);
-            materials=table(scene,preset==2);
+            materials=table(scene,Preset(preset)==Preset::WetSand ? 6 : Preset(preset)==Preset::Mud ? 13 : 1);
             sources=Json::array({{{"id",1},{"name",presetName(Preset(preset))}}});
         }
         check(scene.pos.size()<=kMaxParticles,"Scene including linked objects exceeds 4 million particles");
@@ -267,6 +234,14 @@ struct Job {
     }
     int64_t target(int frame) const {
         return int64_t(frame-start+preroll)*60*scene.substeps*den;
+    }
+    // Moves its grips to where they are after this many intervals of 1/60 s
+    void pull(int64_t interval) {
+        params.gripCount=int(scene.grips.size());
+        for(int k=0;k<params.gripCount;++k) {
+            const auto& way=scene.gripMotion.at(k);
+            params.grips[k]=way[size_t(std::min<int64_t>(interval,way.size()-1))];
+        }
     }
 };
 
@@ -352,6 +327,7 @@ static int live(const std::wstring& name, size_t bytes) {
     };
     display(0);
     for(int64_t tick=0;!closed && !stopping && frame<=job.end;tick+=sc.substeps) {
+        job.pull(tick/sc.substeps+1);
         sim.step(job.params,sc.substeps,[&](int completed){ display(tick+completed); });
         if((tick/sc.substeps)%2==1) sim.finish();
         check(!sim.stats().badParticles,particleError);
@@ -403,7 +379,7 @@ struct EventPlan {
 static int bake(Job& job,const fs::path& dir,bool estimate) {
     auto& sc=job.scene;
     const uint64_t samples=job.end-job.start+1;
-    const uint64_t bytes=samples*(sizeof(Header)+sc.pos.size()*(job.objects?40:36));
+    const uint64_t bytes=samples*(sizeof(FrameHeader)+sc.pos.size()*(job.objects?40:36));
     check(job.target(job.end)/job.num<INT_MAX-sc.substeps,"Shot exceeds solver step counter");
     auto emit=[](Json event){std::cout<<event.dump()<<std::endl;};
     EventPlan plan(job);
@@ -433,7 +409,10 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         uint64_t(std::ceil(intervals*sc.pos.size()*.5*fraction))*sizeof(SimEvent));
     auto jobText=job.input.dump(2);
     const uint64_t metadata=jobText.size()+samples*512+16384;
-    const uint64_t disk=bytes+metadata+loadBytes+eventBytes;
+    const bool breakable=std::any_of(sc.links.begin(),sc.links.end(),[&](const Link& l){return sc.mat[l.material].linkBreak>0;});
+    const size_t breakWords=breakable ? (sc.links.size()+31)/32 : 0;
+    const uint64_t breakBytes=breakable ? sc.links.size()*sizeof(uint32_t) : 0;
+    const uint64_t disk=bytes+metadata+loadBytes+eventBytes+breakBytes;
     emit({{"status","estimate"},{"bytes",bytes},{"disk_estimate",disk},{"event_estimate",eventBytes},
           {"event_upper_bound",eventLimit},{"device_estimate",device},
           {"load_upper_bound",loadBytes},{"particles",sc.pos.size()},{"steps_per_second",60*sc.substeps}});
@@ -480,16 +459,35 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         sim.load(sc,true);
         sim.finish();
         Stage slots[2];
-        for(auto& slot:slots) slot.allocate(sc.pos.size());
+        for(auto& slot:slots) slot.allocate(sc.pos.size(),breakWords);
         std::deque<std::future<Output>> writes;
         double transfer=0, interpolationSync=0, write=0, wait=0, maxWrite=0, maxTransfer=0;
         size_t minFree=free0;
         std::vector<double> writeTimes,transferTimes;
         int slowestWrite=job.start, slowestTransfer=job.start;
+        // Numbers of the links that broke since the frame before. The surfaces of solids open up there
+        std::ofstream breaks;
+        if(breakable) breaks.open(dir/"breaks.bin.part",std::ios::binary);
+        std::vector<uint32_t> known(breakWords),fresh;
+        uint32_t breaksCRC=0;
+        uint64_t broken=0;
         auto retire=[&] {
             auto start=Clock::now();
             auto o=writes.front().get();
             writes.pop_front();
+            if(breakable) {
+                fresh.clear();
+                for(size_t w=0;w<breakWords;++w) {
+                    for(uint32_t left=o.slot->broken[w]&~known[w];left;left&=left-1)
+                        fresh.push_back(uint32_t(32*w+std::countr_zero(left)));
+                    known[w]|=o.slot->broken[w];
+                }
+                breaks.write(reinterpret_cast<const char*>(fresh.data()),fresh.size()*sizeof(uint32_t));
+                check(bool(breaks),"Could not save where solids break. Check free disk space.");
+                breaksCRC=crc32(breaksCRC,fresh.data(),fresh.size()*sizeof(uint32_t));
+                broken+=fresh.size();
+                o.sample["broken"]=fresh.size();
+            }
             wait+=seconds(start);
             write+=o.elapsed;
             transfer+=o.transfer;
@@ -507,6 +505,9 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
 
         std::vector<uint32_t> keys;
         for(const auto& desc:job.materials) keys.push_back(desc.at("key"));
+        // Events also know the materials inside of flesh
+        std::vector<uint32_t> linkKeys=keys;
+        for(int i=int(keys.size());i<sc.matCount;++i) linkKeys.push_back(sc.partOf[i]<0 ? 0 : keys.at(sc.partOf[i]));
         std::ofstream events;
         uint64_t dropped=0, recorded=0, aggregated=0;
         uint32_t eventCRC=0;
@@ -529,7 +530,7 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
             // removes GPU append order, just as for a single read.
             for(auto e:batch) {
                 if(int64_t(e.step)*job.num > job.target(job.end)) continue;
-                e.material=keys.at(e.material);
+                e.material=linkKeys.at(e.material);
                 auto ix=[](float x){return int(std::floor(x/.03f));};
                 auto& prev=bins[{int(e.type),int(e.material),ix(e.position.x),ix(e.position.y),ix(e.position.z)}];
                 auto rank=[](const SimEvent& a){return std::tuple(a.speed+a.tangential+a.strain,a.step,a.a,a.b);};
@@ -573,6 +574,7 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
             f.keys=keys;
             f.alpha=float(target%job.num)/job.num;
             f.previous=std::move(previous);
+            if(breakable) sim.stageBroken(f.slot->broken);
             sim.stageSnapshot(f.data.data(),uint32_t(sc.pos.size()),true,f.slot->begin,f.slot->complete);
             f.index=frame;
             f.seconds=double(frame-job.start)*job.den/job.num;
@@ -593,6 +595,7 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         while (frame<=job.end) {
             if(cancelled()) throw std::runtime_error("Bake cancelled");
             peak=0;
+            job.pull(tick/sc.substeps+1);
             sim.step(job.params,sc.substeps,[&](int completed){
                 sample(tick+completed);
                 if(plan.stride<sc.substeps && !overflow && completed<sc.substeps && completed%plan.stride==0)
@@ -624,6 +627,12 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
         cudaMemGetInfo(&free1,&total);
         check(!sim.stats().badParticles,particleError);
         while(!writes.empty()) retire();
+        if(breakable) {
+            breaks.close();
+            check(breaks && fs::file_size(dir/"breaks.bin.part")==broken*sizeof(uint32_t),"Incomplete record of broken links");
+            fs::rename(dir/"breaks.bin.part",dir/"breaks.bin");
+            manifest["breaks"]={{"file","breaks.bin"},{"count",broken},{"links",sc.links.size()},{"crc32",hex32(breaksCRC)}};
+        }
         if(sc.eventCapacity) {
             events.close();
             check(events && fs::file_size(dir/"events.bin.part")==recorded*sizeof(SimEvent),"Incomplete event stream");
@@ -683,18 +692,28 @@ static int bake(Job& job,const fs::path& dir,bool estimate) {
     }
 }
 
-void writeAlembic(const std::string& name);
+void writeAlembic(const std::string& name,bool surfaces);
 
 int wmain(int argc,wchar_t** argv) try {
     setFatalQuiet(true);
     SetConsoleCtrlHandler(interrupt,TRUE);
-    if(argc==3 && std::wstring(argv[1])==L"--alembic") {
+    if((argc==3 || (argc==4 && std::wstring(argv[3])==L"--with-surfaces")) && std::wstring(argv[1])==L"--alembic") {
         // Cache conversion is CPU-only, including when no GPU is available.
-        writeAlembic(fs::path(argv[2]).string());
+        writeAlembic(fs::path(argv[2]).string(),argc==4);
         return 0;
     }
     if(argc==4 && std::wstring(argv[1])==L"--live")
         return live(argv[2],std::stoull(argv[3]));
+    if((argc==3 || argc==4) && std::wstring(argv[1])==L"--surface") {
+        Json settings=Json::object();
+        if(argc==4) {
+            std::ifstream stream(argv[3]);
+            check(bool(stream),"Cannot open the surface settings");
+            settings=Json::parse(stream);
+        }
+        wrapTake(fs::absolute(argv[2]),settings,[] { return stopping!=0; });
+        return 0;
+    }
     fs::path file,dir;
     bool estimate=false;
     for(int i=1;i<argc;i++) {
