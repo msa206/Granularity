@@ -29,6 +29,7 @@
 #include "gpu.cuh"
 #include "grids.cuh"
 #include "constitutive.h"
+#include "tasks.cuh"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #define NOMINMAX
@@ -445,21 +446,14 @@ struct ContactRange {
 
 // Specialize plain sand so the inner loop doesn't fetch material tables or
 // check for stretched bonds. Both paths use the same forces and slip history.
-template<bool drySand, bool effects = false, bool special = false, bool cached = false>
-__global__ void kContacts(P p, ContactRange range, int last,
-                          const uint32_t* __restrict__ active, const uint32_t* __restrict__ activeCount,
-                          const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
-                          const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
-                          uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
-                          float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
-                          float* __restrict__ pressure) {
-    const int lag = range.step ? range.step * (int)*range.span : 0;
-    const int end = range.end == p.n ? (int)p.n : max(0, range.end - lag);
-    const uint32_t slot = max(0, range.begin - lag) + IDX;
-    // With few sleepers a direct, contiguous read is cheaper than indirection.
-    const bool compact = active != nullptr;
-    if (slot >= (uint32_t)end || (compact && slot >= *activeCount)) return;
-    const uint32_t i = compact ? active[slot] : slot;
+// One grain's substep, for kContacts and SandTask.
+template<bool drySand, bool effects, bool special, bool cached>
+DEV void contactGrain(const P& p, const ContactCache& cache, uint32_t i, uint32_t seed, int last,
+                      const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
+                      const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
+                      uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
+                      float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
+                      float* __restrict__ pressure) {
     const float4 pi = pos[i];
     const uint32_t wi = __float_as_uint(pi.w);
     if (wi & kAsleep) return;
@@ -489,7 +483,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
         #pragma unroll
         for (int b = 0; b < batch; ++b)
             if (slots >> b & 1) id[b] = cached && t0 + b < kWallSlots ?
-                range.cache.indices[t0 + b][i] : list[(t0 + b) * p.cap + i];
+                cache.indices[t0 + b][i] : list[(t0 + b) * p.cap + i];
         #pragma unroll
         for (int b = 0; b < batch; ++b) {
             if (!(slots >> b & 1)) continue;
@@ -524,7 +518,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
                     uint32_t type = 0;
                     if (!remembered && d2 < rs*rs && -vn*p.invDt >= p.fx.threshold) type=Impact;
                     if (remembered && exposed && d2 >= rs*rs && vn*p.invDt >= p.fx.threshold) type=Detach;
-                    if (remembered && exposed && d2 < rs*rs && vt >= p.fx.threshold && p.seed % 24 == 0) type=Slide;
+                    if (remembered && exposed && d2 < rs*rs && vt >= p.fx.threshold && seed % 24 == 0) type=Slide;
                     if (type) record(p,type,i,id[b],materialOf(wi),f3(pi)+mi-n*ri,n,fabsf(vn)*p.invDt,vt,0);
                 }
             }
@@ -581,14 +575,14 @@ __global__ void kContacts(P p, ContactRange range, int last,
             // turns or flexes the remembered slip would pump energy into them until it bursts.
             const bool inside = !drySand && mati.bonded && materialOf(wi) == materialOf(wj) &&
                 (!effects || !p.fx.distinctSources || p.fx.ids[i].y == p.fx.ids[id[b]].y);
-            uint32_t& history = cached && t < kWallSlots ? range.cache.slip[t][i] : hist[at];
+            uint32_t& history = cached && t < kWallSlots ? cache.slip[t][i] : hist[at];
             // Fetch both memories at once
             const bool rolls = drySand || !(wi & wj & kNoSpin);
             const uint32_t slid = remembered && !inside ? history : 0, rolled = remembered && rolls ? roll[at] : 0;
             slip += unpackSlip(slid, slipUnscale);
             slip = clampLength(less(slip, nrm, dot(slip, nrm)), grip / kt);        // beyond this the contact slides
             const uint32_t pair = min(i, id[b]) * 0x85ebca6bu ^ scramble(max(i, id[b]));
-            const uint32_t noise = scramble(pair + p.seed * 0x9e3779b9u);
+            const uint32_t noise = scramble(pair + seed * 0x9e3779b9u);
             history = packSlip(slip, slipScale, noise, i > id[b]);
             has |= 1u << t;
 
@@ -625,7 +619,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
     }
     if constexpr (effects) surfaces(p,i,wi,f3(start),ri,own);
     if(p.plane.object)floorContact<effects>(p,i,wi,f3(start),ri,own);
-    auto result = advance(p, start, wi, ri, crowd, own, touching, overlapSum, p.seed);
+    auto result = advance(p, start, wi, ri, crowd, own, touching, overlapSum, seed);
     if constexpr(special) {
         if(model==Model::Snow && touching) {
             const unsigned key=p.fx.ids[i].x-1;
@@ -640,6 +634,45 @@ __global__ void kContacts(P p, ContactRange range, int last,
     if (spins) spinOut[i] = result.spin;
     if (last) pressure[i] = result.pressure;
 }
+
+template<bool drySand, bool effects = false, bool special = false, bool cached = false>
+__global__ void kContacts(P p, ContactRange range, int last,
+                          const uint32_t* __restrict__ active, const uint32_t* __restrict__ activeCount,
+                          const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
+                          const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
+                          uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
+                          float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
+                          float* __restrict__ pressure) {
+    const int lag = range.step ? range.step * (int)*range.span : 0;
+    const int end = range.end == p.n ? (int)p.n : max(0, range.end - lag);
+    const uint32_t slot = max(0, range.begin - lag) + IDX;
+    // With few sleepers a direct, contiguous read is cheaper than indirection.
+    const bool compact = active != nullptr;
+    if (slot >= (uint32_t)end || (compact && slot >= *activeCount)) return;
+    contactGrain<drySand,effects,special,cached>(p, range.cache, compact ? active[slot] : slot, p.seed, last, pos, move, spin,
+                                              list, used, hist, roll, known, posOut, moveOut, spinOut, pressure);
+}
+
+// Contacts of plain sand for Tasks. A patch has one grain for each thread.
+struct SandTask {
+    static constexpr uint32_t patch = kTaskThreads;
+    P p;
+    const uint32_t *span, *active, *activeCount;
+    uint32_t seed;                         // number of the first substep
+    int last;                              // the frame's last substep
+    float4* pos[2]; uint64_t *move[2], *spin[2];
+    const uint32_t *list, *used; uint32_t *hist, *roll, *known; float* pressure;
+    DEV uint32_t count() const { return active ? *activeCount : p.n; }
+    DEV uint32_t patches() const { return (count() + patch - 1) / patch; }
+    // Sleepers are left out of active[], which never moves two grains further apart
+    DEV uint32_t reach() const { return (*span + patch - 1) / patch; }
+    DEV void operator()(uint32_t k, uint32_t t) const {
+        const uint32_t slot = k * patch + threadIdx.x, in = t & 1, out = in ^ 1;
+        if (slot < count())
+            contactGrain<true, false, false, false>(p, ContactCache{}, active ? active[slot] : slot, seed + t, (int)t == last,
+                pos[in], move[in], spin[in], list, used, hist, roll, known, pos[out], move[out], spin[out], pressure);
+    }
+};
 
 // Held grains go exactly where their grip takes them. To the rest of the solver they are pinned
 // grains that move. Runs before the links of a substep, only while a grip moves.
@@ -1570,6 +1603,7 @@ struct Sim::Impl {
     Buf<uint32_t> wallIndices;
     Buf<StatsG> statsDev;
     Buf<uint32_t> contactSpan;             // largest index gap across the current lists
+    Tasks tasks;
     // Only the initial grains and links are saved. Transient grid and
     // friction data, and the extra capacity for pouring, are not duplicated.
     Buf<float4> initialPos;
@@ -1610,7 +1644,7 @@ struct Sim::Impl {
         f(grids); f(distances); f(poses); f(deformation); f(triangles); f(events); f(eventCount);
         f(reference); f(pos[0]); f(pos[1]); f(sorted); f(grabOff); f(move[0]); f(move[1]); f(spin[0]); f(spin[1]); f(hist); f(hist2); f(roll); f(list); f(list2);
         f(used); f(used2); f(known); f(known2); f(active); f(activeCount); f(phase); f(order); f(inv); f(cell); f(slot); f(cellStart); f(tmpU);
-        f(broken); f(brokenBits); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan);
+        f(broken); f(brokenBits); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan); f(tasks.counts);
         f(initialPos); f(initialMove); f(initialPhase); f(initialLinks);
     }
 
@@ -1670,6 +1704,14 @@ struct Sim::Impl {
         for (p.first = 0; p.first < items; p.first += chunk)
             run(kernel, std::min(chunk, items - p.first), p, args...);
     }
+    // One launch for `steps` substeps of plain sand. `last` is the frame's last substep, counted from the first one here
+    void runTasks(const P& p, int steps, int last, const uint32_t* workList) {
+        const int i = cur, o = 1 - i;
+        const SandTask task{p, contactSpan.p, workList, activeCount.p, substepCount, last, {pos[i].p, pos[o].p}, {move[i].p, move[o].p},
+                            {spin[i].p, spin[o].p}, list.p, used.p, hist.p, roll.p, known.p, pressure.p};
+        tasks.run(task, steps, 160 * 1024 / SandTask::patch, stream);
+    }
+
     // Rows to launch at once
     template <class... KA>
     uint32_t partOf(void (*kernel)(KA...), uint32_t items) {
@@ -2324,6 +2366,7 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     for (auto* b : {&m.used, &m.used2, &m.known, &m.known2, &m.active, &m.phase, &m.order, &m.inv, &m.cell, &m.slot, &m.tmpU}) b->alloc(n);
     for (auto* b : {&m.pressure, &m.tmpF}) b->alloc(n);
     for (auto* b : {&m.calm, &m.wake, &m.flag, &m.tmpB}) b->alloc(n);
+    m.tasks.alloc((n + SandTask::patch - 1) / SandTask::patch);
 
     m.last = {};
     m.boxMin = s.boxMin;
@@ -2633,15 +2676,25 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.mark("contacts");
         // Reuse positions and friction history in L2. A batch never crosses
         // a list rebuild, a link pass, a grab update or a frame boundary.
-        const int steps = p.tiled && !p.grabbing && !observer && !m.list.host ?
-            std::min({substeps - k, m.listLife - m.listAge, 6}) : 1;
+        const int left = std::min(substeps - k, m.listLife - m.listAge);
+        const bool batch = p.tiled && !p.grabbing && !observer && !m.list.host;
+        // Plain sand does all of it in one launch. The viewer needs the GPU back soon, so there one takes
+        // about 2 ms. Elsewhere Windows still resets a GPU that is busy for 2 s, which leaves slow ones
+        // plenty of time for this many. Where it isn't enough for 3 substeps, tiles are better.
+        const int fit = int((m.slice.on ? 2ull * m.slice.rows((const void*)contacts) : 1ull << 26) / m.n);
+        const bool tasks = batch && contacts == kContacts<true> && !m.flying && !p.ballRadius && !holding && fit >= 3;
+        const int steps = !batch ? 1 : std::min(left, tasks ? fit : 6);
         // Exception indices are appended in warp order, not spatial order.
         // Finish each Jacobi pass across the entire queue before the next.
         const int tile = m.list.host ? int(m.partOf(contacts, Impl::batch)) :
             steps == 1 ? (int)m.partOf(contacts, m.n) : m.flying ? (int)m.n : m.tileSize(p);
-        batched |= steps > 1 && tile < (int)m.n;
+        // The same with tasks and with tiles, because it decides about the table, and that changes the rounding
+        batched |= steps > 1 && (tasks || tile < (int)m.n);
         const uint32_t* workList = m.flying ? m.active.p : m.activeList();
-        for (int base = 0; base < (int)m.n; base += tile) {
+        if (tasks) {
+            m.runTasks(p, steps, substeps - 1 - k, workList);
+            m.slice.launched((const void*)contacts, m.n * steps, m.stream);
+        } else for (int base = 0; base < (int)m.n; base += tile) {
             const int end = std::min(base + tile, (int)m.n);
             for (int t = 0; t < steps; ++t) {
                 const ContactRange range{base, end, t, m.contactSpan.p, cacheWall ? m.cache() : ContactCache{}};

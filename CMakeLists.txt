@@ -110,7 +110,7 @@ add_executable(sand-bake src/bake.cpp src/wrap.cpp src/outline.cpp src/shot.cpp 
 stamp(sand-bake "Simulation Worker")
 target_include_directories(sand-bake PRIVATE third_party)
 target_link_libraries(sand-bake PRIVATE sim bcrypt Alembic::Alembic)
-set(worker_inputs src/hardware.h src/cancel.h src/gpu.cuh src/work.cuh src/grids.cuh src/sim.cu src/sim.h src/surface.cu src/surface.h src/lattice.cuh src/solids.cuh src/flesh.h src/outline.cpp src/outline.h src/take.h src/wrap.cpp src/wrap.h src/scene.cpp src/scene.h src/bake.cpp src/alembic.cpp src/catalog.h src/shot.cpp src/shot.h src/colliders.cuh src/constitutive.h src/state_io.h src/checkpoint.cuh)
+set(worker_inputs src/hardware.h src/cancel.h src/gpu.cuh src/work.cuh src/tasks.cuh src/grids.cuh src/sim.cu src/sim.h src/surface.cu src/surface.h src/lattice.cuh src/solids.cuh src/flesh.h src/outline.cpp src/outline.h src/take.h src/wrap.cpp src/wrap.h src/scene.cpp src/scene.h src/bake.cpp src/alembic.cpp src/catalog.h src/shot.cpp src/shot.h src/colliders.cuh src/constitutive.h src/state_io.h src/checkpoint.cuh)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${worker_inputs})
 foreach(input IN LISTS worker_inputs)
   file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${input}" part)
