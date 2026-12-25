@@ -1155,6 +1155,47 @@ __global__ void __launch_bounds__(256, 4) kBuild(P p, const uint64_t* __restrict
     known[i] &= keep;
 }
 
+// Puts the contacts that have friction memory into the lowest slots, in their old order, and the
+// other listed neighbors after them. The 32 lanes of a warp work on the same slot, so with touching
+// pairs scattered over the slots a warp runs the force code far more often than a grain needs it,
+// and the memory rows are read with most of their words unused. Only the slot numbers change.
+__global__ void kOrderSlots(P p, uint32_t* __restrict__ used, uint32_t* __restrict__ known,
+                            uint32_t* __restrict__ list, uint32_t* __restrict__ hist, uint32_t* __restrict__ roll) {
+    const uint32_t i = p.first + IDX;
+    if (i >= p.n) return;
+    const uint32_t u = used[i], k = known[i] & u;
+    auto packed = [](uint32_t bits) { return !(bits & (bits + 1)); };
+    if (packed(u) && packed(k)) return;
+    // Slot by slot, as the contact kernel reads them, so the lanes share cache sectors. The slot numbers
+    // are compile time constants, which keeps the three arrays in registers. Read all, then write.
+    uint32_t id[kMaxNear], slid[kMaxNear], rolled[kMaxNear];
+    #pragma unroll
+    for (int t = 0; t < kMaxNear; ++t) {
+        if (!(u >> t & 1)) continue;
+        const size_t at = size_t(t) * p.cap + i;
+        id[t] = list[at];
+        if (!(k >> t & 1)) continue;
+        slid[t] = hist[at];
+        if (roll) rolled[t] = roll[at];
+    }
+    const int kept = __popc(k);
+    #pragma unroll
+    for (int t = 0; t < kMaxNear; ++t) {
+        if (!(u >> t & 1)) continue;
+        const uint32_t below = (1u << t) - 1u;
+        const bool memory = k >> t & 1;
+        const int to = memory ? __popc(k & below) : kept + __popc(u & ~k & below);
+        if (to == t) continue;
+        const size_t at = size_t(to) * p.cap + i;
+        list[at] = id[t];
+        if (!memory) continue;
+        hist[at] = slid[t];
+        if (roll) roll[at] = rolled[t];
+    }
+    used[i] = (1u << __popc(u)) - 1u;
+    known[i] = (1u << kept) - 1u;
+}
+
 // A sleeper's friction memory stands still while the grains it touches keep updating theirs.
 // Match the two copies when it wakes, or the pair pushes itself along from then on. When both
 // wake together the lower index copies, so no slot is read and written at once.
@@ -2062,6 +2103,7 @@ struct Sim::Impl {
         if (stage && p.reordered) permuteRows(cacheWall);
         if (!flying && listed)
             runParts(rowsCached ? kMatchSlip<true> : kMatchSlip<false>, n, p, cache(), wake.p, pos[cur].p, list.p, used.p, known.p, hist.p, roll.p);
+        if (sandOnly && p.mat[0].stick == 0) runParts(kOrderSlots, n, p, used.p, known.p, list.p, hist.p, roll.p);
         CK(cudaMemsetAsync(wake.p, 0, n, stream));
         p.reordered = 0;
         listAge = 0;
