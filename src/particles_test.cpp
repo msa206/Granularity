@@ -220,7 +220,7 @@ static void resumeTests() {
     CHECK(!sim.count() && !restored.ticks);
 
     // Linked materials and the compact wall use different bond storage. Mud numbers its grains.
-    for (auto preset:{Preset::ClothCatch,Preset::Shatter,Preset::Mud}) {
+    for (auto preset:{Preset::ClothCatch,Preset::JellyInSand,Preset::Shatter,Preset::Mud}) {
         auto scene=buildScene(preset,30000,7,true);
         ViewerStorage storage{uint32_t(scene.pos.size()+100),preset==Preset::Shatter};
         sim.load(scene,false,storage);
@@ -265,6 +265,33 @@ static void resumeTests() {
         CHECK(!sim.stats().badParticles && sim.stats().brokenLinks>=broken);
         sim.reset();
         CHECK(!sim.stats().brokenLinks && sim.count()==scene.pos.size());
+        if (scene.links.empty()) continue;
+
+        // 0.2.2 saved these scenes without the numbers that surfaces need now
+        sim.load(scene,true,storage);
+        {
+            ProjectFile in(temp.path,ProjectFile::Open);
+            ProjectSettings loaded;
+            in.settings(loaded);
+            sim.checkpoint(in);
+            in.complete();
+        }
+        sim.readState(x,v);
+        CHECK(x.size()==pos.size() && !std::memcmp(x.data(),pos.data(),x.size()*sizeof(Vec4)));
+        CHECK(sim.stats().brokenLinks==broken);
+        std::vector<ParticleSample> samples;
+        sim.snapshot(samples,true);
+        CHECK(samples.size()==scene.pos.size());
+        for (size_t i=0;i<samples.size();++i) CHECK(samples[i].id==i+1);
+        size_t apart=0;
+        for (auto& l:scene.links) {
+            const Vec3 a=samples[l.a].position, b=samples[l.b].position;
+            apart+=std::abs(std::hypot(a.x-b.x,a.y-b.y,a.z-b.z)-l.rest)>.5f*l.rest;
+        }
+        CHECK(apart<=broken);
+        sim.step(params,scene.substeps);
+        sim.finish();
+        CHECK(!sim.stats().badParticles);
     }
 }
 
