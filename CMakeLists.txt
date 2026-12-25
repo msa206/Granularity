@@ -87,6 +87,11 @@ if(NOT GRANULARITY_COPYRIGHT)
 endif()
 function(stamp target component)
   target_compile_definitions(${target} PRIVATE GRANULARITY_COPYRIGHT="${GRANULARITY_COPYRIGHT}")
+  set(icon "")
+  if(ARGC GREATER 2)
+    set(icon "GLFW_ICON ICON \"${CMAKE_CURRENT_SOURCE_DIR}/${ARGV2}\"")   # GLFW looks for this name
+    set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/${target}.rc" PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${ARGV2}")
+  endif()
   configure_file(src/version.rc.in ${target}.rc @ONLY)
   target_sources(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}.rc")
   if(MSVC)
@@ -160,7 +165,7 @@ add_executable(sand-sim src/main.cpp src/renderer.cpp src/particle_ui.cpp src/ui
 target_include_directories(sand-sim PRIVATE ${IMGUI} ${IMGUI}/backends third_party "${CMAKE_CURRENT_BINARY_DIR}")
 # A window program: no console that takes the app down when it is closed
 set_target_properties(sand-sim PROPERTIES WIN32_EXECUTABLE TRUE)
-stamp(sand-sim "Viewer")
+stamp(sand-sim "Viewer" src/granularity.ico)
 target_link_options(sand-sim PRIVATE /ENTRY:wmainCRTStartup /DELAYLOAD:vulkan-1.dll)
 target_link_libraries(sand-sim PRIVATE particle-tools sim glfw Vulkan::Vulkan delayimp comdlg32 comctl32)
 

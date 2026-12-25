@@ -1,4 +1,5 @@
 #include <winver.h>
+@icon@
 1 VERSIONINFO
 FILEVERSION @file_version@,0
 PRODUCTVERSION @file_version@,0
