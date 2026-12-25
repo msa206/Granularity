@@ -34,6 +34,7 @@ Simulator
 - New **Split grains** slider under **View**. It shows many small grains for each simulated one, so a scene looks far bigger than what your PC has to compute. **Export to Blender** takes them along.
 - Blocks of sand start with a flat top.
 - Fixed grains drifting out of a falling block in scenes with millions of grains.
+- Fixed shadows ending in a straight line across sand that spreads far. They now reach every grain, however far it goes.
 - New app icon, made of sand simulated in Granularity.
 
 Blender

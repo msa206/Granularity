@@ -42,7 +42,8 @@ constexpr VkFormat kColor = VK_FORMAT_R16G16B16A16_SFLOAT, kNormal = VK_FORMAT_R
                    kDepth = VK_FORMAT_D32_SFLOAT, kAo = VK_FORMAT_R8_UNORM;
 
 struct FrameUbo {                          // matches shaders/frame.glsl
-    float viewProj[16], lightViewProj[16];
+    float viewProj[16];
+    struct { float view[16], fit[4], texel[4]; } light;
     float camPos[4], camRight[4], camUp[4], camFwd[4], toLight[4], boxMin[4], boxMax[4], viewSize[4], ball[4];
 };
 struct Image { VkImage image{}; VkDeviceMemory mem{}; VkImageView view{}; };
@@ -88,6 +89,7 @@ struct Renderer::Impl {
     VkPipelineLayout layout{};
     Buffer colliders;
     uint32_t colliderVertices = 0;
+    float colliderTop = 0;
     VkPipeline pCollider{}, pColliderShadow{};
     VkPipeline pGrain{}, pShadow{}, pFloor{}, pBox{}, pAo{}, pComposite{};
     VkPipeline pSkin{}, pSkinShadow{};
@@ -644,37 +646,49 @@ struct Renderer::Impl {
         put(u.viewProj, 2, {0, 0, 0}, nearZ);
         put(u.viewProj, 3, v.fwd, -dot(v.fwd, v.eye));
 
-        // Orthographic light fitted around everything that can cast a shadow. Grains can roll very far
-        // though, so stop where the shadows of all others would get too coarse. They fade out there.
-        const float widest = 0.25f * v.rMax * kShadowSize;
+        // Light from far away, fitted around everything that can cast a shadow. Grains can roll and fly very far,
+        // so only the scene box is evenly sharp, with some room around it, and the rest is squeezed in. Every
+        // collider is in the box. It has to be, because shadowPlace() would bend its large triangles elsewhere.
+        const float roomy = 0.25f * v.rMax * kShadowSize;
         Vec3 L = normalize({0.45f, 0.85f, 0.35f}), lu = normalize(cross(L, {0, 0, 1})), lv = cross(lu, L);
         const Vec3 axes[3] = {lu, lv, L * -1.0f};
+        const Vec3 castMax = {v.castMax.x, std::max(v.castMax.y, colliderTop), v.castMax.z};
+        const Vec3 boxMax = {v.boxMax.x, std::min(castMax.y, v.boxMax.y), v.boxMax.z};
         for (int k = 0; k < 3; ++k) {
             auto span = [&](Vec3 a, Vec3 b, float& lo, float& hi) {
                 lo = 1e9f, hi = -1e9f;
                 for (int i = 0; i < 8; ++i) {
-                    Vec3 c = {i & 1 ? b.x : a.x, i & 2 ? v.castMax.y : v.castMin.y, i & 4 ? b.z : a.z};
+                    Vec3 c = {i & 1 ? b.x : a.x, i & 2 ? b.y : a.y, i & 4 ? b.z : a.z};
                     lo = std::min(lo, dot(c, axes[k]));
                     hi = std::max(hi, dot(c, axes[k]));
                 }
             };
             float lo, hi;
-            span(v.castMin, v.castMax, lo, hi);
-            float margin = 0.05f;
-            if (k < 2) {
-                float from, to;
-                span(v.boxMin, v.boxMax, from, to);
-                const float spare = std::max(0.0f, (widest - (to - from)) * 0.5f);
-                lo = std::max(lo, from - spare);
-                hi = std::min(hi, to + spare);
-                margin += 0.03f * (hi - lo);       // where shadowAt() fades
+            span(v.castMin, castMax, lo, hi);
+            lo -= 0.05f;
+            hi += 0.05f;
+            if (k == 2) {
+                put(u.light.view, 2, axes[2] * (1 / (hi - lo)), -lo / (hi - lo));
+                u.light.texel[2] = 1 / (hi - lo);
+                break;
             }
-            lo -= margin;
-            hi += margin;
-            if (k < 2) put(u.lightViewProj, k, axes[k] * (2 / (hi - lo)), -(hi + lo) / (hi - lo));
-            else put(u.lightViewProj, k, axes[k] * (1 / (hi - lo)), -lo / (hi - lo));
+            float from, to;
+            span(v.boxMin, boxMax, from, to);
+            const float spare = std::max(0.0f, (roomy - (to - from)) * 0.5f);
+            from = std::max(lo, from - spare);
+            to = std::min(hi, to + spare);
+            const float middle = 0.5f * (from + to), half = 0.5f * (to - from);
+            auto place = [&](float at) {           // matches shadowPlace()
+                const float s = (at - middle) / half, a = std::max(std::abs(s), 1.0f);
+                return s / a * (3 - 2 / std::sqrt(a));
+            };
+            const float first = place(lo), last = place(hi);
+            put(u.light.view, k, axes[k] * (1 / half), -middle / half);
+            u.light.fit[k] = 2 / (last - first);
+            u.light.fit[2 + k] = -(last + first) / (last - first);
+            u.light.texel[k] = half * (last - first) / kShadowSize;
         }
-        put(u.lightViewProj, 3, {0, 0, 0}, 1);
+        put(u.light.view, 3, {0, 0, 0}, 1);
 
         set4(u.camPos, v.eye, nearZ);
         set4(u.camRight, v.right, tx);
@@ -694,7 +708,7 @@ struct Renderer::Impl {
         // Shadows don't depend on the camera, so orbiting can reuse them.
         const bool moved = !lastRevision || lastRevision != v.particleRevision;
         redraw = moved || lastShowBox != v.showBox || memcmp(&lastView, &u, sizeof u);
-        redrawShadow = moved || memcmp(lastView.lightViewProj, u.lightViewProj, sizeof u.lightViewProj) ||
+        redrawShadow = moved || memcmp(&lastView.light, &u.light, sizeof u.light) ||
                        memcmp(lastView.ball, u.ball, sizeof u.ball);
         lastView = u;
         lastRevision = v.particleRevision;
@@ -888,12 +902,14 @@ void Renderer::setColliders(const std::vector<Vec3>& triangles) {
     d->destroy(d->colliders);
     d->lastRevision = 0;
     d->colliderVertices = 0;
+    d->colliderTop = 0;
     if (triangles.empty()) return;
     const size_t bytes = triangles.size() * sizeof(Vec3);
     d->colliders = d->makeBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
     memcpy(d->colliders.map, triangles.data(), bytes);
     d->colliderVertices = uint32_t(triangles.size());
+    for (const Vec3& p : triangles) d->colliderTop = std::max(d->colliderTop, p.y);
 }
 
 void Renderer::resizeGrains(Sim& sim, uint32_t count) {

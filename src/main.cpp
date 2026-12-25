@@ -1319,13 +1319,13 @@ struct App : ProjectSettings {
             lo = {std::min(lo.x, b.x - ballRadius), 0, std::min(lo.z, b.z - ballRadius)};
             hi = {std::max(hi.x, b.x + ballRadius), 0, std::max(hi.z, b.z + ballRadius)};
         }
-        // Follow sand that leaves the scene box in steps, so one rolling grain doesn't make every shadow crawl
+        // Follow sand that leaves the scene box in steps that double, so a rolling grain doesn't make every shadow crawl
         const float step = (scene.boxMax.x - scene.boxMin.x) / 16;
-        auto below = [&](float at, float edge) { return at < edge ? edge - std::ceil((edge - at) / step) * step : edge; };
-        auto above = [&](float at, float edge) { return at > edge ? edge + std::ceil((at - edge) / step) * step : edge; };
+        auto room = [&](float over) { return over > 0 ? step * std::exp2(std::ceil(std::log2(std::max(over / step, 1.0f)))) : 0; };
+        auto below = [&](float at, float edge) { return edge - room(edge - at); };
+        auto above = [&](float at, float edge) { return edge + room(at - edge); };
         v.castMin = {below(lo.x, scene.boxMin.x), scene.boxMin.y, below(lo.z, scene.boxMin.z)};
-        v.castMax = {above(hi.x, scene.boxMax.x), std::clamp(top + 0.1f, scene.boxMin.y + 0.1f, scene.boxMax.y + 1.0f),
-                     above(hi.z, scene.boxMax.z)};
+        v.castMax = {above(hi.x, scene.boxMax.x), above(top + rMax, scene.boxMin.y), above(hi.z, scene.boxMax.z)};
         v.rMax = rMax;
         v.ao = ao;
         v.count = picture.count;
