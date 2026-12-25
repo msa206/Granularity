@@ -8,7 +8,7 @@ import bpy
 from bpy.app.handlers import persistent
 import numpy as np
 
-from . import skins, split
+from . import skins, split, upres
 from .cache import Take, coords
 
 WAIT = .25             # seconds without a change before a slider counts as at rest
@@ -202,16 +202,17 @@ def upload(mesh, a, scale):
         if size:
             mesh.vertices.add(size)
     if size:
-        mesh.vertices.foreach_set("co", coords(a["position"], scale))
-
         def put(name, kind, field, values):
             attr = mesh.attributes.get(name) or mesh.attributes.new(name, kind, "POINT")
             attr.data.foreach_set(field, np.ascontiguousarray(values).ravel())
 
+        # Much faster than the coordinates of vertices and other kinds of whole numbers, which Blender reads one by one
+        put("position", "FLOAT_VECTOR", "vector", coords(a["position"], scale))
+
         for src, dest in (("id", "id"), ("material", "sand_material"), ("object", "sand_object"),
                           ("type", "sand_type"), ("event", "sand_event")):
             if src in a.dtype.names:
-                put(dest, "INT", "value", a[src].view(np.int32))
+                put(dest, "INT", "value", a[src].astype(np.uint32).view(np.intc))
         put("radius", "FLOAT", "value", a["radius"] / scale)
         put("velocity", "FLOAT_VECTOR", "vector", coords(a["velocity"], scale))
         for src in ("birth", "lifetime"):
@@ -223,6 +224,8 @@ def upload(mesh, a, scale):
 def update(scene, obj, force_full=False):
     if obj["sand_stream"] == "surface":
         skins.update(scene, obj)
+        return
+    if split.fixed(obj):
         return
     if obj.mode != "OBJECT":
         raise RuntimeError(f"Leave Edit Mode on {obj.name} before playback")
@@ -247,22 +250,24 @@ def update(scene, obj, force_full=False):
     loose = skins.uncovered(obj, t)
     a = np.empty(0, t.dtype) if loose == [] else t.sample(frame)
     fraction = 1.0 if force_full else obj.get("sand_display", 1.0)
-    each, fewer, room = split.number(obj, t), 1, {}
+    unit = scene.unit_settings.scale_length
+    each, fewer, quick, room, small = split.number(obj, t), 1, False, {}, split.modifier(obj)
     if each > 1:
         fewer = split.visible(t, each, fraction)
-        # Surfaces take up some of it, so look at all grains
-        room = split.room(t, frame, a) if fewer > 1 or _rendering else split.nowhere(len(a))
+        # Surfaces take up some of the room, so all grains count
+        hidden = [o["id"] for o in t.meta["objects"] if o["id"] not in loose] if loose else []
+        quick = split.quick(obj, t, frame, a, each, fewer, hidden, unit, _rendering)
+        if not quick:
+            room = split.room(t, frame, a) if fewer > 1 or _rendering else split.nowhere(len(a))
     shown = np.ones(len(a), bool)
     if loose:
         shown = np.isin(a["object"], np.array(loose, np.uint32))
     if fraction < 1.0 and each == 1 and not _rendering:
         shown &= (a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)
-    unit = scene.unit_settings.scale_length
     upload(obj.data, a if shown.all() else a[shown], unit)
-    small = split.modifier(obj)
-    if each > 1:
+    if each > 1 and not quick:
         split.update(obj, t, each, fewer, {name: values[shown] for name, values in room.items()}, unit)
-    elif small:
+    elif small and each == 1:
         split.end(obj)
     if bool(small) != (each > 1):
         viewport_style(obj, scene.sand_sim.viewport)
@@ -443,6 +448,7 @@ def register():
     for group, fn in handlers():
         if fn not in group:
             group.append(fn)
+    bpy.app.timers.register(upres.rest, first_interval=30, persistent=True)
 
 
 def unregister():
@@ -450,6 +456,8 @@ def unregister():
         if fn in group:
             group.remove(fn)
     cancel()
+    if bpy.app.timers.is_registered(upres.rest):
+        bpy.app.timers.unregister(upres.rest)
     _waiting.clear()
     _made.clear()
     _readers.clear()

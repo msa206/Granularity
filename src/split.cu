@@ -65,6 +65,8 @@ struct SplitG {
     uint32_t n;
     uint32_t core, ball;                   // points of the ball. The ones in its core come first
     bool vary;                             // colors
+    bool saved;                            // from a take. Then w is the radius of a grain, also in what comes out
+    bool all;                              // splits the ones that nobody can see as well
     bool ground;
     uint32_t walls, pose;
     float floor;
@@ -343,25 +345,26 @@ DEV Place placeOf(const SplitG& g, const uint32_t* start, const float4* sorted, 
 enum Kind : uint8_t { Nothing, Whole, Core, Ball, Cube };
 struct Room {
     float loose;                           // from 0 for a grain that is packed between others to 1 for one without any
-    float spread;                          // how far the small ones of a loose one scatter
+    float spread;                          // how far the small ones of a loose one scatter. Below 0 for one of a cloth
     uint32_t walls;                        // the closest ones, a byte for each
     uint32_t lying;                        // on them: how much, a byte for each
     short turn[4];                         // of the ball
     uint32_t id;                           // stays with the grain
 };
 __global__ void kDecide(SplitG g, const uint32_t* __restrict__ start, const float4* __restrict__ sorted, const uint32_t* __restrict__ from, const uint8_t* __restrict__ rough, const uint32_t* __restrict__ phase,
-                        const float4* __restrict__ colors, const uint8_t* __restrict__ cubes, const Beside* __restrict__ beside, const float4* __restrict__ guess,
-                        float4* __restrict__ plane, Room* __restrict__ room, uint8_t* __restrict__ kind) {
+                        const float4* __restrict__ colors, const float4* __restrict__ cloth, const uint8_t* __restrict__ cubes, const Beside* __restrict__ beside,
+                        const float4* __restrict__ guess, float4* __restrict__ plane, Room* __restrict__ room, uint8_t* __restrict__ kind) {
     const uint32_t k = IDX;
     if (k >= g.n) return;
     const float3 p = f3(sorted[k]);
     const uint32_t i = from[k];
-    const bool deep = !rough[slotOf(g, cellOf(g, p))];
-    float3 up = f3(guess[k]);
-    const float height = deep ? kDeep : guess[k].w, top = height - kLower;
+    // A cloth is as thick as its grains
+    const bool woven = cloth && dot(f3(cloth[i]), f3(cloth[i])) > 0, deep = !woven && !rough[slotOf(g, cellOf(g, p))];
+    const float3 up = woven ? f3(cloth[i]) : f3(guess[k]);
+    const float height = woven ? 1 + kLower : deep ? kDeep : guess[k].w, top = height - kLower;
     const float dense = beside[k].weight / between(kBelow, kSettled, height);
     // Sand in the air is further apart than in a pile. A wall holds a grain, but it's no company
-    const float loose = 1 - smooth(dense, 0.4f, 0.85f) * smooth(beside[k].others, 0.5f, 3.5f);
+    const float loose = woven ? 0 : 1 - smooth(dense, 0.4f, 0.85f) * smooth(beside[k].others, 0.5f, 3.5f);
 
     float gaps[kWalls], held[kWalls], lying = 0, highest = top - g.size;
     uint32_t near[kWalls], found = 0;
@@ -381,7 +384,7 @@ __global__ void kDecide(SplitG g, const uint32_t* __restrict__ start, const floa
     const uint32_t id = phase[i] >> 16;
     const float wide = (1.5f + 2.5f * loose * loose) * (1 + 0.5f * loose * lying) * expf((1.2f * chance(id, 4) - 0.6f) * loose);
     plane[k] = f4(up, highest);
-    Room r{loose, wide, 0, 0, {}, id};
+    Room r{loose, woven ? -1 : wide, 0, 0, {}, id};
     for (uint32_t w = 0; w < found; ++w) { r.walls |= near[w] << 8 * w; r.lying |= (uint32_t)(held[w] * 255 + 0.5f) << 8 * w; }
     const Vec4 turn = anyTurn(id);
     const float turns[4] = {turn.x, turn.y, turn.z, turn.w};
@@ -390,7 +393,7 @@ __global__ void kDecide(SplitG g, const uint32_t* __restrict__ start, const floa
     const bool there = fabsf(p.x) + fabsf(p.y) + fabsf(p.z) < 1e6f && __float_as_uint(colors[g.n - 1 - i].w) >> 24;
     const uint8_t cube = cubes ? cubes[i] : 0;
     if (!there || cube == Cube) { kind[k] = Nothing; return; }
-    if (cube == Whole || (deep && dense > 0.5f)) { kind[k] = Whole; return; }
+    if (cube == Whole || (deep && dense > 0.5f && !g.all)) { kind[k] = Whole; return; }
     if (top < kBall || loose == 1) { kind[k] = loose < 1 ? Ball : Core; return; }
     const Place own = placeOf(g, start, sorted, k, up, top);
     kind[k] = (top - fmaxf(own.top, 1.0f)) * fminf(dense, 1.0f) > g.opaque ? Whole : own.wide ? Ball : Core;
@@ -424,6 +427,10 @@ DEV float place(const SplitG& g, const Owner& o, const Dot& d, float3& at, float
     left *= shrink(over, kBlend, kBlend + 0.01f, free);
     if (left <= kGone) return 0;
     at -= o.up * (fmaxf(over, 0.0f) * free);
+    if (o.spread < 0) {                    // the other side of a cloth
+        left *= smooth(dot(at, o.up) + 1, 0, g.size);
+        if (left <= kGone) return 0;
+    }
     for (int w = kWalls - 1; w >= 0; --w) {
         const uint32_t wall = o.walls >> 8 * w & 255;
         if (!wall) continue;
@@ -529,6 +536,7 @@ __global__ void kWeigh(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points,
     if (!lane) counts[job] = many;
 }
 DEV float4 grainAt(const SplitG& g, float3 at, float radius, uint32_t parent, uint32_t id, uint32_t number) {
+    if (g.saved) return f4(at, radius);
     float shade = 1;
     if (g.vary) shade = shadeOf(chance(id, 16 + 2 * number));
     auto part = [&](int shift) { return (uint32_t)fminf((parent >> shift & 255) * shade + 0.5f, 255.0f) << shift; };
@@ -540,7 +548,7 @@ DEV float vary(uint32_t id, uint32_t number) { return 1 - kVary + 2 * kVary * ch
 __global__ void kEmit(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points, const uint32_t* __restrict__ list, const Dot* __restrict__ dots,
                       const float4* __restrict__ sorted, const uint32_t* __restrict__ from, const float4* __restrict__ plane, const Room* __restrict__ room,
                       const float4* __restrict__ colors, const uint8_t* __restrict__ left, const uint32_t* __restrict__ first, float4* __restrict__ last,
-                      uint32_t* __restrict__ parent) {
+                      uint32_t* __restrict__ parent, uint32_t* __restrict__ number) {
     const uint32_t job = begin + blockIdx.x, lane = threadIdx.x;
     if (job >= jobs || first[job + 1] == first[job]) return;
     const uint32_t k = list[job], id = room[k].id, color = __float_as_uint(colors[g.n - 1 - from[k]].w);
@@ -556,21 +564,23 @@ __global__ void kEmit(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points, 
             const uint32_t to = done + __popc(used & ((1u << lane) - 1));
             *(last - to) = grainAt(g, o.at + at * g.unit, part * (1 / 255.0f) * g.size * g.unit * vary(id, d), color, id, d);
             if (parent) *(parent - to) = from[k];
+            if (number) *(number - to) = d;
         }
         done += __popc(used);
     }
 }
 __global__ void kWhole(SplitG g, uint32_t jobs, const uint32_t* __restrict__ list, const float4* __restrict__ sorted, const uint32_t* __restrict__ from,
-                       const Room* __restrict__ room, const float4* __restrict__ colors, float4* __restrict__ last, uint32_t* __restrict__ parent) {
+                       const Room* __restrict__ room, const float4* __restrict__ colors, float4* __restrict__ last, uint32_t* __restrict__ parent, uint32_t* __restrict__ number) {
     if (IDX >= jobs) return;
     const uint32_t k = list[IDX], color = __float_as_uint(colors[g.n - 1 - from[k]].w);
-    *(last - IDX) = grainAt(g, f3(sorted[k]), (color >> 24) / g.bytes, color, room[k].id, 0);
+    *(last - IDX) = grainAt(g, f3(sorted[k]), g.saved ? sorted[k].w : (color >> 24) / g.bytes, color, room[k].id, 0);
     if (parent) *(parent - IDX) = from[k];
+    if (number) *(number - IDX) = 0;
 }
 
 // ---------------------------------------------------------------- solids
 // Cells that hold on to others in at least two directions stay cubes. The ones with all links around them can't be seen
-__global__ void kCubes(uint32_t n, Lattices all, int deeper, const float4* __restrict__ colors, const uint32_t* __restrict__ where, const uint32_t* __restrict__ joined,
+__global__ void kCubes(uint32_t n, Lattices all, int deeper, bool split, const float4* __restrict__ colors, const uint32_t* __restrict__ where, const uint32_t* __restrict__ joined,
                        uint8_t* __restrict__ cubes, uint32_t* __restrict__ outer) {
     const uint32_t c = IDX;
     if (c > all.cells) return;
@@ -588,6 +598,7 @@ __global__ void kCubes(uint32_t n, Lattices all, int deeper, const float4* __res
         if (deeper && inside) inside = joined[c - s.along(a)] == full && joined[c + s.along(a)] == full;
     }
     if (axes < 2) return;
+    inside &= !split;
     cubes[where[c]] = inside ? Whole : Cube;
     outer[c] = !inside;
 }
@@ -598,7 +609,7 @@ __global__ void kCubeJobs(uint32_t cells, const uint32_t* __restrict__ where, co
 }
 // All cells have the same small grains in them. Turn and mirror them, or it shows
 __global__ void kFillCubes(SplitG g, Lattices all, uint32_t jobs, uint32_t points, const Block* __restrict__ blocks, const CubeJob* __restrict__ job, const CellG* __restrict__ cells,
-                           const uint32_t* __restrict__ phase, const float4* __restrict__ colors, float4* __restrict__ last, uint32_t* __restrict__ parent) {
+                           const uint32_t* __restrict__ phase, const float4* __restrict__ colors, float4* __restrict__ last, uint32_t* __restrict__ parent, uint32_t* __restrict__ number) {
     const uint32_t j = IDX / points, d = IDX % points;
     if (j >= jobs) return;
     const uint32_t i = job[j].grain, id = phase[i] >> 16, color = __float_as_uint(colors[g.n - 1 - i].w);
@@ -611,6 +622,44 @@ __global__ void kFillCubes(SplitG g, Lattices all, uint32_t jobs, uint32_t point
     }
     *(last - IDX) = grainAt(g, at, blocks[d].left * g.size * 0.5f * all.of(job[j].cell).pitch * vary(id, d), color, id, d);
     if (parent) *(parent - IDX) = i;
+    if (number) *(number - IDX) = d;
+}
+
+// ---------------------------------------------------------------- saved takes
+struct RecordsG {
+    const char* data;                      // see SavedGrains
+    uint32_t stride;
+    bool objects;
+    template <class T> DEV T at(uint32_t i, size_t part) const { return *(const T*)(data + (size_t)i * stride + part); }
+    DEV uint32_t id(uint32_t i) const { return at<uint32_t>(i, offsetof(ParticleSample, id)); }
+    DEV uint32_t object(uint32_t i) const { return objects ? at<uint32_t>(i, offsetof(ParticleSample, source)) : 0; }
+};
+__global__ void kRead(RecordsG r, uint32_t n, const uint32_t* __restrict__ hidden, uint32_t hides, float4* __restrict__ pos, uint32_t* __restrict__ phase, float4* __restrict__ colors) {
+    const uint32_t i = IDX;
+    if (i >= n) return;
+    pos[i] = f4(xyz(r.at<Vec3>(i, offsetof(ParticleSample, position))), r.at<float>(i, offsetof(ParticleSample, radius)));
+    phase[i] = r.id(i) * 2654435761u & 0xffff0000u;
+    bool there = true;
+    for (uint32_t k = 0; k < hides; ++k) there &= hidden[k] != r.object(i);
+    colors[n - 1 - i] = make_float4(0, 0, 0, __uint_as_float(there ? 255u << 24 : 0));
+}
+// Some of the small grains in the order of Split::write()
+__global__ void kWrite(RecordsG r, uint32_t n, uint32_t most, float scale, const float4* __restrict__ small, const uint32_t* __restrict__ parent, const uint32_t* __restrict__ number, char* to) {
+    const uint32_t i = IDX;
+    if (i >= n) return;
+    const uint32_t p = parent[i];
+    const Vec3 v = r.at<Vec3>(p, offsetof(ParticleSample, velocity));
+    ((Vec3*)to)[i] = {small[i].x * scale, -small[i].z * scale, small[i].y * scale};
+    to += (size_t)n * sizeof(Vec3);
+    ((Vec3*)to)[i] = {v.x * scale, -v.z * scale, v.y * scale};
+    to += (size_t)n * sizeof(Vec3);
+    ((float*)to)[i] = small[i].w * scale;
+    to += (size_t)n * sizeof(float);
+    ((uint32_t*)to)[i] = r.id(p) * most + number[i];
+    to += (size_t)n * sizeof(uint32_t);
+    ((uint32_t*)to)[i] = r.at<uint32_t>(p, offsetof(ParticleSample, material));
+    to += (size_t)n * sizeof(uint32_t);
+    ((uint32_t*)to)[i] = r.object(p);
 }
 
 // ---------------------------------------------------------------- host side
@@ -713,11 +762,13 @@ struct Split::Impl : Work {
     int made = 0;                          // the ones in the template
     float share = 1;                       // see make()
     bool family = false;                   // whether to keep the parents
+    RecordsG records{};
     uint32_t count = 0;
 
     Buf<long long> extent;
-    Buf<uint32_t> cell, slot, start, members, from, list[3], listed, counts, parents;
-    Buf<float4> sorted, plane[2], colors, out;
+    Buf<uint32_t> cell, slot, start, members, from, list[3], listed, counts, parents, numbers, phase, hidden;
+    Buf<float4> sorted, plane[2], colors, out, pos, cloth;
+    Buf<char> raw, written;
     Buf<Beside> beside;
     Buf<float> sure;
     Buf<uint8_t> rough[2], kind, left, cubes;
@@ -732,10 +783,17 @@ struct Split::Impl : Work {
     Buf<CellG> cellNow;
     Buf<CubeJob> cubeJobs;
 
+    Buf<GridG> grids;                      // the colliders of a saved take
+    Buf<float> distances;
+    Buf<Pose> poses;
+    Buf<Vec3> flat;
+    Buf<Triangle> triangles;
+
     template <class F> void eachBuffer(F f) {
         f(scratch); f(extent); f(cell); f(slot); f(start); f(members); f(from); f(list[0]); f(list[1]); f(list[2]); f(listed); f(counts); f(parents);
         f(sorted); f(plane[0]); f(plane[1]); f(colors); f(out); f(beside); f(sure); f(rough[0]); f(rough[1]); f(kind); f(left); f(cubes);
         f(room); f(dots); f(blocks); f(lattice); f(cellOf); f(where); f(joined); f(outer); f(cellNow); f(cubeJobs);
+        f(numbers); f(phase); f(hidden); f(pos); f(cloth); f(raw); f(written);
     }
 
     template <class P>
@@ -834,7 +892,7 @@ struct Split::Impl : Work {
             each(kWhere, v.count, v.count, l.ids, (uint32_t)cellOf.n, cellOf.p, where.p);
             each(kJoin, l.count, all, l.count, l.links, l.ids, cellOf.p, joined.p);
         }
-        each(kCubes, cells + 1, g.n, all, int(g.size > 0.25f), colors.p, where.p, joined.p, cubes.p, outer.p);
+        each(kCubes, cells + 1, g.n, all, int(g.size > 0.25f), g.all, colors.p, where.p, joined.p, cubes.p, outer.p);
         sum(outer.p, cells + 1);
         const uint32_t many = readBack(outer.p + cells);
         reserve(cubeJobs, many);
@@ -848,7 +906,6 @@ struct Split::Impl : Work {
         if (each == made) return;
         g.size = 1 / std::cbrt(float(each));
         g.full = kFull * each;
-        g.opaque = kOpaque * g.size / (0.75f * kFill);
         const auto ball = ballOf(g.size, g.core);
         const auto cube = cubeOf(g.size);
         g.ball = uint32_t(ball.size());
@@ -871,7 +928,7 @@ struct Split::Impl : Work {
         reserve(room, n);
         reserve(kind, n);
         // The rounds have left the last guess in the first one of these two
-        each(kDecide, n, g, start.p, sorted.p, from.p, rough[0].p, v.phase, colors.p, cubic || !solids.empty() ? cubes.p : nullptr, beside.p, plane[0].p, plane[1].p, room.p, kind.p);
+        each(kDecide, n, g, start.p, sorted.p, from.p, rough[0].p, v.phase, colors.p, cloth.n ? cloth.p : nullptr, cubic || !solids.empty() ? cubes.p : nullptr, beside.p, plane[0].p, plane[1].p, room.p, kind.p);
         const Kind kinds[3] = {Core, Ball, Whole};
         for (int k = 0; k < 3; ++k) select(list[k].p, listed.p + k, IsKind{kind.p, kinds[k]});
         uint32_t found[3];
@@ -891,21 +948,43 @@ struct Split::Impl : Work {
         if (total > most) { tooMany = float(total) / most; return false; }
         reserve(out, total);
         if (family) reserve(parents, total);
+        if (g.saved) reserve(numbers, total);
         // From the end: small ones, those of solids, and whole ones
         float4* last = out.p + total - 1;
         uint32_t* parent = family ? parents.p + total - 1 : nullptr;
+        uint32_t* number = g.saved ? numbers.p + total - 1 : nullptr;
         for (int k = 0; k < 2; ++k) inParts(found[k], points[k], [&](uint32_t begin, uint32_t many) {
-            run(kEmit, many, 32, g, begin, found[k], points[k], list[k].p, dots.p, sorted.p, from.p, plane[1].p, room.p, colors.p, left.p + before[k], counts.p + (k ? found[0] : 0), last, parent);
+            run(kEmit, many, 32, g, begin, found[k], points[k], list[k].p, dots.p, sorted.p, from.p, plane[1].p, room.p, colors.p, left.p + before[k], counts.p + (k ? found[0] : 0), last, parent, number);
         });
         const size_t solid = size_t(cubic) * blocks.n;
         last -= small;
         if (parent) parent -= small;
-        each(kFillCubes, (uint32_t)solid, g, Lattices{lattice.p, (uint32_t)solids.size(), cells}, cubic, (uint32_t)blocks.n, blocks.p, cubeJobs.p, cellNow.p, v.phase, colors.p, last, parent);
+        if (number) number -= small;
+        each(kFillCubes, (uint32_t)solid, g, Lattices{lattice.p, (uint32_t)solids.size(), cells}, cubic, (uint32_t)blocks.n, blocks.p, cubeJobs.p, cellNow.p, v.phase, colors.p, last, parent, number);
         last -= solid;
         if (parent) parent -= solid;
-        each(kWhole, found[2], g, found[2], list[2].p, sorted.p, from.p, room.p, colors.p, last, parent);
+        if (number) number -= solid;
+        each(kWhole, found[2], g, found[2], list[2].p, sorted.p, from.p, room.p, colors.p, last, parent, number);
         count = (uint32_t)total;
         return true;
+    }
+
+    // What doesn't depend on how many small ones there will be
+    void prepare(const GrainView& v, const WallView& w) {
+        g.n = v.count;
+        g.unit = unit;
+        g.inv = 1 / unit;
+        g.bytes = 255 / v.radius;
+        g.ground = w.ground;
+        g.floor = w.floor;
+        g.mouse = f3(w.ball.x, w.ball.y, w.ball.z);
+        g.mouseRadius = w.ballRadius;
+        g.colliders = w.colliders;
+        g.walls = kColliders + w.count;
+        g.pose = w.pose;
+        layOut(v);
+        sort(v);
+        look();
     }
 
     void make(Sim& sim, const SimParams& p, ColorMode mode, uint32_t hidden, int each, uint32_t most, bool parents) {
@@ -914,32 +993,79 @@ struct Split::Impl : Work {
         const GrainView v = sim.grains();
         if (!v.count || unit <= 0) return;
         if (each != wanted) { wanted = each; share = 1; }
-        g.n = v.count;
-        g.unit = unit;
-        g.inv = 1 / unit;
-        g.bytes = 255 / v.radius;
         g.vary = mode == ColorMode::Material;
+        g.saved = g.all = false;
         const WallView w = sim.walls(p);
-        g.ground = w.ground;
-        g.floor = w.floor;
-        g.mouse = f3(w.ball.x, w.ball.y, w.ball.z);
-        g.mouseRadius = w.ballRadius;
-        g.colliders = w.colliders;
-        g.walls = kColliders + w.count;
-        g.pose = w.pose;
-        reserve(colors, g.n);
+        reserve(colors, v.count);
         sim.writeColors(colors.p, p, mode, hidden);
-        layOut(v);
-        sort(v);
-        look();
+        prepare(v, w);
         for (;;) {
             used = std::max(1, int(wanted * share));
             if (used < 2) return;
             setSize(used);
+            g.opaque = kOpaque * g.size / (0.75f * kFill);
             float tooMany = 1;
             if (build(v, sim.links(), most, tooMany)) return;
             share *= 0.85f / tooMany;
         }
+    }
+
+    bool make(const SavedGrains& from, int each, uint32_t most, bool all) {
+        count = 0;
+        family = true;
+        if (!from.count || unit <= 0) return true;
+        if (from.poses.size() != grids.n) throw std::runtime_error("The colliders of this take are missing");
+        const uint32_t n = from.count;
+        auto put = [&](auto& buffer, const auto* data, size_t many) {
+            reserve(buffer, many);
+            if (many) CK(cudaMemcpyAsync(buffer.p, data, many * sizeof(*data), cudaMemcpyHostToDevice, stream));
+        };
+        put(raw, from.data, (size_t)n * from.stride);
+        put(hidden, from.hidden.data(), from.hidden.size());
+        put(poses, from.poses.data(), from.poses.size());
+        if (from.cloth.empty()) cloth.release();
+        else put(cloth, (const float4*)from.cloth.data(), n);
+        reserve(pos, n);
+        reserve(phase, n);
+        reserve(colors, n);
+        records = {raw.p, from.stride, from.objects};
+        this->each(kRead, n, records, n, hidden.p, (uint32_t)from.hidden.size(), pos.p, phase.p, colors.p);
+        g.vary = false;
+        g.saved = true;
+        g.all = all;
+        const GrainView v{(const Vec4*)pos.p, n, unit, phase.p};
+        WallView w;
+        w.ground = from.ground;
+        w.floor = from.floor;
+        w.colliders = grids.p;
+        w.count = (uint32_t)grids.n;
+        prepare(v, w);
+        setSize(used = wanted = each);
+        g.opaque = all ? 1e9f : kOpaque * g.size / (0.75f * kFill);
+        float tooMany;
+        return build(v, from.links, most, tooMany);
+    }
+
+    void setWalls(const std::vector<Collider>& colliders) {
+        CK(cudaStreamSynchronize(stream));
+        uploadGrids(colliders, grids, distances, poses, flat, triangles);
+    }
+
+    // A part at a time, because it takes more memory than the grains themselves
+    void write(char* to, float scale) {
+        constexpr uint32_t part = 1u << 20;
+        const uint32_t numbered = (uint32_t)std::max(dots.n, blocks.n);
+        reserve(written, std::min(count, part) * kSavedBytes);
+        for (uint32_t begin = 0; begin < count; begin += part) {
+            const uint32_t many = std::min(part, count - begin);
+            each(kWrite, many, records, many, numbered, 1 / scale, out.p + begin, parents.p + begin, numbers.p + begin, written.p);
+            size_t before = 0;
+            for (const size_t bytes : {sizeof(Vec3), sizeof(Vec3), sizeof(float), sizeof(uint32_t), sizeof(uint32_t), sizeof(uint32_t)}) {
+                CK(cudaMemcpyAsync(to + before * count + begin * bytes, written.p + before * many, many * bytes, cudaMemcpyDeviceToHost, stream));
+                before += bytes;
+            }
+        }
+        CK(cudaStreamSynchronize(stream));
     }
 
     void setScene(float radius, const std::vector<Solid>& list, size_t grains) {
@@ -980,13 +1106,16 @@ struct Split::Impl : Work {
 };
 
 Split::Split() : d(new Impl) { d->launched = &launched; }
-Split::~Split() { setScene(0, {}, 0); release(); delete d; }
+Split::~Split() { setScene(0, {}, 0); setWalls({}); release(); delete d; }
 void Split::use(CUstream_st* stream) { d->stream = stream; }
 void Split::setScene(float radius, const std::vector<Solid>& solids, size_t grains) { d->setScene(radius, solids, grains); }
 void Split::make(Sim& sim, const SimParams& p, ColorMode mode, uint32_t hidden, int each, uint32_t most, bool parents) {
     d->make(sim, p, mode, hidden, std::clamp(each, 1, kMost), std::min(most, kLimit), parents);
 }
 void Split::startOver() { d->share = 1; }
+void Split::setWalls(const std::vector<Collider>& colliders) { d->setWalls(colliders); }
+bool Split::make(const SavedGrains& from, int each, uint32_t most, bool all) { return d->make(from, std::clamp(each, 2, kMost), most, all); }
+void Split::write(char* to, float scale) const { d->write(to, scale); }
 void Split::release() {
     CK(cudaStreamSynchronize(d->stream));
     d->count = 0;

@@ -16,6 +16,41 @@ struct GridG {
     Vec3 planeNormal;
 };
 
+// The grids point into the other buffers
+inline void uploadGrids(const std::vector<Collider>& colliders, Buf<GridG>& to, Buf<float>& distances, Buf<Pose>& poses,
+                        Buf<Vec3>& deformation, Buf<Triangle>& triangles, double3* impulses=nullptr, float referenceDensity=0) {
+    size_t nf=0, nt=0, nv=0, ni=0;
+    for (const auto& g:colliders) {
+        nf+=g.distance.size(); nt+=g.motion.size();
+        nv+=g.deformation.size(); ni+=g.triangles.size();
+    }
+    distances.alloc(nf);
+    poses.alloc(nt);
+    deformation.alloc(nv);
+    triangles.alloc(ni);
+    to.alloc(colliders.size());
+    std::vector<GridG> grids;
+    nf=nt=nv=ni=0;
+    for (const auto& g:colliders) {
+        if (g.motion.empty() || g.distance.size()!=size_t(g.nx)*g.ny*g.nz) fatal("Invalid collision grid");
+        if(!g.distance.empty()) distances.upload(g.distance.data(),g.distance.size(),nf);
+        poses.upload(g.motion.data(),g.motion.size(),nt);
+        if(g.vertexCount) {
+            deformation.upload(g.deformation.data(),g.deformation.size(),nv);
+            triangles.upload(g.triangles.data(),g.triangles.size(),ni);
+        }
+        grids.push_back({g.origin,g.nx,g.ny,g.nz,g.voxel,g.bound,g.friction,
+                         uint32_t(g.motion.size()-1),g.object,g.distance.empty()?nullptr:distances.p+nf,poses.p+nt,
+                         g.vertexCount?deformation.p+nv:nullptr,g.vertexCount?triangles.p+ni:nullptr,
+                         g.vertexCount,uint32_t(g.triangles.size()),
+                         g.vertexCount?uint32_t(g.deformation.size()/g.vertexCount-1):0,
+                         impulses?impulses+grids.size():nullptr,referenceDensity,g.planeNormal});
+        nf+=g.distance.size(); nt+=g.motion.size();
+        nv+=g.deformation.size(); ni+=g.triangles.size();
+    }
+    to.upload(grids.data(),grids.size());
+}
+
 HD float3 xyz(Vec3 x) { return f3(x.x,x.y,x.z); }
 HD float3 rotate(Vec4 q, float3 x, bool inverse=false) {
     const float3 axis = f3(q.x,q.y,q.z);

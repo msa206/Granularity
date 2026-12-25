@@ -12,6 +12,19 @@ struct SplitGrain {
     uint32_t color;                        // rgb8, then the radius as a part of the largest simulated one, 1 to 255
 };
 
+// The grains of a saved take at some time, to split them without a simulation
+struct SavedGrains {
+    const char* data = nullptr;            // each starts like a ParticleSample
+    uint32_t count = 0, stride = 0;
+    bool objects = false;                  // whether `source` is there, or they end before it
+    std::vector<uint32_t> hidden;          // objects that something else is drawn for
+    std::vector<Vec4> cloth;               // empty, or the way each grain of a cloth faces. 0 for all others
+    bool ground = false;
+    float floor = 0;
+    std::vector<Pose> poses;               // of each collider
+    LinkView links;                        // for solids. Then the grains have to be in the order of the scene
+};
+
 class Split {
 public:
     static constexpr int kMost = 1000;     // small grains for each simulated one
@@ -34,6 +47,14 @@ public:
     // grain each of them belongs to. Throws std::runtime_error if the graphics memory runs out.
     void make(Sim& sim, const SimParams& p, ColorMode mode, uint32_t hidden, int each, uint32_t most, bool parents = false);
     void startOver();
+    // The same for a saved take, whose colliders are told once. Always as many as wanted, or it returns false if that
+    // is more than `most`. all: the grains that nobody can see are split too, so there are about as many at any time
+    void setWalls(const std::vector<Collider>& colliders);
+    bool make(const SavedGrains& from, int each, uint32_t most, bool all);
+    // Their places, velocities, radii, numbers, materials and objects, one list after the other, with z up like in
+    // Blender and in units of `scale` meters. The number of a small grain stays the same, as long as it exists
+    static constexpr size_t kSavedBytes = 40;
+    void write(char* to, float scale) const;
     void release();                        // gives the memory back. The scene stays
 
     uint32_t count() const;                // of all that have to be drawn, with the ones that stayed whole

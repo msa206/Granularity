@@ -75,6 +75,8 @@ Use **Playback → Play Full** to replay all baked particles.
 
 Raise **Upres** to show and render many small grains in place of each baked one. At 100, a bake of 10,000 grains looks like a million. It works on finished bakes and doesn't change them.
 
+Your graphics card makes the small grains for each frame, which takes a fraction of a second. If it can't, the processor does and the panel tells you why. That looks the same but is slower. It happens without a supported NVIDIA graphics card, or if a collider changes its shape.
+
 The small grains follow the baked ones, so the shape and motion of a pile stay the same. Bake more grains if you need finer detail in how it moves. The most is 1,000 for each grain and 20 million in total.
 
 The viewport shows fewer of them if there are too many to stay smooth, mostly while an animation plays. Renders and exports always contain all of them.

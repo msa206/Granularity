@@ -15,7 +15,7 @@ from mathutils import Matrix, Vector
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty,
                        StringProperty)
 from bpy_extras.io_utils import ExportHelper
-from . import installation, live, looks, playback, sceneio, skins, split
+from . import installation, live, looks, playback, sceneio, skins, split, upres
 from .cache import Take, atomic_json
 from .effects import EmptyEffect
 
@@ -579,6 +579,7 @@ class SAND_OT_job(bpy.types.Operator):
             preview = self.action == "preview"
             if context.screen and context.screen.is_animation_playing:
                 bpy.ops.screen.animation_cancel(restore_frame=False)
+            upres.stop()                 # the bake needs the graphics memory
             worker = self.worker = installation.check()
             if self.action == "surfaces":
                 obj = next((o for o in context.scene.objects if o.get("sand_stream") == "grains" and
@@ -1313,6 +1314,10 @@ def draw_grains(layout, s, take):
         if each < s.split:
             col.label(text=f"{each} is the most for this bake", icon='INFO')
         col.label(text=f"Looks like {count * each:,} grains", icon='INFO' if each == s.split else 'BLANK1')
+        if take in upres.problems:
+            col.label(text="Made on the CPU, which is slower", icon='INFO')
+            for line in textwrap.wrap(upres.problems[take], 36):
+                col.label(text=line, icon='BLANK1')
 
 
 class SAND_PT_main(bpy.types.Panel):

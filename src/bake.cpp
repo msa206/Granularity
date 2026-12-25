@@ -6,6 +6,7 @@
 #include "take.h"
 #include "fatal.h"
 #include "hardware.h"
+#include "upres.h"
 #include "wrap.h"
 #include "nlohmann/json.hpp"
 #include <bcrypt.h>
@@ -712,6 +713,10 @@ int wmain(int argc,wchar_t** argv) try {
             settings=Json::parse(stream);
         }
         wrapTake(fs::absolute(argv[2]),settings,[] { return stopping!=0; });
+        return 0;
+    }
+    if(argc==3 && std::wstring(argv[1])==L"--upres") {
+        serveUpres(fs::absolute(argv[2]));
         return 0;
     }
     fs::path file,dir;

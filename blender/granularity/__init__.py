@@ -12,8 +12,8 @@ def _refresh_loaded_modules():
     import importlib
     import sys
 
-    for name in ("version", "cache", "effects", "surface", "looks", "sceneio", "skins", "cells", "split", "playback",
-                 "shutter", "post", "installation", "live", "ui"):
+    for name in ("version", "cache", "effects", "surface", "looks", "sceneio", "skins", "cells", "installation", "upres", "split",
+                 "playback", "shutter", "post", "live", "ui"):
         module = sys.modules.get(f"{__name__}.{name}")
         if module is not None:
             importlib.reload(module)

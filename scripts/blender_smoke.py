@@ -15,7 +15,7 @@ if (not profile.is_relative_to(Path(__file__).resolve().parents[1] / "build") or
     raise RuntimeError("Refusing to use a non-isolated profile")
 if not Path(bpy.app.tempdir).resolve().is_relative_to(profile):
     raise RuntimeError("Blender temp is not isolated")
-from granularity import installation, live, looks, playback, sceneio, skins, ui
+from granularity import installation, live, looks, playback, sceneio, skins, split, ui, upres
 from granularity.cache import Take
 
 assert installation.executable().resolve().is_relative_to(profile)
@@ -135,9 +135,25 @@ def check_split(scene, grains):
     assert "sand_error" not in grains, grains["sand_error"]
     full = shown()
     assert 14 * count < full < 26 * count and len(mesh.vertices) == count, (count, full)
+    # The GPU makes them, also if its worker has to start again. Without it the CPU makes about as many
+    assert "sand_made" in mesh and not upres.problems, upres.problems
+    worker, = upres._workers.values()
+    worker.proc.kill()
+    split.put(split.modifier(grains).node_group.nodes[split.MADE[1]], {})
+    playback.change(scene)
+    assert "sand_made" in mesh and shown() == full and not upres.problems, upres.problems
+    executable, installation.executable = installation.executable, lambda: Path("nowhere")
+    upres.stop()
+    split.put(split.modifier(grains).node_group.nodes[split.MADE[1]], {})
+    playback.change(scene)
+    assert "sand_made" not in mesh and .8 * full < shown() < 1.25 * full and "Worker missing" in str(upres.problems)
+    installation.executable = executable
+    upres.clear()
+    playback.change(scene)
+    assert "sand_made" in mesh and shown() == full
     s.percent = 20
     playback.catch_up()
-    assert count < shown() < full / 3, (shown(), full)
+    assert count < shown() < full / 2, (shown(), full)
     s.percent = 100
     playback.catch_up()
     # Baking again reads the whole timeline. The bake that is shown must not load all of its frames for that

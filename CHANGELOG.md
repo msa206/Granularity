@@ -39,7 +39,7 @@ Simulator
 
 Blender
 
-- New **Upres** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes.
+- New **Upres** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes. Your graphics card makes them for each frame, so the .blend stays small.
 - Dry sand bakes about 10% faster.
 - Fixed undo dropping a bake that is still running.
 

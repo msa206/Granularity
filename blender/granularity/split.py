@@ -1,21 +1,24 @@
 """Shows each baked grain as many small ones.
 
-Playback stores the room around each grain on the mesh, and nodes fill it. The small grains only exist while a frame is
-shown or rendered, so neither the bake nor the .blend file gets any bigger.
+The GPU makes them, see upres.py. Nodes put them in place of the baked ones. If it can't, playback stores the room around
+each grain on the mesh, and the nodes fill that on the CPU. The small grains only exist while a frame is shown or
+rendered, so neither the bake nor the .blend file gets any bigger.
 """
+import json
 import math
 
 import bpy
 import numpy as np
 
-from . import cells, looks, skins
+from . import cells, looks, skins, upres
 from .cache import coords
 
 NAME = "Granularity · small grains"
 MOST = 1000            # small grains for each baked one
 LIMIT = 20_000_000     # small grains in total, or they could fill up the memory
 VIEWPORT = 5_000_000   # the viewport shows fewer but larger ones if there are more than this
-PLAYING = 250_000      # and if there are more than this while the animation plays, so that it stays smooth
+PLAYING = 1_000_000 if bpy.app.version >= (5, 0, 0) else 500_000     # and while the animation plays, so that it stays smooth
+SLOWLY = 250_000       # the same if the CPU makes them
 FEWEST = 8             # it plays the baked grains if that leaves less than this for each
 GONE = .3              # smaller than this part of its size, a small grain is left out
 ALONE = .9             # no other grain is as close to a place as one that is only this far away from it, in radii
@@ -24,6 +27,7 @@ BLEND = .6             # the surfaces above two grains next to each other are no
 FULL = 1.15            # what the small grains of one may fill at most, compared to the grain
 VARIETY = .12          # their sizes differ by this much
 BYTES = 46             # in a file, for each one that was asked for
+MADE = "Made", "Viewport Made"           # nodes with the ones from the GPU
 ATTRIBUTES = {
     "room_whole": 'BOOLEAN',          # nobody sees it
     "room_size": 'FLOAT_VECTOR',      # how far away the surface of the sand is, how loose the grain is, how far it scatters
@@ -41,12 +45,15 @@ CUBES = {                             # only for takes with solids
 MEMORY = 256 << 20     # bytes for the rooms of the last frames, so that looping over them is faster
 
 _takes = {}            # the colliders and solids of each take, and the size of its grains
+_sizes = {}
 _rooms = {}
 
 
 def clear():
     _takes.clear()
+    _sizes.clear()
     _rooms.clear()
+    upres.clear()
 
 
 # What the nodes need to know about each baked grain
@@ -73,7 +80,7 @@ def playing():
 
 def visible(take, each, share):
     """How many small ones the viewport shows for each grain, or 1 for the grain itself. share: from 0 to 1."""
-    limit = (PLAYING if playing() else VIEWPORT) // max(1, most(take))
+    limit = ((SLOWLY if take in upres.problems else PLAYING) if playing() else VIEWPORT) // max(1, most(take))
     if limit < FEWEST and playing():
         return 1
     return min(each, max(2, min(round(each * share), limit)))
@@ -85,11 +92,23 @@ def nowhere(count):
             for name, kind in (ATTRIBUTES | CUBES).items()}
 
 
+def first(take):
+    """The first grains of a take."""
+    return next((a for a in map(take.read, take.samples) if len(a)), np.empty(0, take.dtype))
+
+
+def usual(take):
+    """The radius of its grains."""
+    if take not in _sizes:
+        grains = first(take)
+        _sizes[take] = float(np.median(grains["radius"])) if len(grains) else 1.
+    return _sizes[take]
+
+
 def surroundings(take):
     if take not in _takes:
-        first = next((a for a in map(take.read, take.samples) if len(a)), np.empty(0, take.dtype))
-        size = float(np.median(first["radius"])) if len(first) else 1.
-        _takes[take] = cells.Walls(take), cells.Solids(take, first, size), size
+        size = usual(take)
+        _takes[take] = cells.Walls(take), cells.Solids(take, first(take), size), size
     return _takes[take]
 
 
@@ -228,11 +247,13 @@ def build(tree, keys, solids):
     each = n.add("GeometryNodeSwitch", (viewport, n.value("Count"), n.value("Viewport Count")), input_type='FLOAT')
     size = m('POWER', each, -1 / 3)                                       # of a small one, compared to that
 
+    def given(name):
+        """Points of an object, one of their own for the viewport."""
+        return [n.add("GeometryNodeObjectInfo", out="Geometry", name=name, label=name) for name in (name, "Viewport " + name)]
+
     def template(name):
-        """The small ones for any grain, from an object that has them."""
-        both = [n.add("GeometryNodeObjectInfo", out="Geometry", name=name, label=name)
-                for name in (name, "Viewport " + name)]
-        return n.add("GeometryNodeSwitch", (viewport, *both), input_type='GEOMETRY')
+        """The small ones for any grain."""
+        return n.add("GeometryNodeSwitch", (viewport, *given(name)), input_type='GEOMETRY')
 
     def total(geometry):
         return n.add("GeometryNodeAttributeDomainSize", (geometry,), out="Point Count", component='MESH')
@@ -252,8 +273,10 @@ def build(tree, keys, solids):
                        {"Mesh": placed, "Selection": m('GREATER_THAN', left, GONE), "Radius": radius})
         parts.append((placed, grains, owner, own))
 
-    # Grains that nobody sees stay whole
-    apart = n.node("GeometryNodeSeparateGeometry", (baked, n.named("room_whole", 'BOOLEAN')), domain='POINT')
+    # Grains that nobody sees stay whole, or all of them if their room isn't known
+    seen = n.node("GeometryNodeInputNamedAttribute", {"Name": "room_whole"}, data_type='BOOLEAN')
+    seen = n.add("FunctionNodeBooleanMath", (seen.outputs["Exists"], seen.outputs["Attribute"]), operation='IMPLY')
+    apart = n.node("GeometryNodeSeparateGeometry", (baked, seen), domain='POINT')
     whole, split = apart.outputs[0], apart.outputs[1]
     parts.append((points(whole, n.of(whole, n.named("radius"), index)), whole, index,
                   n.count('MULTIPLY', n.of(whole, ids, index, 'INT'), many)))
@@ -363,6 +386,12 @@ def build(tree, keys, solids):
     cloud = n.join(*clouds)
     for name in ("ball_ranks", "ball_out", "ball_index", "ball_left"):
         cloud = n.add("GeometryNodeRemoveAttribute", {"Geometry": cloud, "Name": name})
+
+    # Nothing above runs if the GPU has made them. Renders can go without some of their own
+    made, fewer = given("Made")
+    made = n.add("GeometryNodeSwitch", (m('LESS_THAN', m('SUBTRACT', total(made), viewport), .5), made, fewer), input_type='GEOMETRY')
+    ready = n.add("GeometryNodeMeshToPoints", {"Mesh": made, "Radius": n.named("radius")})
+    cloud = n.add("GeometryNodeSwitch", (m('GREATER_THAN', total(made), 0), cloud, ready), input_type='GEOMETRY')
     clouds = []
     for i, key in enumerate(keys):
         part = cloud
@@ -384,9 +413,8 @@ def modifier(obj):
 
 
 def fixed(obj):
-    """Whether any of it is linked from another file. Then it stays as it was saved."""
-    mod = modifier(obj)
-    return not all(item.is_editable for item in (obj, obj.data, mod and mod.node_group) if item)
+    """Whether it is linked from another file. Then it stays as it was saved, with the baked grains only."""
+    return not (obj.is_editable and obj.data.is_editable)
 
 
 def display(obj):
@@ -402,14 +430,22 @@ def current(obj, take):
     mod, each = modifier(obj), number(obj, take)
     if each == 1 or not mod:
         return bool(mod) == (each > 1)
-    count, fewer = (mod.node_group.nodes[name].outputs[0].default_value for name in ("Count", "Viewport Count"))
-    return (count == each and fewer == max(2, visible(take, each, obj.get("sand_display", 1.))) and
-            all(name in obj.data.attributes for name in ATTRIBUTES))
+    fewer = visible(take, each, obj.get("sand_display", 1.))
+    if "sand_made" in obj.data:
+        made = obj.data["sand_made"]
+        return json.loads(made)[0] == fewer and told(mod.node_group.nodes[MADE[1]]) == made
+    count, shown = (mod.node_group.nodes[name].outputs[0].default_value for name in ("Count", "Viewport Count"))
+    return count == each and shown == max(2, fewer) and all(name in obj.data.attributes for name in ATTRIBUTES)
+
+
+def sources(tree):
+    """The nodes that read points of other objects."""
+    return [node for node in tree.nodes if node.bl_idname == "GeometryNodeObjectInfo"]
 
 
 def templates(tree):
-    """The nodes that read the small grains of one."""
-    return [node for node in tree.nodes if node.bl_idname == "GeometryNodeObjectInfo"]
+    """The ones with the small grains of any baked one."""
+    return [node for node in sources(tree) if node.name not in MADE]
 
 
 def fill(node, each):
@@ -453,7 +489,7 @@ def end(obj):
     tree = mod.node_group
     obj.modifiers.remove(mod)
     if not tree.users:
-        balls = [node.inputs["Object"].default_value for node in templates(tree)]
+        balls = [node.inputs["Object"].default_value for node in sources(tree)]
         bpy.data.node_groups.remove(tree)
         for ball in balls:
             if ball and not ball.users:
@@ -464,10 +500,17 @@ def end(obj):
     before = display(obj)
     if before:
         before.show_viewport = before.show_render = True
+    forget(obj.data)
+    if "sand_made" in obj.data:
+        del obj.data["sand_made"]
+
+
+def forget(mesh):
+    """Remove the room around its grains."""
     for name in ATTRIBUTES | CUBES:
-        attr = obj.data.attributes.get(name)
+        attr = mesh.attributes.get(name)
         if attr:
-            obj.data.attributes.remove(attr)
+            mesh.attributes.remove(attr)
 
 
 def assign(owner, name, value):
@@ -478,9 +521,12 @@ def assign(owner, name, value):
 
 def update(obj, take, each, fewer, found, unit):
     """each, fewer: how many small ones to make in renders and in the viewport. found: the room of the grains on the mesh."""
-    if not fixed(obj):
-        adjust(obj, take, each, max(2, fewer), unit)
-    mesh = obj.data
+    mesh, tree = obj.data, started(obj, take)
+    fit(tree, take, each, max(2, fewer), unit)
+    for name in MADE:
+        put(tree.nodes[name], {})
+    if "sand_made" in mesh:
+        del mesh["sand_made"]
     for name, values in found.items():
         kind = (ATTRIBUTES | CUBES)[name]
         attr = mesh.attributes.get(name) or mesh.attributes.new(name, kind, 'POINT')
@@ -488,58 +534,138 @@ def update(obj, take, each, fewer, found, unit):
     mesh.update()
 
 
-def adjust(obj, take, each, fewer, unit):
-    mod = modifier(obj) or begin(obj, take, [material["key"] for material in take.meta["materials"]])
+def started(obj, take):
+    """The nodes that show small grains in place of the baked ones."""
+    mod = modifier(obj)
+    # Linked nodes can't change, and the ones from before the GPU made any have no place for them
+    if mod and not (mod.node_group.is_editable and MADE[0] in mod.node_group.nodes):
+        end(obj)
+        mod = None
+    mod = mod or begin(obj, take, [material["key"] for material in take.meta["materials"]])
     before = display(obj)
     if before:
         assign(before, "show_viewport", False)
         assign(before, "show_render", False)
     nodes = mod.node_group.nodes
-    for node in templates(mod.node_group):
-        fill(node, fewer if "Viewport" in node.name else each)
-    size = np.float32(surroundings(take)[2] / unit).item()
-    for name, value in (("Count", each), ("Viewport Count", fewer), ("Radius", size)):
-        assign(nodes[name].outputs[0], "default_value", value)
     for i, material in enumerate(obj.data.materials):
         if f"Material {i}" in nodes:
             assign(nodes[f"Material {i}"].inputs["Material"], "default_value", material)
+    return mod.node_group
+
+
+def fit(tree, take, each, fewer, unit):
+    """What the nodes need to make them on the CPU, besides the room around each grain."""
+    for node in templates(tree):
+        fill(node, fewer if "Viewport" in node.name else each)
+    size = np.float32(usual(take) / unit).item()
+    for name, value in (("Count", each), ("Viewport Count", fewer), ("Radius", size)):
+        assign(tree.nodes[name].outputs[0], "default_value", value)
+
+
+# Small grains from the GPU
+
+def put(node, made, told=""):
+    """Give a node other small grains to read, or none. told: which ones they are."""
+    obj = node.inputs["Object"].default_value
+    if not obj:
+        obj = bpy.data.objects.new(NAME, bpy.data.meshes.new(NAME))
+        obj.is_runtime_data = obj.data.is_runtime_data = True          # never in a file
+        node.inputs["Object"].default_value = obj
+    mesh, count = obj.data, len(made["radius"]) if made else 0
+    if count or len(mesh.vertices):
+        if count != len(mesh.vertices):
+            mesh.clear_geometry()
+            mesh.vertices.add(count)
+        for name, values in made.items():
+            kind = 'INT' if values.dtype == np.intc else 'FLOAT' if len(values) == count else 'FLOAT_VECTOR'
+            attr = mesh.attributes.get(name) or mesh.attributes.new(name, kind, 'POINT')
+            attr.data.foreach_set("vector" if kind == 'FLOAT_VECTOR' else "value", values)
+        mesh.update()
+    mesh["sand_made"] = told
+
+
+def told(node):
+    obj = node.inputs["Object"].default_value
+    return obj.data.get("sand_made") if obj else None
+
+
+def quick(obj, take, frame, grains, each, fewer, hidden, unit, rendering):
+    """Let the GPU make them. Returns whether that worked. grains: all of the frame. hidden: objects without any."""
+    nodes = started(obj, take).nodes
+    # Renders only get their own if the viewport shows fewer
+    own = rendering and each != fewer
+    name, count = (MADE[0], each) if own else (MADE[1], fewer)
+    wanted = {number: json.dumps([number, take.motion_version, frame, hidden, unit]) for number in (count, fewer)}
+    if told(nodes[name]) != wanted[count]:
+        made = {} if count == 1 else upres.make(take, frame, grains, usual(take), count, most=2 * LIMIT, hidden=hidden,
+                                                scale=unit, free=rendering)
+        if made is None:
+            return False
+        put(nodes[name], made, wanted[count])
+    if not own:
+        put(nodes[MADE[0]], {})
+    forget(obj.data)
+    obj.data["sand_made"] = wanted[fewer]
+    return True
 
 
 # Exporting them
 
 class Shown:
-    """The small grains of a take. They are made in a scene of their own, so the one in the window stays as it is."""
+    """The small grains of a take. If the GPU can't make them, a scene of their own does, so the one in the window stays
+    as it is."""
     kind = np.dtype([("position", "<f4", 3), ("velocity", "<f4", 3), ("id", "<u4"), ("radius", "<f4"), ("material", "<u4")])
 
     def __init__(self, take, each):
         self.take, self.each = take, each
-        self.scene = bpy.data.scenes.new(NAME)
-        self.obj = bpy.data.objects.new(NAME, bpy.data.meshes.new(NAME))
-        self.scene.collection.objects.link(self.obj)
-        begin(self.obj, take, ())
+        self.quick, self.scene = None, None
 
     def read(self, frame, grains, own):
-        """The small ones for some of the grains, in meters with y up like in the take. grains: all of the frame."""
+        """The small ones for some of the grains, in meters with y up like in the take. grains: all of the frame. own: of
+        whole objects."""
+        if self.quick is not False:
+            shown = np.zeros(len(grains), bool)
+            shown[own] = True
+            hidden = np.unique(grains["object"][~shown]) if not shown.all() else ()
+            # Also split those that nobody sees. Which ones they are changes, and a file should always have the same grains
+            made = upres.make(self.take, frame, grains, usual(self.take), self.each, most=3 * LIMIT, hidden=hidden, all=True)
+            if made is None and self.quick:
+                raise ValueError("The GPU stopped making small grains: " + upres.problems.get(self.take, "Try again"))
+            self.quick = made is not None
+        return self.arrange(made) if self.quick else self.slow(frame, grains, own)
+
+    def arrange(self, made):
+        a = np.empty(len(made["radius"]), self.kind)
+        for name in ("position", "velocity"):
+            x, y, z = made[name].reshape(-1, 3).T
+            a[name] = np.stack((x, z, -y), 1)
+        for name, source in (("radius", "radius"), ("id", "id"), ("material", "sand_material")):
+            a[name] = made[source]
+        return a
+
+    def slow(self, frame, grains, own):
         from .playback import upload
+        if not self.scene:
+            self.scene = bpy.data.scenes.new(NAME)
+            self.obj = bpy.data.objects.new(NAME, bpy.data.meshes.new(NAME))
+            self.scene.collection.objects.link(self.obj)
+            begin(self.obj, self.take, ())
         found = {name: values[own] for name, values in room(self.take, frame, grains).items()}
         grains = grains[own]
-        # Also split those that nobody sees. Which ones they are changes, and a file should always have the same grains
         found["room_whole"] = np.zeros(len(grains), bool)
         upload(self.obj.data, grains, 1)
         update(self.obj, self.take, self.each, self.each, found, 1)
         geometry = self.obj.evaluated_get(skins.evaluate(self.scene)).evaluated_geometry()
         cloud = geometry.pointcloud
-        a = np.empty(len(cloud.points) if cloud else 0, self.kind)
-        if len(a):
-            for name, field in (("position", "vector"), ("velocity", "vector")):
-                x, y, z = skins.get(cloud.attributes[name].data, field, 3).T
-                a[name] = np.stack((x, z, -y), 1)
-            a["radius"] = skins.get(cloud.attributes["radius"].data, "value", 1)[:, 0]
-            for name, source in (("id", "id"), ("material", "sand_material")):
-                a[name] = skins.get(cloud.attributes[source].data, "value", 1, np.int32)[:, 0]
-        return a
+        if not cloud:
+            return np.empty(0, self.kind)
+        return self.arrange({name: skins.get(cloud.attributes[name].data, "vector" if name in ("position", "velocity") else "value", many, kind).ravel()
+                             for name, many, kind in (("position", 3, np.float32), ("velocity", 3, np.float32), ("radius", 1, np.float32),
+                                                      ("id", 1, np.int32), ("sand_material", 1, np.int32))})
 
     def clear(self):
+        if not self.scene:
+            return
         end(self.obj)
         mesh = self.obj.data
         bpy.data.objects.remove(self.obj)

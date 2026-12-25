@@ -2494,37 +2494,8 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     m.eventCount.alloc(s.eventCapacity ? 1 : 0);
     m.impactSpeed = s.impactSpeed;
     m.distinctSources = trackIdentity && !s.source.empty() && (packed || !s.links.empty());
-    size_t nf=0, nt=0, nv=0, ni=0;
-    for (const auto& g:s.colliders) {
-        nf+=g.distance.size(); nt+=g.motion.size();
-        nv+=g.deformation.size(); ni+=g.triangles.size();
-    }
-    m.distances.alloc(nf);
-    m.poses.alloc(nt);
-    m.deformation.alloc(nv);
-    m.triangles.alloc(ni);
-    m.grids.alloc(s.colliders.size());
     m.impulses.alloc(s.loadReferenceDensity>0?s.colliders.size():0);
-    std::vector<GridG> grids;
-    nf=nt=nv=ni=0;
-    for (const auto& g:s.colliders) {
-        if (g.motion.empty() || g.distance.size()!=size_t(g.nx)*g.ny*g.nz) fatal("Invalid collision grid");
-        if(!g.distance.empty()) m.distances.upload(g.distance.data(),g.distance.size(),nf);
-        m.poses.upload(g.motion.data(),g.motion.size(),nt);
-        if(g.vertexCount) {
-            m.deformation.upload(g.deformation.data(),g.deformation.size(),nv);
-            m.triangles.upload(g.triangles.data(),g.triangles.size(),ni);
-        }
-        grids.push_back({g.origin,g.nx,g.ny,g.nz,g.voxel,g.bound,g.friction,
-                         uint32_t(g.motion.size()-1),g.object,g.distance.empty()?nullptr:m.distances.p+nf,m.poses.p+nt,
-                         g.vertexCount?m.deformation.p+nv:nullptr,g.vertexCount?m.triangles.p+ni:nullptr,
-                         g.vertexCount,uint32_t(g.triangles.size()),
-                          g.vertexCount?uint32_t(g.deformation.size()/g.vertexCount-1):0,
-                          m.impulses.p?m.impulses.p+grids.size():nullptr,s.loadReferenceDensity,g.planeNormal});
-        nf+=g.distance.size(); nt+=g.motion.size();
-        nv+=g.deformation.size(); ni+=g.triangles.size();
-    }
-    m.grids.upload(grids.data(),grids.size());
+    uploadGrids(s.colliders,m.grids,m.distances,m.poses,m.deformation,m.triangles,m.impulses.p,s.loadReferenceDensity);
     m.numbered = trackIdentity;
     m.identity.alloc(trackIdentity ? n : 0);
     m.identityOut.alloc(trackIdentity ? n : 0);

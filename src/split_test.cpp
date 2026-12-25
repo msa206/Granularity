@@ -12,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <tuple>
 
 namespace {
 constexpr float r = 0.01f;
@@ -29,9 +30,9 @@ struct Shown {
     std::vector<SplitGrain> small;
     std::vector<uint32_t> parents;
     float pulled = 0, largest = 0;
-    explicit Shown(Scene from) : scene(std::move(from)) {
+    explicit Shown(Scene from, bool numbered = false) : scene(std::move(from)) {
         const uint32_t n = uint32_t(scene.pos.size());
-        sim.load(scene, numbersGrains(scene) || !scene.colliders.empty(), {n});
+        sim.load(scene, numbered || numbersGrains(scene) || !scene.colliders.empty(), {n});
         split.use(sim.stream());
         split.setScene(usualRadius(scene), scene.solids, n);
         for (auto& g : scene.pos) largest = std::max(largest, g.w);
@@ -188,12 +189,16 @@ struct Depth {
     }
     bool fine() const { return many <= a.small.size() / 100000; }
 };
-// Sand on a ball, on a tilted plate, and around the ball that the mouse pushes
-void obstacles() {
-    Scene s = empty();
+// Sand above a ball and a tilted plate
+struct Obstacles {
+    Scene scene = empty();
+    static constexpr Vec3 ball{-0.3f, 0.35f, 0}, plate{0.35f, 0.45f, 0};
+    static constexpr float size = 0.22f, tilt = 0.5f;
+    Obstacles();
+};
+Obstacles::Obstacles() {
+    Scene& s = scene;
     block(s, {-0.5f, 0.75f, -0.3f}, {0.5f, 1.05f, 0.3f});
-    const Vec3 ball{-0.3f, 0.35f, 0}, plate{0.35f, 0.45f, 0};
-    const float size = 0.22f, tilt = 0.5f;
     Collider c{};
     c.object = 1;
     c.friction = 0.4f;
@@ -215,7 +220,12 @@ void obstacles() {
     flat.planeNormal = {0, 1, 0};
     flat.motion = {{plate, {0, 0, std::sin(tilt / 2), std::cos(tilt / 2)}}};
     s.colliders.push_back(flat);
-    Shown a(std::move(s));
+}
+// It falls on them, and the mouse pushes its ball into it
+void obstacles() {
+    Obstacles o;
+    const auto [ball, plate, size, tilt] = std::tuple(o.ball, o.plate, o.size, o.tilt);
+    Shown a(std::move(o.scene));
     for (float seconds : {0.35f, 0.3f, 0.6f}) {
         a.run(seconds);
         for (int each : {10, 100}) {
@@ -299,6 +309,79 @@ void solids() {
     }
 }
 
+// A take has the same small grains as the simulation that it was made with
+void saved() {
+    const char* names[] = {"a pile", "obstacles", "solids"};
+    for (int k = 0; k < 3; ++k) {
+        Scene s = k == 0 ? buildScene(Preset::SandDrop, 40000) : k == 1 ? Obstacles().scene : buildScene(Preset::JellyInSand, 100000);
+        for (uint32_t i = 0; i < s.pos.size(); ++i) s.phase[i] = (s.phase[i] & 0xffff) | ((i + 1) * 2654435761u & 0xffff0000u);
+        Shown a(std::move(s), true);
+        if (k < 2) a.run(0.8f);                // the links of the solids stay like in the scene
+        a.make(30);
+        std::vector<ParticleSample> grains;
+        a.sim.snapshot(grains, true);
+
+        const Scene& scene = a.scene;
+        const uint32_t n = uint32_t(grains.size());
+        SavedGrains from;
+        from.data = reinterpret_cast<const char*>(grains.data());
+        from.count = n;
+        from.stride = sizeof(ParticleSample);
+        from.objects = true;
+        from.ground = scene.ground;
+        from.floor = scene.boxMin.y;
+        for (const Collider& c : scene.colliders) from.poses.push_back(c.motion[0]);
+        void *links = nullptr, *ids = nullptr;
+        if (!scene.solids.empty()) {
+            std::vector<uint32_t> id(2 * n);
+            for (uint32_t i = 0; i < n; ++i) id[2 * i] = i + 1;
+            cudaMalloc(&links, scene.links.size() * sizeof(Link));
+            cudaMalloc(&ids, id.size() * sizeof(uint32_t));
+            cudaMemcpy(links, scene.links.data(), scene.links.size() * sizeof(Link), cudaMemcpyHostToDevice);
+            cudaMemcpy(ids, id.data(), id.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            from.links.links = static_cast<const Link*>(links);
+            from.links.count = uint32_t(scene.links.size());
+            from.links.ids = static_cast<const uint32_t*>(ids);
+        }
+        Split split;
+        split.use(a.sim.stream());
+        split.setWalls(scene.colliders);
+        split.setScene(usualRadius(scene), scene.solids, n);
+        require(split.make(from, 30, Split::kLimit, false), "Too many small grains for a take");
+        const uint32_t many = split.count();
+        std::vector<uint32_t> out(many * Split::kSavedBytes / 4);
+        const float scale = 2;
+        split.write(reinterpret_cast<char*>(out.data()), scale);
+        const float *place = reinterpret_cast<const float*>(out.data()), *radius = place + 6 * size_t(many);
+        std::vector<uint32_t> numbers(out.begin() + 7 * size_t(many), out.begin() + 8 * size_t(many));
+        double volume = 0, off = 0, middle[2][3] = {};
+        for (uint32_t i = 0; i < many; ++i) {
+            const float* p = place + 3 * size_t(i);
+            const float at[3] = {p[0] * scale, p[2] * scale, -p[1] * scale};
+            for (int c = 0; c < 3; ++c) middle[0][c] += at[c] / many;
+            volume += std::pow(radius[i] * scale, 3);
+        }
+        for (auto& g : a.small) { middle[1][0] += g.position.x / a.small.size(); middle[1][1] += g.position.y / a.small.size(); middle[1][2] += g.position.z / a.small.size(); }
+        for (int c = 0; c < 3; ++c) off = std::max(off, std::abs(middle[0][c] - middle[1][c]));
+        printf("a take of %s: %u small grains, %zu in the simulation, %.4f of their volume, middle %.4f radii away\n", names[k], many, a.small.size(), volume / a.volume(), off / r);
+        require(std::abs(double(many) / a.small.size() - 1) < 0.001 && std::abs(volume / a.volume() - 1) < 0.01 && off < 0.01 * r, "A take has other small grains than its simulation");
+        std::sort(numbers.begin(), numbers.end());
+        require(std::adjacent_find(numbers.begin(), numbers.end()) == numbers.end(), "Two small grains have the same number");
+
+        // Objects that something else is drawn for, and the grains that nobody sees
+        from.hidden = {grains[0].source};
+        require(split.make(from, 30, Split::kLimit, false), "Too many small grains for a take");
+        const uint32_t others = split.count();
+        const bool one = std::all_of(grains.begin(), grains.end(), [&](auto& g) { return g.source == grains[0].source; });
+        require(one ? !others : others && others < many, "The small grains of a hidden object are there");
+        from.hidden.clear();
+        require(split.make(from, 30, Split::kLimit, true) && split.count() > many, "The grains inside weren't split");
+        require(!split.make(from, 30, many / 2, false), "The limit for a take doesn't work");
+        cudaFree(links);
+        cudaFree(ids);
+    }
+}
+
 // Grains that move a little must not make many small ones appear or go
 void calm() {
     Shown a(buildScene(Preset::SandColumn, 30000));
@@ -339,6 +422,7 @@ int main(int argc, char**) {
     pile();
     obstacles();
     solids();
+    saved();
     calm();
     if (argc > 1) times();
     printf("Small grains OK\n");
