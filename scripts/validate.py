@@ -60,9 +60,11 @@ def validate(build, output, versions):
         image = base / "five million.png"
         log = subprocess.check_output([exe, "--shot", image, "--seconds", ".4", "--size", "960x600",
                                        "--type", "5000000"], env=env, cwd=base, timeout=120)
-        assert b"5000000 particles:" in log and b", 0 invalid," in log
+        # Sand leaves out the grains that don't fill its top layer: 175 layers of 169 by 169.
+        assert b"4998175 particles:" in log and b", 0 invalid," in log
         assert image.read_bytes().startswith(b"\x89PNG")
-        results["large_scene"] = "Entered 5,000,000 grains in the extracted app, confirmed loading and rendered a frame."
+        results["large_scene"] = ("Entered 5,000,000 grains in the extracted app, confirmed that the 4,998,175 "
+                                  "in whole layers loaded and rendered a frame.")
     else:
         results["large_scene"] = "Skipped the five-million-grain render with less than 6 GiB of free GPU memory."
     viewer = exe
