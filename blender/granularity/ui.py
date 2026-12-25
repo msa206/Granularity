@@ -56,7 +56,10 @@ def display_changed(self,context):
     for obj in context.scene.objects:
         if "sand_manifest" in obj:
             obj["sand_display"]=self.display
-    playback.change(context.scene)
+    if any(split.modifier(obj) for obj in context.scene.objects):
+        playback.soon(context.scene)
+    else:
+        playback.change(context.scene)
 
 
 def split_changed(self, context):
@@ -64,7 +67,7 @@ def split_changed(self, context):
     for obj in scene.objects:
         if obj.get("sand_stream") == "grains" and "sand_manifest" in obj and not split.fixed(obj):
             obj["sand_split"] = self.split
-    playback.change(scene)
+    playback.soon(scene)
 
 
 def show_changed(self, context):

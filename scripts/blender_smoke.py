@@ -128,20 +128,27 @@ def check_split(scene, grains):
     percent = s.percent
     s.percent = 100
     count, before = len(mesh.vertices), left()
+    s.split = 10
     s.split = 20
+    assert left() == before                               # nothing happens until the slider rests
+    playback.catch_up()
     assert "sand_error" not in grains, grains["sand_error"]
     full = shown()
     assert 14 * count < full < 26 * count and len(mesh.vertices) == count, (count, full)
     s.percent = 20
+    playback.catch_up()
     assert count < shown() < full / 3, (shown(), full)
     s.percent = 100
+    playback.catch_up()
     bpy.context.view_layer.objects.active = grains
     output, clip = profile / f"Small {count}.abc", (scene.frame_start, scene.frame_end)
     s.format, s.limit, scene.frame_start, scene.frame_end = "Alembic", True, scene.frame_current, scene.frame_current
     assert bpy.ops.sand.export_alembic(filepath=str(output)) == {'FINISHED'}
     assert shown() == full
     s.split = 1
-    assert left() == before, (left(), before)
+    assert playback.outdated(scene)
+    playback.catch_up()
+    assert left() == before and not playback.outdated(scene), (left(), before)
     objects = set(scene.objects)
     assert bpy.ops.wm.alembic_import(filepath=str(output), as_background_job=False) == {'FINISHED'}
     cloud, = [o for o in set(scene.objects) - objects if o.type == 'POINTCLOUD']

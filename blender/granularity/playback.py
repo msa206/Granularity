@@ -10,7 +10,11 @@ import numpy as np
 from . import skins, split
 from .cache import Take, coords
 
+WAIT = .25             # seconds without a change before a slider counts as at rest
+
 _readers = {}
+_waiting = set()       # scenes with a slider that moved
+_made = {}             # how many small grains each object got for a baked one the last time
 _rendering = False
 live_scene = None
 
@@ -260,6 +264,7 @@ def update(scene, obj, force_full=False):
         split.end(obj)
     if bool(small) != (each > 1):
         viewport_style(obj, scene.sand_sim.viewport)
+    _made[obj.session_uid] = each
     if "sand_error" in obj:
         del obj["sand_error"]
 
@@ -299,16 +304,18 @@ def attach(scene, path, stream=None, fraction=1.0, clock=True, preview=False):
     return obj
 
 
+def streams(scene):
+    # Importers can give the properties of a mesh to an empty
+    return [obj for obj in scene.objects if "sand_manifest" in obj and obj.type == "MESH" and
+            not (obj.hide_render and obj.hide_viewport)]
+
+
 @persistent
 def change(scene, *args):
     if scene == live_scene:
         return
-    for obj in scene.objects:
-        # Importers can give the properties of a mesh to an empty
-        if "sand_manifest" not in obj or obj.type != "MESH":
-            continue
-        if obj.hide_render and obj.hide_viewport:
-            continue
+    _waiting.discard(scene.session_uid)
+    for obj in streams(scene):
         try:
             update(scene, obj)
         except Exception as exc:
@@ -322,10 +329,57 @@ def change(scene, *args):
             traceback.print_exc()
 
 
+def soon(scene):
+    """Change a scene as soon as its slider rests. Millions of small grains take too long to make at each step."""
+    _waiting.add(scene.session_uid)
+    schedule()
+
+
+def schedule():
+    if bpy.app.background:               # timers don't run there
+        catch_up()
+        return
+    cancel()
+    bpy.app.timers.register(catch_up, first_interval=WAIT)
+
+
+def cancel():
+    if bpy.app.timers.is_registered(catch_up):
+        bpy.app.timers.unregister(catch_up)
+
+
+def catch_up():
+    if _rendering:
+        return WAIT
+    for scene in list(bpy.data.scenes):
+        if scene.session_uid in _waiting or outdated(scene):
+            change(scene)
+    _waiting.clear()
+
+
+def outdated(scene):
+    """Whether it shows another number of small grains than it should."""
+    for obj in streams(scene):
+        take = loaded(obj["sand_manifest"]) if obj["sand_stream"] == "grains" else None
+        # After an undo, Blender can still show the last ones although the object is right again
+        if take and not (_made.get(obj.session_uid) == split.number(obj, take) and split.current(obj, take)):
+            return True
+    return False
+
+
+@persistent
+def undone(*args):
+    """Blender saves an undo step when a slider is let go, which can be before the small grains are made."""
+    if any(map(outdated, bpy.data.scenes)):
+        schedule()
+
+
 @persistent
 def load(*args):
     global _rendering
     _rendering = False
+    _waiting.clear()
+    _made.clear()
     _readers.clear()
     skins.clear()
     split.clear()
@@ -355,7 +409,8 @@ def stopped(scene, *args):
 def handlers():
     h = bpy.app.handlers
     return [(h.frame_change_pre, change), (h.load_post, load), (h.render_init, begin),
-            (h.render_complete, end), (h.render_cancel, end), (h.animation_playback_post, stopped)]
+            (h.render_complete, end), (h.render_cancel, end), (h.animation_playback_post, stopped),
+            (h.undo_post, undone), (h.redo_post, undone)]
 
 
 def register():
@@ -368,6 +423,9 @@ def unregister():
     for group, fn in handlers():
         if fn in group:
             group.remove(fn)
+    cancel()
+    _waiting.clear()
+    _made.clear()
     _readers.clear()
     skins.clear()
     split.clear()

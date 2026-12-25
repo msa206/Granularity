@@ -395,6 +395,18 @@ def display(obj):
                  not mod.node_group.get("granularity_split")), None)
 
 
+def current(obj, take):
+    """Whether it has the nodes and values that its settings ask for."""
+    if fixed(obj):
+        return True
+    mod, each = modifier(obj), number(obj, take)
+    if each == 1 or not mod:
+        return bool(mod) == (each > 1)
+    count, fewer = (mod.node_group.nodes[name].outputs[0].default_value for name in ("Count", "Viewport Count"))
+    return (count == each and fewer == max(2, visible(take, each, obj.get("sand_display", 1.))) and
+            all(name in obj.data.attributes for name in ATTRIBUTES))
+
+
 def templates(tree):
     """The nodes that read the small grains of one."""
     return [node for node in tree.nodes if node.bl_idname == "GeometryNodeObjectInfo"]
