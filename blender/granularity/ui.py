@@ -588,7 +588,8 @@ class SAND_OT_job(bpy.types.Operator):
                 if not self.make_surfaces(obj):
                     raise ValueError("Nothing in this bake gets a surface. Turn it on for one of its sources")
                 return self.wait(context)
-            job = sceneio.export(context, preview)
+            with playback.held(context.scene):
+                job = sceneio.export(context, preview)
             self._target = s.target if s.sizing == "COUNT" else None
             desc = {m["key"]:m for m in sceneio.describe(worker)}
             for o in job["geometry"]:
@@ -654,11 +655,12 @@ class SAND_OT_job(bpy.types.Operator):
         take = Take(path(obj["sand_manifest"]))
         self._folder = Path(tempfile.mkdtemp(prefix="granularity-"))
         frame = self.scene.frame_current
-        self.scene.frame_set(take.start)
-        try:
-            settings = skins.prepare(self.scene, take.root, self._folder)
-        finally:
-            self.scene.frame_set(frame)
+        with playback.held(self.scene):
+            self.scene.frame_set(take.start)
+            try:
+                settings = skins.prepare(self.scene, take.root, self._folder)
+            finally:
+                self.scene.frame_set(frame)
         if settings is None:
             self.tidy()
             return False
@@ -718,17 +720,20 @@ class SAND_OT_job(bpy.types.Operator):
         """Put the finished bake into the scene."""
         s = self.scene.sand_sim
         manifest = self.dest / "manifest.json"
-        obj = self.find(self._preview)
+        obj, frame = self.find(self._preview), self.scene.frame_current
         if obj:
             if "sand_preview" in obj:
                 del obj["sand_preview"]
             playback.load()
         else:
-            obj = playback.attach(self.scene, manifest, fraction=s.display)
+            with playback.held(self.scene):          # the last bake is about to be hidden
+                obj = playback.attach(self.scene, manifest, fraction=s.display)
         obj["sand_is_preview"] = self.action == "preview"
         if self._target is not None:
             obj["sand_count_target"] = self._target
         show_primary(self.scene, obj)
+        if self.scene.frame_current != frame:
+            playback.change(self.scene)
         s.take = stored(manifest)
         return obj
 

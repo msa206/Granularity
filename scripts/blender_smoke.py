@@ -140,6 +140,21 @@ def check_split(scene, grains):
     assert count < shown() < full / 3, (shown(), full)
     s.percent = 100
     playback.catch_up()
+    # Baking again reads the whole timeline. The bake that is shown must not load all of its frames for that
+    updates, update = [], playback.update
+    playback.update = lambda *args: updates.append(args)
+    try:
+        with playback.held(scene):
+            sceneio.export(bpy.context)
+        assert not updates, updates
+        follower = next(o for o in scene.objects if o.sand_role != "none").modifiers.new("Follow", 'SHRINKWRAP')
+        follower.target = grains
+        with playback.held(scene):
+            scene.frame_set(scene.frame_current)
+        assert updates                                    # unless something depends on it
+        follower.id_data.modifiers.remove(follower)
+    finally:
+        playback.update = update
     bpy.context.view_layer.objects.active = grains
     output, clip = profile / f"Small {count}.abc", (scene.frame_start, scene.frame_end)
     s.format, s.limit, scene.frame_start, scene.frame_end = "Alembic", True, scene.frame_current, scene.frame_current

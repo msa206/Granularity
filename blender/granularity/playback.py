@@ -1,4 +1,5 @@
 """One mesh per stream. Only an installed add-on may run the frame handlers."""
+from contextlib import contextmanager
 import math
 from pathlib import Path
 import traceback
@@ -16,6 +17,7 @@ _readers = {}
 _waiting = set()       # scenes with a slider that moved
 _made = {}             # how many small grains each object got for a baked one the last time
 _rendering = False
+_held = None           # the scene whose bakes stay at their frame
 live_scene = None
 
 
@@ -310,9 +312,33 @@ def streams(scene):
             not (obj.hide_render and obj.hide_viewport)]
 
 
+def followed(scene):
+    """Whether something in the simulation depends on a bake, such as a collider with a modifier that uses one."""
+    users = bpy.data.user_map()
+    left = [obj for obj in scene.objects if "sand_manifest" in obj]
+    found = set(left)
+    while left:
+        for user in users.get(left.pop(), ()):
+            if user not in found and isinstance(user, (bpy.types.Object, bpy.types.Collection, bpy.types.NodeTree)):
+                found.add(user)
+                left.append(user)
+    return any(isinstance(item, bpy.types.Object) and item.sand_role != "none" for item in found)
+
+
+@contextmanager
+def held(scene):
+    """Go through the timeline without loading the bakes of each frame. If it ends at another one, call change."""
+    global _held
+    before, _held = _held, None if followed(scene) else scene
+    try:
+        yield
+    finally:
+        _held = before
+
+
 @persistent
 def change(scene, *args):
-    if scene == live_scene:
+    if scene in (live_scene, _held):
         return
     _waiting.discard(scene.session_uid)
     for obj in streams(scene):
