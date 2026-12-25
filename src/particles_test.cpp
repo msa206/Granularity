@@ -89,6 +89,10 @@ static void fileTests() {
     original.editor.setup.objects[1].duration=.3f;
     original.params.mat[1].density=2.25f;
     original.params.gravity=7;
+    original.split=77;
+    original.length=240;
+    original.loop=true;
+    original.holds={{0,.5f},{30,2}};
     auto save=[&](bool finish) {
         ProjectFile out(temp.path,ProjectFile::Save);
         out.settings(original);
@@ -108,7 +112,8 @@ static void fileTests() {
     CHECK(read.editor.setup.objects[0].mesh->faces==original.editor.setup.objects[0].mesh->faces);
     CHECK(read.editor.setup.objects[0].mesh->flat);
     CHECK(read.editor.setup.objects[1].rotation[2]==32 && read.editor.setup.objects[1].duration==.3f);
-    CHECK(read.cam.target.y==3 && read.params.gravity==7 && read.params.mat[1].density==2.25f);
+    CHECK(read.cam.target.y==3 && read.params.gravity==7 && read.params.mat[1].density==2.25f && read.split==77);
+    CHECK(read.length==240 && read.loop && read.holds.size()==2 && read.holds[1].frame==30 && read.holds[1].seconds==2);
     CHECK(prepareParticles(read.editor.setup).streams.size()==1);
     save(true);
     auto length=std::filesystem::file_size(temp.path);
@@ -121,6 +126,41 @@ static void fileTests() {
     save(true);
     std::filesystem::resize_file(temp.path,length-1);
     reject([&]{ ProjectFile invalid(temp.path,ProjectFile::Open); });
+
+    std::swap(original.holds[0],original.holds[1]);   // have to be in order
+    reject([&]{ save(true); });
+    original.holds.clear();
+
+    // Older ones: before the timeline there was nothing after the settings, and before grains could be split
+    // that number was missing too
+    auto saved=[&](int split) {
+        original.split=split;
+        save(true);
+        std::ifstream in(temp.path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),{});
+    };
+    const auto other=saved(2);
+    const auto at=[&](const std::string& s) { return std::mismatch(s.begin(),s.end(),other.begin()).first-s.begin(); };
+    for (char version:{6,7}) {
+        auto old=saved(3);
+        if (version==6) old.erase(at(old),sizeof original.split);
+        old[sizeof "Granularity"]=version;
+        old.resize(old.size()-4-sizeof original.length-sizeof original.loop-sizeof(uint32_t));
+        uint32_t check=~0u;
+        for (unsigned char c:old) {
+            check^=c;
+            for (int bit=0;bit<8;++bit) check=check>>1^(check&1 ? 0xEDB88320u : 0);
+        }
+        check=~check;
+        old.append(reinterpret_cast<const char*>(&check),sizeof check);
+        std::ofstream(temp.path,std::ios::binary)<<old;
+        ProjectSettings before;
+        ProjectFile in(temp.path,ProjectFile::Open);
+        in.settings(before);
+        in.complete();
+        CHECK(before.split==(version==6 ? 1 : 3) && before.renderScale==original.renderScale && before.params.gravity==original.params.gravity);
+        CHECK(before.length==600 && !before.loop && before.holds.empty());
+    }
 }
 
 static void resumeTests() {
@@ -179,13 +219,14 @@ static void resumeTests() {
     sim.reset(); restored.rewind();
     CHECK(!sim.count() && !restored.ticks);
 
-    // Linked materials and the compact wall use different bond storage.
-    for (auto preset:{Preset::ClothCatch,Preset::Shatter}) {
+    // Linked materials and the compact wall use different bond storage. Mud numbers its grains.
+    for (auto preset:{Preset::ClothCatch,Preset::JellyInSand,Preset::Shatter,Preset::Mud}) {
         auto scene=buildScene(preset,30000,7,true);
         ViewerStorage storage{uint32_t(scene.pos.size()+100),preset==Preset::Shatter};
         sim.load(scene,false,storage);
         SimParams params;
         std::copy_n(scene.mat,kMaxMaterials,params.mat);
+        if (preset==Preset::Mud) params.mat[0].yield=1234;
         params.dt=1.f/60/scene.substeps;
         for (int i=0;i<35;++i) sim.step(params,scene.substeps);
         sim.finish();
@@ -196,6 +237,7 @@ static void resumeTests() {
         ProjectSettings settings;
         settings.preset=preset;
         settings.grains=30000;
+        settings.wholeLayers=preset==Preset::Shatter;
         settings.params=params;
         settings.substeps=scene.substeps;
         {
@@ -209,7 +251,8 @@ static void resumeTests() {
             ProjectFile in(temp.path,ProjectFile::Open);
             ProjectSettings loaded;
             in.settings(loaded);
-            CHECK(loaded.preset==preset && loaded.grains==30000);
+            CHECK(loaded.preset==preset && loaded.grains==30000 && loaded.wholeLayers==settings.wholeLayers);
+            CHECK(loaded.params.mat[0].yield==params.mat[0].yield);
             sim.checkpoint(in);
             in.complete();
         }
@@ -222,6 +265,33 @@ static void resumeTests() {
         CHECK(!sim.stats().badParticles && sim.stats().brokenLinks>=broken);
         sim.reset();
         CHECK(!sim.stats().brokenLinks && sim.count()==scene.pos.size());
+        if (scene.links.empty()) continue;
+
+        // 0.2.2 saved these scenes without the numbers that surfaces need now
+        sim.load(scene,true,storage);
+        {
+            ProjectFile in(temp.path,ProjectFile::Open);
+            ProjectSettings loaded;
+            in.settings(loaded);
+            sim.checkpoint(in);
+            in.complete();
+        }
+        sim.readState(x,v);
+        CHECK(x.size()==pos.size() && !std::memcmp(x.data(),pos.data(),x.size()*sizeof(Vec4)));
+        CHECK(sim.stats().brokenLinks==broken);
+        std::vector<ParticleSample> samples;
+        sim.snapshot(samples,true);
+        CHECK(samples.size()==scene.pos.size());
+        for (size_t i=0;i<samples.size();++i) CHECK(samples[i].id==i+1);
+        size_t apart=0;
+        for (auto& l:scene.links) {
+            const Vec3 a=samples[l.a].position, b=samples[l.b].position;
+            apart+=std::abs(std::hypot(a.x-b.x,a.y-b.y,a.z-b.z)-l.rest)>.5f*l.rest;
+        }
+        CHECK(apart<=broken);
+        sim.step(params,scene.substeps);
+        sim.finish();
+        CHECK(!sim.stats().badParticles);
     }
 }
 

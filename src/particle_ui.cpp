@@ -60,118 +60,88 @@ void ParticleEditor::addNozzle() {
 }
 
 namespace {
-constexpr auto clampInput=ImGuiSliderFlags_AlwaysClamp;
 const char* roleOf(const ParticleObject& o) {
     return o.role==ParticleRole::Source ? "Source" : o.role==ParticleRole::Emitter ? "Emitter" : "Collider";
 }
-std::string label(const ParticleObject& o,int index) {
-    return std::to_string(index+1)+"   "+roleOf(o)+"   "+(o.mesh?o.name():"Round");
 }
+// Tells objects with the same name apart
+std::string ParticleEditor::label(int index) const {
+    const std::string name=setup.objects[index].name();
+    int same=1;
+    for (int i=0;i<index;++i) same+=setup.objects[i].name()==name;
+    return same>1 ? name+" "+std::to_string(same) : name;
 }
-bool ParticleEditor::settings(int maxParticles, ParticleRun* live) {
-    auto& objects=setup.objects;
-    if (objects.empty()) {
-        ImGui::TextDisabled("Drop an OBJ or STL here, or add an emitter.");
-        return false;
-    }
-    bool changed=false;
-    ui::row("Grain size");
-    changed|=ImGui::DragFloat("##Grain size", &setup.diameter,.1f,6,60,"%.1f mm",clampInput);
-    ImGui::SetItemTooltip("Maximum diameter. Smaller grains give a more detailed fill.");
-    ui::row("Particle limit");
-    changed|=ImGui::DragInt("##Particle limit", &setup.limit,1000,1,maxParticles,"%d",clampInput);
-    ImGui::SetItemTooltip("Room for all sources and emitters. Emission stops at this count. Ctrl+click to type.");
-    ui::heading("Objects");
-    const float remove=ImGui::CalcTextSize("Remove").x+2*ImGui::GetStyle().FramePadding.x+ImGui::GetStyle().ItemSpacing.x;
-    ImGui::SetNextItemWidth(-remove);
-    if (ImGui::BeginCombo("##Object",label(objects[selected],selected).c_str())) {
-        for (int i=0;i<int(objects.size());++i) {
-            if (ImGui::Selectable(label(objects[i],i).c_str(),i==selected)) selected=i;
-            if (i==selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Remove")) {
-        objects.erase(objects.begin()+selected);
-        selected=std::max(0,selected-1);
-        return true;
-    }
-    auto& o=objects[selected];
-    ImGui::PushID(selected);
-    if (o.mesh) {
-        int role=int(o.role);
-        ui::row("Use as");
-        if (ImGui::Combo("##Use as",&role,"Source\0Emitter\0Collider\0")) {
-            o.role=ParticleRole(role);
-            changed=true;
-        }
-        if (o.role==ParticleRole::Source) ImGui::TextDisabled("Fill this closed shape once.");
-        if (o.role==ParticleRole::Collider) ImGui::TextDisabled("Particles bounce or slide off this mesh.");
-        if (o.role==ParticleRole::Emitter) ImGui::TextDisabled("Release grains from the surface.");
-    }
-    if (o.role==ParticleRole::Collider) {
-        ui::row("Friction");
-        changed|=ImGui::SliderFloat("##Friction",&o.friction,0,1.5f,"%.2f",clampInput);
-    } else {
-        int wet=o.material==6;
-        ui::row("Material");
-        if (ImGui::Combo("##Material",&wet,"Dry sand\0Wet sand\0")) { o.material=wet?6:1; changed=true; }
-    }
-    ui::row(o.mesh?"Size":"Outlet width");
-    changed|=ImGui::DragFloat("##size",&o.size,.005f,.02f,10,"%.3f m",clampInput);
-    ImGui::SetItemTooltip(o.mesh?"Length of the longest side before rotation.":"Diameter of the round emitter.");
-    float coords[]={o.center.x,o.center.y,o.center.z};
-    ui::row("Position");
-    if (ImGui::DragFloat3("##Position",coords,.01f,-10,10,"%.2f",clampInput)) {
-        o.center={coords[0],coords[1],coords[2]};
-        changed=true;
-    }
-    ImGui::SetItemTooltip("X, Y, Z in meters. The middle number is height.");
-    ui::row("Rotation");
-    changed|=ImGui::DragFloat3("##Rotation",o.rotation,1,-360,360,"%.0f",clampInput);
-    ImGui::SetItemTooltip("Rotate around X, Y, Z in degrees. A round emitter points down at zero rotation.");
-    if (o.role==ParticleRole::Emitter) {
-        if (o.mesh) {
-            changed|=ImGui::Checkbox("Follow face normals",&o.normals);
-            ImGui::SetItemTooltip("Use the direction each face points. Otherwise rotation aims the entire stream.");
-            if (o.normals) { ImGui::SameLine(); changed|=ImGui::Checkbox("Flip",&o.flip); }
-        }
-        ui::row("Grains / sec");
-        bool tune=ImGui::DragInt("##Grains / sec",&o.rate,20,1,1000000,"%d",clampInput);
-        ui::row("Launch speed");
-        tune|=ImGui::SliderFloat("##Launch speed",&o.speed,.2f,3.f,"%.2f m/s",clampInput);
-        ui::row("Spread");
-        tune|=ImGui::SliderFloat("##Spread",&o.spread,0,60,"%.0f deg",clampInput);
-        if (live) for (auto& stream:live->streams) {
-            if (stream.source!=selected+1) continue;
-            if (tune) stream.tune(o);
-            if (stream.rate<uint32_t(o.rate))
-                ui::note(ui::kWarn,("Flow capped at "+std::to_string(stream.rate)+"/s. Widen the outlet or increase launch speed.").c_str());
-        }
-        if (ImGui::TreeNode("Timing")) {
-            ui::row("Start after");
-            changed|=ImGui::DragFloat("##Start after",&o.start,.05f,0,600,"%.2f s",clampInput);
-            ui::row("Duration");
-            changed|=ImGui::DragFloat("##Duration",&o.duration,.05f,0,600,"%.2f s",clampInput);
-            ImGui::TextDisabled("Zero duration runs until full.");
-            ImGui::TreePop();
-        }
-    }
-    ImGui::PopID();
+bool ParticleEditor::sceneRows(int maxParticles) {
+    bool changed=ui::rowDrag("Grain size",&setup.diameter,.1f,6,60,"%.1f mm","Maximum diameter. Smaller grains give a more detailed fill.");
+    changed|=ui::rowDrag("Particle limit",&setup.limit,1000,1,maxParticles,"Room for all sources and emitters. Emission stops at this count. Double-click to type.");
     return changed;
 }
+bool ParticleEditor::objectRows(ParticleRun* live) {
+    auto& o=setup.objects[selected];
+    bool changed=false;
+    if (ui::beginRows("object")) {
+        if (o.mesh) {
+            int role=int(o.role);
+            static constexpr const char* help[]={"Fills this closed shape with grains once.","Releases grains from the surface.",
+                                                 "Grains bounce or slide off this mesh."};
+            if (ui::rowChoice("Use as",&role,"Source\0Emitter\0Collider\0",help[role])) {
+                o.role=ParticleRole(role);
+                changed=true;
+            }
+        }
+        if (o.role==ParticleRole::Collider) changed|=ui::row("Friction",&o.friction,0,1.5f,"%.2f");
+        else {
+            int wet=o.material==6;
+            if (ui::rowChoice("Material",&wet,"Dry sand\0Wet sand\0")) { o.material=wet?6:1; changed=true; }
+        }
+        ui::endRows();
+    }
+    if (ui::section("Shape and place") && ui::beginRows("place")) {
+        changed|=ui::rowDrag(o.mesh?"Size":"Outlet width",&o.size,.005f,.02f,10,"%.3f m",
+                             o.mesh?"Length of the longest side before rotation.":"Diameter of the round emitter.");
+        changed|=ui::rowDrag3("Position",&o.center.x,.01f,-10,10,"%.2f","X, Y, Z in meters. The middle number is height.");
+        changed|=ui::rowDrag3("Rotation",o.rotation,1,-360,360,"%.0f",
+                              "Degrees around X, Y, Z. A round emitter points down at zero rotation.");
+        ui::endRows();
+    }
+    if (o.role!=ParticleRole::Emitter) return changed;
+    if (ui::section("Flow")) {
+        bool tune=false;
+        if (ui::beginRows("flow")) {
+            tune|=ui::rowDrag("Grains / sec",&o.rate,20,1,1000000);
+            tune|=ui::row("Launch speed",&o.speed,.2f,3.f,"%.2f m/s");
+            tune|=ui::row("Spread",&o.spread,0,60,"%.0f deg");
+            if (o.mesh) {
+                changed|=ui::row("Follow normals",&o.normals,"Grains leave in the direction that each face points. Otherwise rotation aims the entire stream.");
+                if (o.normals) changed|=ui::row("Flip direction",&o.flip,"For meshes whose faces point the other way.");
+            }
+            ui::endRows();
+        }
+        if (live && tune) for (auto& stream:live->streams)
+            if (stream.source==selected+1) stream.tune(o);
+    }
+    if (ui::section("Timing",false) && ui::beginRows("timing")) {
+        changed|=ui::rowDrag("Start after",&o.start,.05f,0,600,"%.2f s");
+        changed|=ui::rowDrag("Duration",&o.duration,.05f,0,600,o.duration>0?"%.2f s":"Until full","Zero runs until the scene is full.");
+        ui::endRows();
+    }
+    return changed;
+}
+void ParticleEditor::remove() {
+    setup.objects.erase(setup.objects.begin()+selected);
+    selected=std::max(0,selected-1);
+}
 
-void ParticleEditor::overlay(const View& view,bool editing) const {
+void ParticleEditor::overlay(const View& view,const Area& area,bool editing,bool highlight) const {
     if (!guides && !editing) return;
     auto* draw=ImGui::GetBackgroundDrawList();
-    auto size=ImGui::GetIO().DisplaySize;
-    float focal=.5f*size.y/std::tan(.5f*view.fovY);
+    draw->PushClipRect({area.x,area.y},{area.x+area.width,area.y+area.height},true);
+    float focal=.5f*area.height/std::tan(.5f*view.fovY);
     auto project=[&](Vec3 p,ImVec2& result) {
         auto dot=[&](Vec3 d){return (p.x-view.eye.x)*d.x+(p.y-view.eye.y)*d.y+(p.z-view.eye.z)*d.z;};
         float z=dot(view.fwd);
         if (z<.02f) return false;
-        result={size.x*.5f+focal*dot(view.right)/z,size.y*.5f-focal*dot(view.up)/z};
+        result={area.x+area.width*.5f+focal*dot(view.right)/z,area.y+area.height*.5f-focal*dot(view.up)/z};
         return true;
     };
     for (int i=0;i<int(setup.objects.size());++i) {
@@ -185,7 +155,7 @@ void ParticleEditor::overlay(const View& view,bool editing) const {
         };
         auto line=[&](Vec3 a,Vec3 b,ImU32 tint,float width=1.f) {
             ImVec2 x,y;
-            if (project(a,x) && project(b,y)) draw->AddLine(x,y,tint,width);
+            if (project(a,x) && project(b,y)) draw->AddLine(x,y,tint,ui::px(width));
         };
         if (o.mesh) {
             auto& v=o.mesh->points;
@@ -212,13 +182,14 @@ void ParticleEditor::overlay(const View& view,bool editing) const {
             line(o.center,end,color,2);
             for (float s:{-.2f,.2f}) line(world({s*length,-.78f*length,0}),end,color,2);
         }
-        if (editing && i==selected) {
+        if (editing && highlight && i==selected) {
             ImVec2 p;
             if (project(o.center,p)) {
-                draw->AddCircleFilled(p,3,color);
-                draw->AddText({p.x+9,p.y-17},color,roleOf(o));
+                draw->AddCircleFilled(p,ui::px(3),color);
+                draw->AddText({p.x+ui::px(9),p.y-ui::px(30)},color,roleOf(o));
                 line({o.center.x,0,o.center.z},o.center,IM_COL32(255,255,255,80));
             }
         }
     }
+    draw->PopClipRect();
 }

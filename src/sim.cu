@@ -24,11 +24,12 @@
 // for: it resists rolling and twisting up to a limit set by the pressure and Material::rolling.
 #include "sim.h"
 #include "cancel.h"
-#include "fatal.h"
 #include "state_io.h"
-
-#include <cuda_runtime.h>
+#define GPU_SOURCE "sim.cu"
+#include "gpu.cuh"
+#include "grids.cuh"
 #include "constitutive.h"
+#include "tasks.cuh"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #define NOMINMAX
@@ -46,62 +47,6 @@
 #include <exception>
 #include <map>
 #include <stdexcept>
-
-#define CK(call) check((call), #call, __LINE__)
-static void check(cudaError_t e, const char* what, int line) {
-    if (e == cudaSuccess) return;
-    if (e == cudaErrorMemoryAllocation)
-        fatal("Graphics memory ran out. Close other apps, use fewer grains or increase the grain radius.");
-    if (e == cudaErrorNoKernelImageForDevice || e == cudaErrorUnsupportedPtxVersion)
-        fatal("This GPU or driver cannot run this build. Update the NVIDIA driver and check the supported GPUs.");
-    fatal("The simulation stopped. Update your NVIDIA driver and try fewer particles.\nCUDA error at sim.cu:%d: %s\n%s", line, cudaGetErrorString(e), what);
-}
-
-// ---------------------------------------------------------------- math
-#define HD __host__ __device__ __forceinline__
-#define DEV __device__ __forceinline__
-HD float3 f3(float x, float y, float z) { return make_float3(x, y, z); }
-HD float3 f3(float4 v) { return make_float3(v.x, v.y, v.z); }
-HD float3 operator+(float3 a, float3 b) { return f3(a.x + b.x, a.y + b.y, a.z + b.z); }
-HD float3 operator-(float3 a, float3 b) { return f3(a.x - b.x, a.y - b.y, a.z - b.z); }
-HD float3 operator*(float3 a, float s) { return f3(a.x * s, a.y * s, a.z * s); }
-HD void operator+=(float3& a, float3 b) { a = a + b; }
-HD void operator-=(float3& a, float3 b) { a = a - b; }
-// The contact kernels must round alike, or recording effects would change a simulation. Where a sum
-// has two products, or a product has two uses, the compiler may fuse a different one in each kernel.
-// So those are spelled out: exact() is never fused with a sum around it, fused() always is.
-// Divisions are products too, with the reciprocal.
-HD float exact(float a, float b) {
-#ifdef __CUDA_ARCH__
-    return __fmul_rn(a, b);
-#else
-    return a * b;
-#endif
-}
-HD float fused(float a, float b, float c) {      // a * b + c
-#ifdef __CUDA_ARCH__
-    return __fmaf_rn(a, b, c);
-#else
-    return a * b + c;
-#endif
-}
-HD float3 exact(float3 a, float s) { return f3(exact(a.x, s), exact(a.y, s), exact(a.z, s)); }
-HD float3 less(float3 a, float3 b, float s) {    // a - b * s
-    return f3(fused(-b.x, s, a.x), fused(-b.y, s, a.y), fused(-b.z, s, a.z));
-}
-HD float dot(float3 a, float3 b) { return fused(a.z, b.z, fused(a.y, b.y, exact(a.x, b.x))); }
-HD float length(float3 a) { return sqrtf(dot(a, a)); }
-// Exactly zero for a vector with itself, and exactly opposite when either one is flipped
-HD float3 cross3(float3 a, float3 b) {
-    return f3(exact(a.y, b.z) - exact(a.z, b.y), exact(a.z, b.x) - exact(a.x, b.z), exact(a.x, b.y) - exact(a.y, b.x));
-}
-HD float4 f4(float3 a, float w) { return make_float4(a.x, a.y, a.z, w); }
-HD float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-HD float clampf(float v, float a, float b) { return fminf(fmaxf(v, a), b); }
-DEV float3 clampLength(float3 v, float m) {
-    float l2 = dot(v, v);
-    return l2 > m * m ? exact(v, m * rsqrtf(l2)) : v;
-}
 
 // A list has holes: one bit per slot says which are in use. Entries stay in their slot for
 // as long as the pair stays close, and their friction memory with them, so a rebuild only
@@ -124,7 +69,6 @@ static_assert(kMaxMaterials <= 8);
 constexpr uint32_t kPinned = 1u << 11, kGrabbed = 1u << 12, kAsleep = 1u << 13, kNoSpin = 1u << 14;
 constexpr float kCrowdScale = 4096.0f;
 constexpr uint8_t kWoken = 2;              // in wake[], from the sleep update to the end of the rebuild
-HD uint32_t materialOf(uint32_t w) { return w >> 8 & 7; }
 HD float crowdOf(uint32_t w) { return (w >> 16) * (1.0f / kCrowdScale); }
 
 // Displacement: three signed 20-bit numbers sharing a 4-bit exponent, up to 2 of the largest radii
@@ -214,23 +158,10 @@ struct MatG {
     float linkAlpha, linkDamp, linkBreak;  // alpha = compliance / dt^2
     float stick, stickBreak;               // stick = pull relative to P::contactK
     float stiff;                           // time step relative to the one the contacts are tuned for
+    float yield;                           // see Material
     int bonded;                            // held together by soft or unbreakable links
 };
 
-struct GridG {
-    Vec3 origin;
-    int nx, ny, nz;
-    float voxel, bound, friction;
-    uint32_t last, object;
-    const float* field;
-    const Pose* motion;
-    const Vec3* vertices;
-    const Triangle* triangles;
-    uint32_t vertexCount, faceCount, lastSample;
-    double3* impulse;
-    float referenceDensity;
-    Vec3 planeNormal;
-};
 struct FxG {
     const GridG* grids;
     const uint2* ids;
@@ -291,19 +222,22 @@ DEV float contactMass(const P& p,uint32_t i,uint32_t w) {
     }
     return invMassOf<drySand>(p,w);
 }
-// Real movement per substep: the stored displacement already contains gravity
+// Real movement per substep: the stored displacement already contains gravity. Pinned grains only
+// have one while a grip moves them.
 HD float3 motionOf(const P& p, uint32_t w, float3 move) {
-    if (w & (kAsleep | kPinned)) return f3(0, 0, 0);
+    if (w & kPinned) return move;
+    if (w & kAsleep) return f3(0, 0, 0);
     if (!(w & kGrabbed)) move.y += p.gdt2;
     return move;
 }
 
-struct LinkG { uint32_t a, b; float rest; uint32_t mat; };
+struct LinkG { uint32_t a, b; float rest; uint16_t mat, weaker; };
 
 struct StatsG {                            // maxY is above the initial lower bound; every field is >= 0
     float maxY, sumSpeed, maxSpeed, sumOverlap, maxOverlap;
     float reach[4];                        // from the middle of the scene toward -x, +x, -z, +z
     uint32_t contacts, sticky, bad, broken, awake, matching;
+    uint32_t span;                         // largest index gap across the lists of a sorted frame. Copied from contactSpan
 };
 
 #define IDX (blockIdx.x * blockDim.x + threadIdx.x)
@@ -345,13 +279,15 @@ DEV void applyLink(const P& p, uint32_t id, LinkG l, LinkG* links, uint16_t* cod
     float len = length(d);
     if (len < 1e-9f) return;
     float c = len - l.rest;
-    bool snapped=m.linkBreak > 0.0f && c > m.linkBreak * l.rest;
+    const float most = m.linkBreak * (1.0f - l.weaker * (1.0f / 65536.0f));
+    bool snapped=m.linkBreak > 0.0f && c > most * l.rest;
     float correction=c;
-    if (!packed && p.fx.memory) {
+    if (!packed && p.fx.models) {
         // Reordering remaps endpoints, never link indices. Each link has
         // exactly one writer in a color pass.
         const Model model=modelOf(p.fx,l.mat);
-        if(model==Model::Slime) {
+        if(model==Model::Flesh)correction=law::flesh(c/l.rest,m.linkBreak>0.f ? most : 1.f)*l.rest;
+        else if(model==Model::Slime) {
             float stress=law::slime(c/l.rest,p.fx.memory[id].x,p.dt);
             snapped |= stress>law::tearStress && c>0.f;
             correction=stress*l.rest;
@@ -394,7 +330,7 @@ __global__ void kWallBonds(P p, uint32_t rows, BondBlock* __restrict__ blocks,
     const uint32_t material = block.a >> 29, offset = code & 255;
     const uint32_t a = index[(block.a & BondBlock::indexMask) + offset], b = index[block.b + offset];
     const float rest = lengths[material * 128 + (code >> 8)];
-    applyLink<true>(p, 0, {a,b,rest,material}, nullptr, &block.code[lane], pos, move, broken);
+    applyLink<true>(p, 0, {a,b,rest,uint16_t(material),0}, nullptr, &block.code[lane], pos, move, broken);
 }
 
 __global__ void kHealWall(uint32_t rows, BondBlock* blocks) {
@@ -510,21 +446,14 @@ struct ContactRange {
 
 // Specialize plain sand so the inner loop doesn't fetch material tables or
 // check for stretched bonds. Both paths use the same forces and slip history.
-template<bool drySand, bool effects = false, bool special = false, bool cached = false>
-__global__ void kContacts(P p, ContactRange range, int last,
-                          const uint32_t* __restrict__ active, const uint32_t* __restrict__ activeCount,
-                          const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
-                          const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
-                          uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
-                          float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
-                          float* __restrict__ pressure) {
-    const int lag = range.step ? range.step * (int)*range.span : 0;
-    const int end = range.end == p.n ? (int)p.n : max(0, range.end - lag);
-    const uint32_t slot = max(0, range.begin - lag) + IDX;
-    // With few sleepers a direct, contiguous read is cheaper than indirection.
-    const bool compact = active != nullptr;
-    if (slot >= (uint32_t)end || (compact && slot >= *activeCount)) return;
-    const uint32_t i = compact ? active[slot] : slot;
+// One grain's substep, for kContacts and SandTask.
+template<bool drySand, bool effects, bool special, bool cached>
+DEV void contactGrain(const P& p, const ContactCache& cache, uint32_t i, uint32_t seed, int last,
+                      const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
+                      const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
+                      uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
+                      float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
+                      float* __restrict__ pressure) {
     const float4 pi = pos[i];
     const uint32_t wi = __float_as_uint(pi.w);
     if (wi & kAsleep) return;
@@ -542,7 +471,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
     float3 projection = f3(0, 0, 0);
     float overlapSum = 0.0f;
     uint32_t has = 0;
-    int touching = 0;
+    int touching = 0, held = 0;
     // Visit the same slot across a warp, even when some lists have holes.
     // Load several neighbors ahead for sand, then accumulate in slot order.
     constexpr int batch = drySand ? 4 : 1;
@@ -554,7 +483,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
         #pragma unroll
         for (int b = 0; b < batch; ++b)
             if (slots >> b & 1) id[b] = cached && t0 + b < kWallSlots ?
-                range.cache.indices[t0 + b][i] : list[(t0 + b) * p.cap + i];
+                cache.indices[t0 + b][i] : list[(t0 + b) * p.cap + i];
         #pragma unroll
         for (int b = 0; b < batch; ++b) {
             if (!(slots >> b & 1)) continue;
@@ -576,8 +505,8 @@ __global__ void kContacts(P p, ContactRange range, int last,
             if constexpr(special) {
                 // Inside one foam volume the links carry load until pore
                 // collapse. Separate bodies still collide at full radius.
-                if(model==Model::Foam && materialOf(wi)==materialOf(wj) &&
-                   p.fx.ids[i].y==p.fx.ids[id[b]].y)rs*=1.f-law::dense;
+                if((model==Model::Foam || model==Model::Flesh) && materialOf(wi)==materialOf(wj) &&
+                   p.fx.ids[i].y==p.fx.ids[id[b]].y)rs*=model==Model::Foam ? 1.f-law::dense : law::core;
             }
             const MatG& matj = p.mat[drySand ? 0 : materialOf(wj)];
             const bool remembered = had >> t & 1;
@@ -589,7 +518,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
                     uint32_t type = 0;
                     if (!remembered && d2 < rs*rs && -vn*p.invDt >= p.fx.threshold) type=Impact;
                     if (remembered && exposed && d2 >= rs*rs && vn*p.invDt >= p.fx.threshold) type=Detach;
-                    if (remembered && exposed && d2 < rs*rs && vt >= p.fx.threshold && p.seed % 24 == 0) type=Slide;
+                    if (remembered && exposed && d2 < rs*rs && vt >= p.fx.threshold && seed % 24 == 0) type=Slide;
                     if (type) record(p,type,i,id[b],materialOf(wi),f3(pi)+mi-n*ri,n,fabsf(vn)*p.invDt,vt,0);
                 }
             }
@@ -628,11 +557,17 @@ __global__ void kContacts(P p, ContactRange range, int last,
                                  exact(exact(p.contactDamp, stiff) + (overlap > 0.0f ? exact(spring, rest) : 0.0f), closing));
             // Stopping an approach is always allowed, but driving grains apart is limited: a pair
             // noticed late is already deep inside each other and would fly off like a bullet.
+            const bool mud = special && model == Model::Mud && materialOf(wi) == materialOf(wj);
+            const float perPa = mud ? law::contactMove(ri, radiusOf(p, wj), p.dt, mati.density * kSandDensity) : 0.0f;
+            const float most = mud ? perPa * law::shearStress(length(slide) / (p.dt * sum), mati.yield) : 0.0f;
+            if (mud && overlap < 0.0f)
+                push = fmaxf(soft * (exact(spring, overlap) - exact(exact(p.contactDamp, stiff), closing)),
+                             -perPa * law::suction * mati.yield);
             push = fminf(push, fmaxf(p.partMove - closing, 0.0f));
             if (stick == 0.0f) push = fmaxf(push, 0.0f);
             // Sticking adds grip on top of what the pressure gives
             const float hold = exact(soft * p.contactK * stick * tear, rs);
-            const float grip = 0.5f * (mati.friction + matj.friction) * (fmaxf(push, 0.0f) + hold);
+            const float grip = mud ? most : 0.5f * (mati.friction + matj.friction) * (fmaxf(push, 0.0f) + hold);
             const float kt = p.frictionK * stiff * stiff * soft;
 
             float3 slip = slide;
@@ -640,27 +575,20 @@ __global__ void kContacts(P p, ContactRange range, int last,
             // turns or flexes the remembered slip would pump energy into them until it bursts.
             const bool inside = !drySand && mati.bonded && materialOf(wi) == materialOf(wj) &&
                 (!effects || !p.fx.distinctSources || p.fx.ids[i].y == p.fx.ids[id[b]].y);
-            uint32_t& history = cached && t < kWallSlots ? range.cache.slip[t][i] : hist[at];
+            uint32_t& history = cached && t < kWallSlots ? cache.slip[t][i] : hist[at];
             // Fetch both memories at once
             const bool rolls = drySand || !(wi & wj & kNoSpin);
             const uint32_t slid = remembered && !inside ? history : 0, rolled = remembered && rolls ? roll[at] : 0;
             slip += unpackSlip(slid, slipUnscale);
             slip = clampLength(less(slip, nrm, dot(slip, nrm)), grip / kt);        // beyond this the contact slides
             const uint32_t pair = min(i, id[b]) * 0x85ebca6bu ^ scramble(max(i, id[b]));
-            const uint32_t noise = scramble(pair + p.seed * 0x9e3779b9u);
+            const uint32_t noise = scramble(pair + seed * 0x9e3779b9u);
             history = packSlip(slip, slipScale, noise, i > id[b]);
             has |= 1u << t;
 
             const float damp = exact(p.frictionDamp * stiff, soft) + exact(kt, rest);
             float3 drag=clampLength(exact(slip, kt) + exact(slide, damp), grip);
-            if constexpr(special) {
-                if(model==Model::Mud && materialOf(wi)==materialOf(wj)) {
-                    // Replace internal Coulomb friction with rate-dependent
-                    // shear resistance. Keep friction against foreign surfaces.
-                    drag=clampLength(slide,law::shearMove(length(slide),ri,radiusOf(p,wj),p.dt,soft));
-                    history=0;
-                }
-            }
+            if (mud && dot(drag, drag) < 0.9f * most * most) ++held;    // not flowing
             delta += exact(exact(nrm, push) - drag, share);
             // Rolling and twisting only turn the two grains, by opposite torques. The distance
             // is that of a grain rolling on a flat surface under the same relative rotation.
@@ -680,6 +608,10 @@ __global__ void kContacts(P p, ContactRange range, int last,
     if (has != had) known[i] = has;
 
     Motion own{mi + clampLength(delta, 0.3f * ri), si + exact(clampLength(twist, 0.3f * ri), kSpinGain), spins, mati.rolling};
+    if constexpr (special) {
+        if (model == Model::Mud && touching >= 4)
+            own.move = own.move * (1.0f - fminf(law::mudLoss * held / touching * length(delta) / (length(own.move) + law::calm * p.dt), 0.5f));
+    }
     float4 start = pi;
     if constexpr (special) {
         if (p.fx.deepContacts)
@@ -687,7 +619,7 @@ __global__ void kContacts(P p, ContactRange range, int last,
     }
     if constexpr (effects) surfaces(p,i,wi,f3(start),ri,own);
     if(p.plane.object)floorContact<effects>(p,i,wi,f3(start),ri,own);
-    auto result = advance(p, start, wi, ri, crowd, own, touching, overlapSum, p.seed);
+    auto result = advance(p, start, wi, ri, crowd, own, touching, overlapSum, seed);
     if constexpr(special) {
         if(model==Model::Snow && touching) {
             const unsigned key=p.fx.ids[i].x-1;
@@ -701,6 +633,60 @@ __global__ void kContacts(P p, ContactRange range, int last,
     moveOut[i] = result.move;
     if (spins) spinOut[i] = result.spin;
     if (last) pressure[i] = result.pressure;
+}
+
+template<bool drySand, bool effects = false, bool special = false, bool cached = false>
+__global__ void kContacts(P p, ContactRange range, int last,
+                          const uint32_t* __restrict__ active, const uint32_t* __restrict__ activeCount,
+                          const float4* __restrict__ pos, const uint64_t* __restrict__ move, const uint64_t* __restrict__ spin,
+                          const uint32_t* __restrict__ list, const uint32_t* __restrict__ used,
+                          uint32_t* __restrict__ hist, uint32_t* __restrict__ roll, uint32_t* __restrict__ known,
+                          float4* __restrict__ posOut, uint64_t* __restrict__ moveOut, uint64_t* __restrict__ spinOut,
+                          float* __restrict__ pressure) {
+    const int lag = range.step ? range.step * (int)*range.span : 0;
+    const int end = range.end == p.n ? (int)p.n : max(0, range.end - lag);
+    const uint32_t slot = max(0, range.begin - lag) + IDX;
+    // With few sleepers a direct, contiguous read is cheaper than indirection.
+    const bool compact = active != nullptr;
+    if (slot >= (uint32_t)end || (compact && slot >= *activeCount)) return;
+    contactGrain<drySand,effects,special,cached>(p, range.cache, compact ? active[slot] : slot, p.seed, last, pos, move, spin,
+                                              list, used, hist, roll, known, posOut, moveOut, spinOut, pressure);
+}
+
+// Contacts of plain sand for Tasks. A patch has one grain for each thread.
+struct SandTask {
+    static constexpr uint32_t patch = kTaskThreads;
+    P p;
+    const uint32_t *span, *active, *activeCount;
+    uint32_t seed;                         // number of the first substep
+    int last;                              // the frame's last substep
+    float4* pos[2]; uint64_t *move[2], *spin[2];
+    const uint32_t *list, *used; uint32_t *hist, *roll, *known; float* pressure;
+    DEV uint32_t count() const { return active ? *activeCount : p.n; }
+    DEV uint32_t patches() const { return (count() + patch - 1) / patch; }
+    // Sleepers are left out of active[], which never moves two grains further apart
+    DEV uint32_t reach() const { return (*span + patch - 1) / patch; }
+    DEV void operator()(uint32_t k, uint32_t t) const {
+        const uint32_t slot = k * patch + threadIdx.x, in = t & 1, out = in ^ 1;
+        if (slot < count())
+            contactGrain<true, false, false, false>(p, ContactCache{}, active ? active[slot] : slot, seed + t, (int)t == last,
+                pos[in], move[in], spin[in], list, used, hist, roll, known, pos[out], move[out], spin[out], pressure);
+    }
+};
+
+// Held grains go exactly where their grip takes them. To the rest of the solver they are pinned
+// grains that move. Runs before the links of a substep, only while a grip moves.
+struct HeldG { float3 at; uint32_t grip; };   // place in the grip
+struct GripsG { float3 center[kMaxGrips]; Vec4 turn[kMaxGrips]; };
+__global__ void kHold(P p, GripsG g, uint32_t n, const HeldG* __restrict__ held, const uint32_t* __restrict__ index,
+                      const float4* __restrict__ pos, uint64_t* __restrict__ move, float4* __restrict__ posOut, uint64_t* __restrict__ moveOut) {
+    if (IDX >= n) return;
+    const HeldG h = held[IDX];
+    const uint32_t i = index[IDX];
+    const float4 x = pos[i];
+    const float3 to = g.center[h.grip] + rotate(g.turn[h.grip], h.at);
+    posOut[i] = f4(to, x.w);
+    move[i] = moveOut[i] = packMove(to - f3(x), p.invUnit);
 }
 
 // Steers grabbed particles toward the mouse. Runs after the contact pass, only while grabbing.
@@ -899,6 +885,15 @@ __global__ void kSnapshot(P p, const float4* pos, const uint64_t* move, const ui
     const uint2 key = ids[i];
     samples[byId ? key.x - 1 : i] = {key.x, {x.x, x.y, x.z}, {v.x, v.y, v.z},
                                     radiusOf(p, w), materialOf(w), key.y};
+}
+
+// One bit for each link, set once it's broken
+__global__ void kBroken(uint32_t n, const LinkG* __restrict__ links, uint32_t* __restrict__ out) {
+    const uint32_t first = 32 * IDX;
+    if (first >= n) return;
+    uint32_t bits = 0;
+    for (uint32_t k = 0; k < 32 && first + k < n; ++k) bits |= uint32_t(links[first + k].rest < 0) << k;
+    out[IDX] = bits;
 }
 
 // The high bit distinguishes particle zero from an empty bucket.
@@ -1193,6 +1188,47 @@ __global__ void __launch_bounds__(256, 4) kBuild(P p, const uint64_t* __restrict
     known[i] &= keep;
 }
 
+// Puts the contacts that have friction memory into the lowest slots, in their old order, and the
+// other listed neighbors after them. The 32 lanes of a warp work on the same slot, so with touching
+// pairs scattered over the slots a warp runs the force code far more often than a grain needs it,
+// and the memory rows are read with most of their words unused. Only the slot numbers change.
+__global__ void kOrderSlots(P p, uint32_t* __restrict__ used, uint32_t* __restrict__ known,
+                            uint32_t* __restrict__ list, uint32_t* __restrict__ hist, uint32_t* __restrict__ roll) {
+    const uint32_t i = p.first + IDX;
+    if (i >= p.n) return;
+    const uint32_t u = used[i], k = known[i] & u;
+    auto packed = [](uint32_t bits) { return !(bits & (bits + 1)); };
+    if (packed(u) && packed(k)) return;
+    // Slot by slot, as the contact kernel reads them, so the lanes share cache sectors. The slot numbers
+    // are compile time constants, which keeps the three arrays in registers. Read all, then write.
+    uint32_t id[kMaxNear], slid[kMaxNear], rolled[kMaxNear];
+    #pragma unroll
+    for (int t = 0; t < kMaxNear; ++t) {
+        if (!(u >> t & 1)) continue;
+        const size_t at = size_t(t) * p.cap + i;
+        id[t] = list[at];
+        if (!(k >> t & 1)) continue;
+        slid[t] = hist[at];
+        if (roll) rolled[t] = roll[at];
+    }
+    const int kept = __popc(k);
+    #pragma unroll
+    for (int t = 0; t < kMaxNear; ++t) {
+        if (!(u >> t & 1)) continue;
+        const uint32_t below = (1u << t) - 1u;
+        const bool memory = k >> t & 1;
+        const int to = memory ? __popc(k & below) : kept + __popc(u & ~k & below);
+        if (to == t) continue;
+        const size_t at = size_t(to) * p.cap + i;
+        list[at] = id[t];
+        if (!memory) continue;
+        hist[at] = slid[t];
+        if (roll) roll[at] = rolled[t];
+    }
+    used[i] = (1u << __popc(u)) - 1u;
+    known[i] = (1u << kept) - 1u;
+}
+
 // A sleeper's friction memory stands still while the grains it touches keep updating theirs.
 // Match the two copies when it wakes, or the pair pushes itself along from then on. When both
 // wake together the lower index copies, so no slot is read and written at once.
@@ -1353,8 +1389,10 @@ DEV float3 ramp(float t) {                 // dark blue, teal, yellow, red
     return k[a] + (k[a + 1] - k[a]) * (t - a);
 }
 
-__global__ void kRender(P p, int mode, const float4* __restrict__ pos, const uint64_t* __restrict__ move,
-                        const uint32_t* __restrict__ phase, const float* __restrict__ pressure,
+// Every grain looks a bit different from the others of its material, unless it's `even`
+// A past frame has a speed in place of the displacement
+__global__ void kRender(P p, int mode, bool even, uint32_t hidden, const float4* __restrict__ pos, const uint64_t* __restrict__ move,
+                        const float* __restrict__ speed, const uint32_t* __restrict__ phase, const float* __restrict__ pressure,
                         float4* __restrict__ out) {
     uint32_t i = IDX;
     if (i >= p.n) return;
@@ -1362,17 +1400,18 @@ __global__ void kRender(P p, int mode, const float4* __restrict__ pos, const uin
     uint32_t w = __float_as_uint(x.w);
     float3 col;
     if (mode == (int)ColorMode::Speed)
-        col = ramp(sqrtf(length(motionOf(p, w, unpackMove(move[i], p.unit))) * p.invDt / 5.0f));
+        col = ramp(sqrtf((speed ? speed[i] : length(motionOf(p, w, unpackMove(move[i], p.unit))) * p.invDt) / 5.0f));
     else if (mode == (int)ColorMode::Pressure) col = ramp(pressure[i] * 25.0f);
     else if (mode == (int)ColorMode::Awake) col = w & kAsleep ? f3(0.16f, 0.22f, 0.34f) : f3(0.96f, 0.62f, 0.20f);
-    else col = p.mat[materialOf(w)].color * lerpf(0.78f, 1.12f, (phase[i] >> 16) / 65535.0f);
+    else col = p.mat[materialOf(w)].color * (even ? 1.0f : shadeOf((phase[i] >> 16) / 65535.0f));
     if (w & kGrabbed) col = col + (f3(1, 1, 1) - col) * 0.35f;
     uint32_t r = (uint32_t)(clampf(col.x, 0, 1) * 255.0f + 0.5f);
     uint32_t g = (uint32_t)(clampf(col.y, 0, 1) * 255.0f + 0.5f);
     uint32_t b = (uint32_t)(clampf(col.z, 0, 1) * 255.0f + 0.5f);
+    const uint32_t size = hidden >> materialOf(w) & 1 ? 0 : w & 0xff;
     // Reverse grid order starts with upper grains or the positive-z side
     // nearest the default camera. Depth testing can reject hidden grains.
-    out[p.n - 1 - i] = make_float4(x.x, x.y, x.z, __uint_as_float(r | g << 8 | b << 16 | (w & 0xff) << 24));
+    out[p.n - 1 - i] = make_float4(x.x, x.y, x.z, __uint_as_float(r | g << 8 | b << 16 | size << 24));
 }
 
 __global__ void kPick(P p, float3 o, float3 dir, float widen, const float4* __restrict__ pos, uint32_t* best) {
@@ -1404,50 +1443,6 @@ __global__ void kUntag(uint32_t n, float4* __restrict__ pos) {
 }
 
 // ---------------------------------------------------------------- host side
-template <class T>
-struct Buf {
-    T* p = nullptr;
-    T* host = nullptr;
-    size_t n = 0;
-    void alloc(size_t count, bool mapped = false) {
-        if (n == count && bool(host) == mapped) return;
-        release();
-        if (!count) return;
-        if (mapped) {
-            if (cudaHostAlloc(&host, count * sizeof(T), cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer(&p, host, 0) != cudaSuccess) {
-                cudaGetLastError();
-                release();
-                throw std::runtime_error("Windows could not reserve enough shared memory. Try fewer grains.");
-            }
-        } else {
-            auto result = cudaMalloc(&p, count * sizeof(T));
-            if (result == cudaErrorMemoryAllocation) {
-                cudaGetLastError();
-                p = nullptr;
-                throw std::runtime_error("Graphics memory ran out. Close other apps or try fewer grains.");
-            }
-            CK(result);
-        }
-        n = count;
-    }
-    void release() {
-        if (host) CK(cudaFreeHost(host));
-        else if (p) CK(cudaFree(p));
-        host = p = nullptr;
-        n = 0;
-    }
-    void upload(const void* src, size_t count, size_t at = 0) {
-        if (count && host) memcpy(host + at, src, count * sizeof(T));
-        else if (count) CK(cudaMemcpy(p + at, src, count * sizeof(T), cudaMemcpyHostToDevice));
-    }
-    void restore(const Buf& initial, cudaStream_t stream) {
-        if (initial.host) CK(cudaMemcpyAsync(p, initial.host, initial.n * sizeof(T), cudaMemcpyHostToDevice, stream));
-        else if (initial.n) CK(cudaMemcpyAsync(p, initial.p, initial.n * sizeof(T), cudaMemcpyDeviceToDevice, stream));
-    }
-    operator T*() const { return p; }
-};
-
 constexpr int kRing = 4;
 constexpr float kMaxStretch = 0.5f;        // stuck contacts; more would need a much coarser grid
 // Seconds between list rebuilds, at 10 mm and up. Grains moving together can wait longer.
@@ -1470,7 +1465,7 @@ struct Slice {
     bool busy = false, on = false;         // a step is unfinished, and is running right now
     bool drop = false, resumed = true, paused = false;   // paused: this step has been interrupted
     double until = 0, entered = 0, spent = 0;            // seconds
-    int launches = 0;                      // since the last batch ended
+    int launches = 0;                      // different kernels since the last batch ended
     Batch batch[4]{};
     uint64_t count = 0;
     std::map<const void*, float> cost;     // ns per row
@@ -1489,7 +1484,9 @@ struct Slice {
         auto ago = [&](int k) -> Batch& { return batch[(count - k) % std::size(batch)]; };
         Batch& b = ago(0);
         if (!launches) b.expected = 0;
-        if (launches < (int)std::size(b.kernels)) b.kernels[launches++] = kernel;
+        // Only once each, or a slow batch would correct a kernel that ran many times just as often
+        if (launches < (int)std::size(b.kernels) && std::find(b.kernels, b.kernels + launches, kernel) == b.kernels + launches)
+            b.kernels[launches++] = kernel;
         b.expected += rows * costOf(kernel) * 1e-6f;
         if (b.expected < 0.5f * batchMs) return;
         b.size = std::exchange(launches, 0);
@@ -1590,6 +1587,7 @@ struct Sim::Impl {
     bool compacted = false;                // active[] is valid for this window
     bool grabbed = false, rebuildNow = true, wakeAll = true, idle = false;
     float knownMaxY = 0, lastDt = 0, lastGdt2 = 0;
+    bool spanned = false;                  // contacts have reached across the end of the table since the last reset
     float initialDt = 0;                   // substep the saved initial moves are measured in
     std::vector<unsigned char> lastSettings;
 
@@ -1597,7 +1595,7 @@ struct Sim::Impl {
     int cur = 0;
     Buf<float4> pos[2], sorted, grabOff;
     Buf<uint64_t> move[2], spin[2];
-    Buf<uint32_t> hist, hist2, roll, list, list2, used, used2, known, known2, active, activeCount, phase, order, inv, cell, slot, cellStart, tmpU, broken;
+    Buf<uint32_t> hist, hist2, roll, list, list2, used, used2, known, known2, active, activeCount, phase, order, inv, cell, slot, cellStart, tmpU, broken, brokenBits;
     Buf<float> pressure, tmpF;
     Buf<uint8_t> calm, wake, flag, tmpB, scratch;
     Buf<LinkG> links;
@@ -1606,10 +1604,12 @@ struct Sim::Impl {
     Buf<uint32_t> wallIndices;
     Buf<StatsG> statsDev;
     Buf<uint32_t> contactSpan;             // largest index gap across the current lists
+    Tasks tasks;
     // Only the initial grains and links are saved. Transient grid and
     // friction data, and the extra capacity for pouring, are not duplicated.
     Buf<float4> initialPos;
     Buf<uint2> identity, identityOut, initialIdentity;
+    bool numbered = false;                 // the scene was loaded with identity tracking. Otherwise it's only for pictures
     Buf<ParticleSample> samples;
     Buf<GridG> grids;
     Buf<double3> impulses;
@@ -1623,6 +1623,11 @@ struct Sim::Impl {
     Buf<uint8_t> initialSize;
     Buf<float> compaction;
     Buf<float2> linkMemory;
+    Buf<HeldG> held;
+    Buf<uint32_t> heldIndex;               // where these grains are now
+    std::vector<uint32_t> heldStart;       // and at the start
+    std::vector<Pose> grips, gripStart;    // where they are now, and at the start
+    bool gripsMoved = false;               // in the last step
     float impactSpeed = 0;
     bool distinctSources = false;
     bool anySpin = false;                  // some grain can spin by itself
@@ -1634,15 +1639,61 @@ struct Sim::Impl {
     SimStats initialStats;
     bool initialSandOnly = false, initialAnySpin = false;
 
+    // For the timeline, see past.cuh
+    std::function<void(const Moment&)> onFrame;
+    int frameLength = 0, frameDone = 0;    // substeps of a frame, and of the current one so far
+    bool frameMoved = true;                // since the last one was recorded
+    Buf<uint8_t> packed;                   // the frame that is on its way to system RAM
+    struct Past {
+        bool on = false;                   // it's shown in place of the current state
+        uint32_t n = 0, looked = 0;        // grains in it, and those that have a look here
+        uint64_t revision = 0, linked = 0; // linked: the one that `links` or `wall` are from
+        struct { Buf<uint8_t> data; uint32_t n = 0; } frame[2];
+        const uint32_t* brokenBits = nullptr;
+        Buf<uint32_t> look, phase, places; // places: of the scene's grains in a wall
+        Buf<float4> pos;
+        Buf<float> pressure, speed;
+        Buf<uint2> ids;
+        Buf<LinkG> links;
+        Buf<BondBlock> wall;
+    } past;
+    template <class F> void eachPast(F f) {
+        for (auto& k : past.frame) f(k.data);
+        f(past.look); f(past.phase); f(past.places); f(past.pos); f(past.pressure); f(past.speed); f(past.ids); f(past.links); f(past.wall);
+    }
+    int toFrame() const { return onFrame ? frameLength - frameDone : INT_MAX; }
+    void pass(int steps, const P& p) {     // so many more substeps are done
+        frameMoved = true;
+        frameDone += steps;
+        if (!onFrame || frameDone < frameLength) return;
+        frameDone = 0;
+        onFrame({last, std::exchange(frameMoved, false), {p.ball.x, p.ball.y, p.ball.z}, p.ballRadius});
+    }
+    void passStill(int steps) {            // nothing has moved in them
+        if (!onFrame) return;
+        for (frameDone += steps; frameDone >= frameLength; frameDone -= frameLength)
+            onFrame({last, std::exchange(frameMoved, false), {}, 0});
+    }
+    void number();                         // the grains, in the order they are in now
+    LinkView pastLinks();
+    void render(const SimParams& sp, ColorMode mode, bool even, uint32_t hidden, float4* out) {
+        P p = params(sp);
+        if (past.on) {
+            p.n = past.n;
+            run(kRender, p.n, p, (int)mode, even, hidden, past.pos.p, nullptr, past.speed.p, past.phase.p, past.pressure.p, out);
+        } else run(kRender, n, p, (int)mode, even, hidden, pos[cur].p, move[cur].p, nullptr, phase.p, pressure.p, out);
+    }
+
     template <class F> void eachBuffer(F f) {
         f(wall); f(wallLengths); f(wallIndices);
-        f(initialSize); f(compaction); f(linkMemory); f(impulses);
+        f(initialSize); f(compaction); f(linkMemory); f(impulses); f(held); f(heldIndex);
         f(identity); f(identityOut); f(initialIdentity); f(samples);
         f(grids); f(distances); f(poses); f(deformation); f(triangles); f(events); f(eventCount);
         f(reference); f(pos[0]); f(pos[1]); f(sorted); f(grabOff); f(move[0]); f(move[1]); f(spin[0]); f(spin[1]); f(hist); f(hist2); f(roll); f(list); f(list2);
         f(used); f(used2); f(known); f(known2); f(active); f(activeCount); f(phase); f(order); f(inv); f(cell); f(slot); f(cellStart); f(tmpU);
-        f(broken); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan);
-        f(initialPos); f(initialMove); f(initialPhase); f(initialLinks);
+        f(broken); f(brokenBits); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan); f(tasks.counts);
+        f(initialPos); f(initialMove); f(initialPhase); f(initialLinks); f(packed);
+        eachPast(f);
     }
 
     StatsG* statsHost = nullptr;           // pinned ring
@@ -1655,12 +1706,14 @@ struct Sim::Impl {
     uint32_t serial = 0, disturbedAt = 0;  // step counter, last step that poked the sand
     SimStats last;
 
-    cudaExternalMemory_t extMem[4] = {};
-    float4* extPtr[4] = {};
+    cudaExternalMemory_t extMem[kSharedBuffers] = {};
+    float4* extPtr[kSharedBuffers] = {};
     cudaExternalSemaphore_t extSem = nullptr;
-    uint64_t revision = 1, rendered[4] = {};
+    uint64_t revision = 1, rendered[kSharedBuffers] = {};
     uint32_t starts = 0;
     ColorMode lastMode = ColorMode::Material;
+    uint32_t lastHidden = 0;
+    std::function<void()> afterStep;
     float lastColor[kMaxMaterials][3] = {};
     float renderDt = 0, renderGravity = 0;
 
@@ -1699,6 +1752,14 @@ struct Sim::Impl {
         for (p.first = 0; p.first < items; p.first += chunk)
             run(kernel, std::min(chunk, items - p.first), p, args...);
     }
+    // One launch for `steps` substeps of plain sand. `last` is the frame's last substep, counted from the first one here
+    void runTasks(const P& p, int steps, int last, const uint32_t* workList) {
+        const int i = cur, o = 1 - i;
+        const SandTask task{p, contactSpan.p, workList, activeCount.p, substepCount, last, {pos[i].p, pos[o].p}, {move[i].p, move[o].p},
+                            {spin[i].p, spin[o].p}, list.p, used.p, hist.p, roll.p, known.p, pressure.p};
+        tasks.run(task, steps, 160 * 1024 / SandTask::patch, stream);
+    }
+
     // Rows to launch at once
     template <class... KA>
     uint32_t partOf(void (*kernel)(KA...), uint32_t items) {
@@ -1804,6 +1865,8 @@ struct Sim::Impl {
         CK(cudaGraphLaunch(pass, stream));
     }
 
+    // Grains per tile of kContacts
+    int tileSize(const P& p) const { return (sandOnly && p.mat[0].stick == 0 ? 320 : 384) * 1024; }
     P params(const SimParams& s) const {
         P p{};
         p.fx = {grids.p,identity.p,events.p,eventCount.p,(uint32_t)events.n,(uint32_t)grids.n,
@@ -1855,6 +1918,7 @@ struct Sim::Impl {
             const float ratio = m.contactRatio(s.dt, rMax);
             g.stiff = std::min(ratio, 1.0f);
             g.stick = std::clamp(m.stick * ratio * ratio, 0.0f, 1.0f);
+            g.yield = m.yield;
             g.stickBreak = g.stick > 0 ? std::clamp(m.stickBreak, 0.0f, kMaxStretch) : 0.0f;
             reach = std::max(reach, g.stickBreak + 0.1f);   // stuck grains can be further apart
         }
@@ -1879,6 +1943,19 @@ struct Sim::Impl {
             width = depth = uint32_t(1.30f * cbrtf(float(buckets))) | 1u;
             height = std::min(height, buckets / (width * depth));
         }
+        // Grains on both sides of the table's end in Z are listed far apart, which makes every
+        // tile wait for the last one. Trade rows for enough depth to keep the scene inside, but
+        // never more than half of them for a few stray grains. Fewer rows cost time as well, so
+        // do this only once contacts have spanned the end, and while more than one tile is awake.
+        // A side nobody has reached says nothing. Last frame's reach only affects speed.
+        if (p.tiled && spanned && last.awake > uint32_t(tileSize(p)) && !(initialBuckets && buckets == initialBuckets)) {
+            const float middle = (boxMin.z + boxMax.z) * .5f;
+            const float half = std::max({0.0f, last.minZ < 0 ? middle - last.minZ : 0.0f,
+                                               last.maxZ > 0 ? last.maxZ - middle : 0.0f});
+            const uint64_t slices = 2 * (uint64_t(ceilf(half / cs)) + 3);
+            const uint64_t rows = buckets / (width * slices);
+            if (rows < height) height = std::max(uint32_t(rows), std::max(4u, height / 2));
+        }
         // At least four cells between rows and four rows between
         // layers keep all 27 stencil buckets distinct, even at wrap.
         p.strideY = p.tiled ? width : width * depth;
@@ -1897,7 +1974,10 @@ struct Sim::Impl {
             float q[10] = {m.friction, m.rolling, m.density, m.linkAlpha, m.linkDamp, m.linkBreak, m.stick, m.stickBreak, m.stiff, float(p.fx.deepContacts)};
             memcpy(v + 8 + 10 * i, q, sizeof q);
         }
-        return {(unsigned char*)v, (unsigned char*)v + sizeof v};
+        std::vector<unsigned char> all((unsigned char*)v, (unsigned char*)v + sizeof v);
+        // Only with special materials, so sand saved in 0.2.2 is still at rest when it's opened again
+        if (p.fx.models) for (const MatG& m : p.mat) all.insert(all.end(), (unsigned char*)&m.yield, (unsigned char*)(&m.yield + 1));
+        return all;
     }
 
     void growScratch(size_t bytes) {
@@ -2113,6 +2193,7 @@ struct Sim::Impl {
         if (stage && p.reordered) permuteRows(cacheWall);
         if (!flying && listed)
             runParts(rowsCached ? kMatchSlip<true> : kMatchSlip<false>, n, p, cache(), wake.p, pos[cur].p, list.p, used.p, known.p, hist.p, roll.p);
+        if (sandOnly && p.mat[0].stick == 0) runParts(kOrderSlots, n, p, used.p, known.p, list.p, hist.p, roll.p);
         CK(cudaMemsetAsync(wake.p, 0, n, stream));
         p.reordered = 0;
         listAge = 0;
@@ -2152,9 +2233,25 @@ struct Sim::Impl {
         std::swap(hist, hist2);
         if (wall.p) run(kWallIndices, uint32_t(wallIndices.n), uint32_t(wallIndices.n), wallIndices.p, inv.p);
         else run(kRemapLinks, nLinks, nLinks, inv.p, links.p);
+        run(kWallIndices, uint32_t(heldIndex.n), uint32_t(heldIndex.n), heldIndex.p, inv.p);
     }
 
     void disturb() { disturbedAt = serial + 1; idle = false; rebuildNow = true; }
+
+    // Moves the held grains to `part` of the way to where the grips will be at the end of this step
+    void hold(const P& p, const std::vector<Pose>& to, float part) {
+        GripsG g{};
+        for (size_t k = 0; k < grips.size(); ++k) {
+            const Pose &a = grips[k], &b = to[k];
+            const Vec4 q = a.rotation, r = b.rotation;
+            const float s = 1 - part, t = q.x * r.x + q.y * r.y + q.z * r.z + q.w * r.w < 0 ? -part : part;
+            const Vec4 turn = {s * q.x + t * r.x, s * q.y + t * r.y, s * q.z + t * r.z, s * q.w + t * r.w};
+            const float scale = 1 / sqrtf(turn.x * turn.x + turn.y * turn.y + turn.z * turn.z + turn.w * turn.w);
+            g.turn[k] = {turn.x * scale, turn.y * scale, turn.z * scale, turn.w * scale};
+            g.center[k] = f3(a.center.x, a.center.y, a.center.z) * s + f3(b.center.x, b.center.y, b.center.z) * part;
+        }
+        run(kHold, uint32_t(held.n), p, g, uint32_t(held.n), held.p, heldIndex.p, pos[cur].p, move[cur].p, pos[1 - cur].p, move[1 - cur].p);
+    }
 
     void poll() {
         for (int k = 0; k < kRing; ++k) {
@@ -2179,6 +2276,7 @@ struct Sim::Impl {
             last.badParticles = g.bad;
             last.awake = g.awake;
             matching = g.matching;
+            if (g.span > n / 2) spanned = true;    // gaps are short, or nearly as long as the scene
             knownMaxY = last.maxY;
             if (!g.awake && ringSerial[r] > disturbedAt) idle = true;   // all asleep: nothing to do
         }
@@ -2264,7 +2362,7 @@ Sim::~Sim() {
     finish();
     d->clearLinkPasses();
     if (d->extSem) cudaDestroyExternalSemaphore(d->extSem);
-    detachBuffers();
+    for (int i = 0; i < (int)std::size(d->extPtr); ++i) detachBuffer(i);
     for (int i = 0; i < kRing; ++i) { cudaEventDestroy(d->evBegin[i]); cudaEventDestroy(d->evEnd[i]); }
     cudaFreeHost(d->statsHost);
     d->eachBuffer([](auto& b) { b.release(); });
@@ -2289,7 +2387,10 @@ void Sim::releaseScene() {
     d->broken.alloc(1);
     d->activeCount.alloc(1);
     d->contactSpan.alloc(1);
+    d->heldStart.clear();
     d->n = d->cap = 0;
+    d->onFrame = {};
+    d->past = {};
 }
 
 void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
@@ -2297,6 +2398,9 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     finish();
     Impl& m = *d;
     m.clearLinkPasses();
+    m.onFrame = {};
+    m.eachPast([](auto& b) { b.release(); });
+    m.past = {};
     const uint32_t limit = storage.capacity ? storage.capacity : kMaxParticles;
     if (limit > kMaxIndexedParticles || s.pos.size() > limit)
         fatal("This scene has %zu particles, the limit is %u", s.pos.size(), limit);
@@ -2315,6 +2419,7 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     for (auto* b : {&m.used, &m.used2, &m.known, &m.known2, &m.active, &m.phase, &m.order, &m.inv, &m.cell, &m.slot, &m.tmpU}) b->alloc(n);
     for (auto* b : {&m.pressure, &m.tmpF}) b->alloc(n);
     for (auto* b : {&m.calm, &m.wake, &m.flag, &m.tmpB}) b->alloc(n);
+    m.tasks.alloc((n + SandTask::patch - 1) / SandTask::patch);
 
     m.last = {};
     m.boxMin = s.boxMin;
@@ -2389,37 +2494,9 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
     m.eventCount.alloc(s.eventCapacity ? 1 : 0);
     m.impactSpeed = s.impactSpeed;
     m.distinctSources = trackIdentity && !s.source.empty() && (packed || !s.links.empty());
-    size_t nf=0, nt=0, nv=0, ni=0;
-    for (const auto& g:s.colliders) {
-        nf+=g.distance.size(); nt+=g.motion.size();
-        nv+=g.deformation.size(); ni+=g.triangles.size();
-    }
-    m.distances.alloc(nf);
-    m.poses.alloc(nt);
-    m.deformation.alloc(nv);
-    m.triangles.alloc(ni);
-    m.grids.alloc(s.colliders.size());
     m.impulses.alloc(s.loadReferenceDensity>0?s.colliders.size():0);
-    std::vector<GridG> grids;
-    nf=nt=nv=ni=0;
-    for (const auto& g:s.colliders) {
-        if (g.motion.empty() || g.distance.size()!=size_t(g.nx)*g.ny*g.nz) fatal("Invalid collision grid");
-        if(!g.distance.empty()) m.distances.upload(g.distance.data(),g.distance.size(),nf);
-        m.poses.upload(g.motion.data(),g.motion.size(),nt);
-        if(g.vertexCount) {
-            m.deformation.upload(g.deformation.data(),g.deformation.size(),nv);
-            m.triangles.upload(g.triangles.data(),g.triangles.size(),ni);
-        }
-        grids.push_back({g.origin,g.nx,g.ny,g.nz,g.voxel,g.bound,g.friction,
-                         uint32_t(g.motion.size()-1),g.object,g.distance.empty()?nullptr:m.distances.p+nf,m.poses.p+nt,
-                         g.vertexCount?m.deformation.p+nv:nullptr,g.vertexCount?m.triangles.p+ni:nullptr,
-                         g.vertexCount,uint32_t(g.triangles.size()),
-                          g.vertexCount?uint32_t(g.deformation.size()/g.vertexCount-1):0,
-                          m.impulses.p?m.impulses.p+grids.size():nullptr,s.loadReferenceDensity,g.planeNormal});
-        nf+=g.distance.size(); nt+=g.motion.size();
-        nv+=g.deformation.size(); ni+=g.triangles.size();
-    }
-    m.grids.upload(grids.data(),grids.size());
+    uploadGrids(s.colliders,m.grids,m.distances,m.poses,m.deformation,m.triangles,m.impulses.p,s.loadReferenceDensity);
+    m.numbered = trackIdentity;
     m.identity.alloc(trackIdentity ? n : 0);
     m.identityOut.alloc(trackIdentity ? n : 0);
     m.initialIdentity.alloc(trackIdentity ? m.n : 0);
@@ -2430,6 +2507,22 @@ void Sim::load(const Scene& s, bool trackIdentity, ViewerStorage storage) {
             ids[i] = make_uint2(i + 1, s.source.empty() ? 1 : s.source[i]);
         m.initialIdentity.upload(ids.data(), ids.size());
     }
+
+    if (s.grips.size() > (size_t)kMaxGrips) fatal("This scene has too many grips");
+    m.gripStart = s.grips;
+    m.heldStart.clear();
+    std::vector<HeldG> held;
+    for (uint32_t i = 0; i < m.n; ++i) {
+        const uint32_t grip = s.phase[i] >> 10 & 15;
+        if (!grip) continue;
+        if (grip > s.grips.size()) fatal("A grain is held by a missing grip");
+        const Pose& g = s.grips[grip - 1];
+        held.push_back({rotate(g.rotation, f3(s.pos[i].x - g.center.x, s.pos[i].y - g.center.y, s.pos[i].z - g.center.z), true), grip - 1});
+        m.heldStart.push_back(i);
+    }
+    m.held.alloc(held.size());
+    m.held.upload(held.data(), held.size());
+    m.heldIndex.alloc(held.size());
 
     static_assert(sizeof(LinkG) == sizeof(Link));
     m.nLinks = packed ? s.wall.count : (uint32_t)s.links.size();
@@ -2464,6 +2557,7 @@ void Sim::reset() {
     m.n = (uint32_t)m.initialPos.n;
     m.cur = 0;
     m.last = m.initialStats;
+    m.spanned = false;
     m.knownMaxY = m.last.maxY;
     m.sandOnly = m.initialSandOnly;
     m.anySpin = m.initialAnySpin;
@@ -2476,15 +2570,22 @@ void Sim::reset() {
     m.phase.restore(m.initialPhase, m.stream);
     m.identity.restore(m.initialIdentity, m.stream);
     m.nextId = uint64_t(m.n) + 1;
+    m.past.on = false;
+    m.frameDone = 0;
+    m.frameMoved = true;
     if (m.eventCount.p) CK(cudaMemsetAsync(m.eventCount.p,0,sizeof(uint32_t),m.stream));
     m.links.restore(m.initialLinks, m.stream);
     if (m.wall.p) {
         m.run(kWallIndices, m.n, m.n, m.wallIndices.p, (const uint32_t*)nullptr);
         m.run(kHealWall, uint32_t(m.wall.n * 32), uint32_t(m.wall.n), m.wall.p);
     }
+    if (m.identity.p && !m.numbered) m.number();
     if(m.impulses.p)CK(cudaMemsetAsync(m.impulses.p,0,m.impulses.n*sizeof(double3),m.stream));
     if(m.compaction.p)CK(cudaMemsetAsync(m.compaction.p,0,m.compaction.n*sizeof(float),m.stream));
     if(m.linkMemory.p)CK(cudaMemsetAsync(m.linkMemory.p,0,m.linkMemory.n*sizeof(float2),m.stream));
+    m.heldIndex.upload(m.heldStart.data(), m.heldStart.size());
+    m.grips = m.gripStart;
+    m.gripsMoved = false;
     CK(cudaMemsetAsync(m.broken, 0, sizeof(uint32_t), m.stream));
     CK(cudaMemsetAsync(m.activeCount, 0, sizeof(uint32_t), m.stream));
     // Only these arrays can be read before being populated. The used/known
@@ -2527,10 +2628,23 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     m.reproducible=sp.reproducible;
     if(m.refreshContacts!=sp.refreshContacts){m.refreshContacts=sp.refreshContacts;m.disturb();m.wakeAll=true;}
     m.observing = bool(observer) || m.reproducible || sp.deepContacts || m.models || m.refreshContacts;
-    if (!m.n || substeps <= 0) return;
+    if (substeps <= 0) return;
+    if (const int length = std::max(1, (int)std::lround(1 / (60.0 * sp.dt))); length != m.frameLength) {
+        if (m.frameDone) m.frameDone = std::min((int)std::lround(double(m.frameDone) * length / m.frameLength), length - 1);
+        m.frameLength = length;
+    }
+    if (!m.n) { m.passStill(substeps); return; }
     m.poll();
     ++m.serial;
     if (sp.ball || m.grabbed) m.disturb();
+    std::vector<Pose> gripsTo = m.grips;
+    bool gripsMove = false;
+    for (int k = 0; k < std::min(sp.gripCount, (int)gripsTo.size()); ++k) {
+        gripsMove |= memcmp(&gripsTo[k].center, &sp.grips[k].center, sizeof(Vec3)) || memcmp(&gripsTo[k].rotation, &sp.grips[k].rotation, sizeof(Vec4));
+        gripsTo[k] = sp.grips[k];
+    }
+    const bool holding = gripsMove || m.gripsMoved;   // held grains also have to come to a stop
+    if (gripsMove) { m.disturb(); m.wakeAll = true; }
     P p = m.params(sp);
     auto settings = m.settingsOf(p);
     if (settings != m.lastSettings) {
@@ -2543,6 +2657,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.last.gpuMs = 0.001f;
         m.last.gpuSubsteps = substeps;
         if (observer) for (int i = 1; i <= substeps; ++i) observer(i);
+        m.passStill(substeps);
         return;
     }
     ++m.revision;
@@ -2581,27 +2696,41 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         (p.fx.count || p.fx.events || p.fx.distinctSources) ?
         (drySand ? kContacts<true,true> : kContacts<false,true>) :
         (drySand ? kContacts<true> : kContacts<false>);
+    bool batched = false;                  // more than one tile, so a long gap makes them wait for each other
     for (int k = 0; k < substeps; ) {
         p.ball = from + p.ballMove * (float)(k + 1);
         p.seed = m.substepCount;
         if (m.rebuildNow || m.listAge >= m.listLife) {
-            m.buildLists(p, substeps - k, cacheWall);
+            m.buildLists(p, std::min(substeps - k, m.toFrame()), cacheWall);
             p.fx.ids=m.identity.p;
         }
         if (cacheWall) m.cacheRows();
+        if (holding) m.hold(p, gripsTo, float(k + 1) / substeps);
         m.mark("links");
         m.solveLinks(p);
         m.mark("contacts");
         // Reuse positions and friction history in L2. A batch never crosses
         // a list rebuild, a link pass, a grab update or a frame boundary.
-        const int steps = p.tiled && !p.grabbing && !observer && !m.list.host ?
-            std::min({substeps - k, m.listLife - m.listAge, 6}) : 1;
+        const int left = std::min({substeps - k, m.listLife - m.listAge, m.toFrame()});
+        const bool batch = p.tiled && !p.grabbing && !observer && !m.list.host;
+        // Plain sand does all of it in one launch. The viewer needs the GPU back soon, so there one takes
+        // about 2 ms. Elsewhere Windows still resets a GPU that is busy for 2 s, which leaves slow ones
+        // plenty of time for this many. Where it isn't enough for 3 substeps, tiles are better.
+        const int fit = int((m.slice.on ? 2ull * m.slice.rows((const void*)contacts) : 1ull << 26) / m.n);
+        const bool tasks = batch && contacts == kContacts<true> && !m.flying && !p.ballRadius && !holding && fit >= 3;
+        const int steps = !batch ? 1 : std::min(left, tasks ? fit : 6);
         // Exception indices are appended in warp order, not spatial order.
         // Finish each Jacobi pass across the entire queue before the next.
         const int tile = m.list.host ? int(m.partOf(contacts, Impl::batch)) :
-            steps == 1 ? (int)m.partOf(contacts, m.n) : m.flying ? (int)m.n : (drySand ? 320 : 384) * 1024;
+            steps == 1 ? (int)m.partOf(contacts, m.n) : m.flying ? (int)m.n : m.tileSize(p);
+        // The same with tasks and with tiles, because it decides about the table, and that changes the rounding
+        batched |= steps > 1 && (tasks || tile < (int)m.n);
         const uint32_t* workList = m.flying ? m.active.p : m.activeList();
-        for (int base = 0; base < (int)m.n; base += tile) {
+        const int last = k + steps == substeps || steps == m.toFrame() ? steps - 1 : steps;   // the one that leaves the pressure behind
+        if (tasks) {
+            m.runTasks(p, steps, last, workList);
+            m.slice.launched((const void*)contacts, m.n * steps, m.stream);
+        } else for (int base = 0; base < (int)m.n; base += tile) {
             const int end = std::min(base + tile, (int)m.n);
             for (int t = 0; t < steps; ++t) {
                 const ContactRange range{base, end, t, m.contactSpan.p, cacheWall ? m.cache() : ContactCache{}};
@@ -2615,7 +2744,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
                 if(sp.deepContacts)
                     p.fx.maxProjection=(m.listAge+t+1==m.listLife) ? .20f : kDeepShift/m.listLife;
                 const int i = m.cur ^ (t & 1), o = 1 - i;
-                m.launch(contacts, work, p, range, (int)(k + t + 1 == substeps), workList, m.activeCount.p,
+                m.launch(contacts, work, p, range, (int)(t == last), workList, m.activeCount.p,
                       m.pos[i].p, m.move[i].p, m.spin[i].p, m.list.p, m.used.p, m.hist.p, m.roll.p, m.known.p,
                       m.pos[o].p, m.move[o].p, m.spin[o].p, m.pressure.p);
                 m.slice.launched((const void*)contacts, end - base, m.stream);
@@ -2627,7 +2756,10 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         m.substepCount += steps;
         k += steps;
         if (observer) observer(k);
+        m.pass(steps, p);
     }
+    m.grips = std::move(gripsTo);
+    m.gripsMoved = gripsMove;
     m.mark("stats");
     CK(cudaMemsetAsync(m.statsDev.p, 0, sizeof(StatsG), m.stream));
     const uint32_t blocks = std::min(256u, (m.n + 255) / 256);
@@ -2643,12 +2775,17 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     m.slice.launched(&m.statsDev, m.n, m.stream);
     if(m.reproducible) kOrderedSpeed<<<1,32,0,m.stream>>>(partial,blocks*8,m.statsDev.p);
     CK(cudaMemcpyAsync(&m.statsHost[r], m.statsDev.p, sizeof(StatsG), cudaMemcpyDeviceToHost, m.stream));
+    // Memory is in table order only if this frame has sorted it. New grains wait at the end until then.
+    // With a single tile, or one substep at a time, a long gap costs nothing.
+    if (batched && m.substepCount - m.sortedAt == (uint32_t)substeps)
+        CK(cudaMemcpyAsync(&m.statsHost[r].span, m.contactSpan.p, sizeof(uint32_t), cudaMemcpyDeviceToHost, m.stream));
     CK(cudaEventRecord(m.evEnd[r], m.stream));
     m.mark(nullptr);
     m.ringSub[r] = substeps;
     m.ringMs[r] = m.slice.on && m.slice.paused ? float(1000 * (m.slice.spent + Slice::now() - m.slice.entered)) : 0.0f;
     m.ringSerial[r] = m.serial;
     m.ringBusy[r] = true;
+    if (m.afterStep && !m.past.on) m.afterStep();
 }
 
 std::vector<Sim::Stage> Sim::profileStep(const SimParams& p, int substeps) {
@@ -2677,7 +2814,7 @@ void Sim::finish() {
     CK(cudaStreamSynchronize(d->stream));
     d->poll();
 }
-uint32_t Sim::count() const { return d->n; }
+uint32_t Sim::count() const { return d->past.on ? d->past.n : d->n; }
 uint32_t Sim::room() const { return d->cap - d->n; }
 void Sim::add(const std::vector<Vec4>& pos, const std::vector<Vec4>& vel, const std::vector<uint32_t>& phase,
               uint32_t source) {
@@ -2750,15 +2887,14 @@ void Sim::grabEnd() {
     d->disturb();
 }
 
-void Sim::detachBuffers() {
-    for (int i = 0; i < 4; ++i) {
-        if (d->extPtr[i]) CK(cudaFree(d->extPtr[i]));
-        if (d->extMem[i]) CK(cudaDestroyExternalMemory(d->extMem[i]));
-        d->extPtr[i] = nullptr;
-        d->extMem[i] = nullptr;
-        d->rendered[i] = 0;
-    }
+void Sim::detachBuffer(int i) {
+    if (d->extPtr[i]) CK(cudaFree(d->extPtr[i]));
+    if (d->extMem[i]) CK(cudaDestroyExternalMemory(d->extMem[i]));
+    d->extPtr[i] = nullptr;
+    d->extMem[i] = nullptr;
+    d->rendered[i] = 0;
 }
+void* Sim::sharedBuffer(int slot) const { return d->extPtr[slot]; }
 void Sim::importBuffer(int slot, void* handle, uint64_t bytes) {
     cudaExternalMemoryHandleDesc h{};
     h.type = cudaExternalMemoryHandleTypeOpaqueWin32;
@@ -2776,12 +2912,14 @@ void Sim::importSemaphore(void* handle) {
     h.handle.win32.handle = handle;
     CK(cudaImportExternalSemaphore(&d->extSem, &h));
 }
-uint64_t Sim::writeRender(int buffer, const SimParams& sp, ColorMode mode) {
+uint64_t Sim::revision() const { return d->past.on ? d->past.revision : d->revision; }
+uint64_t Sim::revision(const SimParams& sp, ColorMode mode, uint32_t hidden) {
     Impl& m = *d;
-    m.slice.settle(m.stream);
+    if (!m.past.on) m.slice.settle(m.stream);
     // Editing the view or colors while paused must still update the picture.
-    bool changed = mode != m.lastMode;
+    bool changed = mode != m.lastMode || hidden != m.lastHidden;
     m.lastMode = mode;
+    m.lastHidden = hidden;
     if (mode == ColorMode::Material) {
         for (int i = 0; i < kMaxMaterials; ++i) {
             const auto& rgb = sp.mat[i].color;
@@ -2795,11 +2933,47 @@ uint64_t Sim::writeRender(int buffer, const SimParams& sp, ColorMode mode) {
         m.renderDt = sp.dt;
         m.renderGravity = sp.gravity;
     }
-    if (changed) ++m.revision;
-    if (m.rendered[buffer] == m.revision) return m.revision;
-    m.run(kRender, m.n, m.params(sp), (int)mode, m.pos[m.cur].p, m.move[m.cur].p, m.phase.p, m.pressure.p, m.extPtr[buffer]);
-    m.rendered[buffer] = m.revision;
-    return m.revision;
+    if (changed) {
+        ++m.revision;
+        if (m.past.on) m.past.revision = m.revision;
+    }
+    return revision();
+}
+uint64_t Sim::writeRender(int buffer, const SimParams& sp, ColorMode mode, uint32_t hidden) {
+    Impl& m = *d;
+    const uint64_t now = revision(sp, mode, hidden);
+    if (m.rendered[buffer] == now) return now;
+    m.render(sp, mode, false, hidden, m.extPtr[buffer]);
+    return m.rendered[buffer] = now;
+}
+void Sim::writeColors(void* to, const SimParams& sp, ColorMode mode, uint32_t hidden) {
+    if (!d->past.on) d->slice.settle(d->stream);
+    d->render(sp, mode, true, hidden, (float4*)to);
+}
+GrainView Sim::grains() {
+    if (d->past.on) return {(const Vec4*)d->past.pos.p, d->past.n, d->rMax, d->past.phase.p};
+    d->slice.settle(d->stream);
+    return {(const Vec4*)d->pos[d->cur].p, d->n, d->rMax, d->phase.p};
+}
+WallView Sim::walls(const SimParams& p) {
+    if (!d->past.on) d->slice.settle(d->stream);
+    return {d->ground, d->boxMin.y, p.ballTo, p.ball ? p.ballRadius : 0, d->grids.p, (uint32_t)d->grids.n, d->substepCount};
+}
+LinkView Sim::links() {
+    if (d->past.on) return d->pastLinks();
+    d->slice.settle(d->stream);
+    LinkView v{(const Link*)d->links.p, d->wall.p ? 0 : d->nLinks, (const uint32_t*)d->identity.p};
+    v.wall = d->wall.p;
+    v.blocks = (uint32_t)d->wall.n;
+    v.places = d->wallIndices.p;
+    return v;
+}
+void Sim::afterStep(std::function<void()> work) { d->afterStep = std::move(work); }
+CUstream_st* Sim::stream() const { return d->stream; }
+void Sim::launched(const void* kernel, uint32_t rows) { d->slice.launched(kernel, rows, d->stream); }
+double Sim::busyTime() const {
+    const Slice& s = d->slice;
+    return s.on ? s.spent + Slice::now() - s.entered : Slice::now();
 }
 void Sim::signal(uint64_t value) {
     cudaExternalSemaphoreSignalParams s{};
@@ -2910,39 +3084,68 @@ void Sim::readContacts(std::vector<ContactState>& out) {
 void Sim::trackRenderPoints() {
     auto& m=*d;
     if (m.identity.p) return;
-    // Only used on an independent simulation made for animation export.
     finish();
     m.identity.alloc(m.cap);
-    m.identityOut.alloc(m.cap);
-    if (m.n) m.run(kIdentity,m.n,m.n,1u,0u,m.identity.p);
-    m.nextId=uint64_t(m.n)+1;
+    try { m.identityOut.alloc(m.cap); }
+    catch (...) { m.identity.release(); throw; }
+    m.number();
 }
 
-void Sim::readRenderPoints(std::vector<RenderPoint>& out) {
+void Sim::readRenderPoints(std::vector<RenderPoint>& out, std::vector<Vec3>* speed) {
     finish();
     auto& m=*d;
     // A full export must not require another frame-sized device allocation.
     constexpr uint32_t tile=65536;
-    out.assign(m.n,RenderPoint{});
-    std::vector<float4> pos(std::min(m.n,tile));
-    std::vector<uint2> ids(m.identity.p ? pos.size() : 0);
+    const uint32_t count=this->count();
+    const float4* from=m.past.on ? m.past.pos.p : m.pos[m.cur].p;
+    const uint2* numbers=m.past.on ? nullptr : m.identity.p;
+    if (speed && m.past.on) throw std::runtime_error("Past frames can't be animated.");
+    out.assign(count,RenderPoint{});
+    if (speed) speed->resize(count);
+    std::vector<float4> pos(std::min(count,tile));
+    std::vector<uint64_t> move(speed ? pos.size() : 0);
+    std::vector<uint2> ids(numbers ? pos.size() : 0);
     P p{};
     p.rRef=m.rMax;
-    for (uint32_t base=0;base<m.n;base+=tile) {
-        uint32_t n=std::min(tile,m.n-base);
-        CK(cudaMemcpy(pos.data(),m.pos[m.cur].p+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
-        if (m.identity.p) CK(cudaMemcpy(ids.data(),m.identity.p+base,n*sizeof(uint2),cudaMemcpyDeviceToHost));
+    p.gdt2=m.lastGdt2;
+    for (uint32_t base=0;base<count;base+=tile) {
+        uint32_t n=std::min(tile,count-base);
+        CK(cudaMemcpy(pos.data(),from+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
+        if (speed) CK(cudaMemcpy(move.data(),m.move[m.cur].p+base,n*sizeof(uint64_t),cudaMemcpyDeviceToHost));
+        if (numbers) CK(cudaMemcpy(ids.data(),numbers+base,n*sizeof(uint2),cudaMemcpyDeviceToHost));
         for (uint32_t i=0;i<n;++i) {
-            const auto j=m.identity.p ? ids[i].x-1 : base+i;
+            const auto j=numbers ? ids[i].x-1 : base+i;
             const auto& a=pos[i];
             uint32_t info;
             memcpy(&info,&a.w,sizeof info);
-            if (j>=m.n || out[j].radius || !(info&255) || !std::isfinite(a.x) ||
+            if (j>=count || out[j].radius || !(info&255) || !std::isfinite(a.x) ||
                 !std::isfinite(a.y) || !std::isfinite(a.z))
                 throw std::runtime_error("Invalid particle data. Reset the simulation and try again.");
             out[j]={{a.x,a.y,a.z},radiusOf(p,info),materialOf(info)};
+            if (speed) {
+                const float3 v=motionOf(p,info,unpackMove(move[i],moveUnit(m.rMax)))*(1.0f/m.lastDt);
+                (*speed)[j]={v.x,v.y,v.z};
+            }
         }
     }
+}
+
+std::vector<uint32_t> Sim::countMaterials() {
+    finish();
+    const GrainView grains=this->grains();
+    std::vector<uint32_t> counts(kMaxMaterials);
+    constexpr uint32_t tile=1u<<20;
+    std::vector<float4> pos(std::min(grains.count,tile));
+    for (uint32_t base=0;base<grains.count;base+=tile) {
+        const uint32_t n=std::min(tile,grains.count-base);
+        CK(cudaMemcpy(pos.data(),(const float4*)grains.pos+base,n*sizeof(float4),cudaMemcpyDeviceToHost));
+        for (uint32_t i=0;i<n;++i) {
+            uint32_t info;
+            memcpy(&info,&pos[i].w,sizeof info);
+            ++counts[materialOf(info)];
+        }
+    }
+    return counts;
 }
 
 void Sim::snapshot(std::vector<ParticleSample>& out, bool byId) {
@@ -2975,6 +3178,17 @@ void Sim::stageSnapshot(ParticleSample* host,uint32_t capacity,bool byId,
     else CK(cudaStreamSynchronize(m.stream));
 }
 
+void Sim::stageBroken(uint32_t* host) {
+    Impl& m = *d;
+    m.slice.settle(m.stream);
+    if (m.wall.p) fatal("Wall bonds don't report which of them are broken");
+    const uint32_t words = (m.nLinks + 31) / 32;
+    if (!words) return;
+    if (m.brokenBits.n < words) m.brokenBits.alloc(words);
+    m.run(kBroken, words, m.nLinks, m.links.p, m.brokenBits.p);
+    CK(cudaMemcpyAsync(host, m.brokenBits.p, words * sizeof(uint32_t), cudaMemcpyDeviceToHost, m.stream));
+}
+
 void Sim::readState(std::vector<Vec4>& pos, std::vector<Vec4>& vel) {
     finish();
     Impl& m = *d;
@@ -2997,6 +3211,7 @@ void Sim::readState(std::vector<Vec4>& pos, std::vector<Vec4>& vel) {
 }
 
 #include "checkpoint.cuh"
+#include "past.cuh"
 
 void Sim::readSpin(std::vector<Vec3>& out) {
     finish();

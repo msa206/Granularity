@@ -1,5 +1,5 @@
 // GPL-3.0-only. See LICENSING.md for the section 7 runtime linking permission.
-// Window, camera, mouse and the settings panel.
+// Window, camera, mouse and the panels around the 3D view.
 #include "catalog.h"
 #include "fatal.h"
 #include "cancel.h"
@@ -8,7 +8,11 @@
 #include "renderer.h"
 #include "project.h"
 #include "export_blender.h"
+#include "export_skins.h"
 #include "scene.h"
+#include "split.h"
+#include "surface.h"
+#include "timeline.h"
 #include "ui.h"
 #include "viewer.h"
 
@@ -21,6 +25,7 @@
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +38,7 @@
 #include <memory>
 #include <numbers>
 #include <random>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -70,8 +76,7 @@ static int parseGrains(const char* text) {
     else if (*end == 'm' || *end == 'M') { n *= 1e6; ++end; }
     return *end || n < 1 ? 0 : (int)std::clamp(n + 0.5, (double)kMinGrains, 2e9);
 }
-// Ctrl+click lets people type into a slider; keep typed values inside its range too.
-constexpr ImGuiSliderFlags kClamped = ImGuiSliderFlags_AlwaysClamp, kLogClamped = kClamped | ImGuiSliderFlags_Logarithmic;
+constexpr ImGuiSliderFlags kLog = ImGuiSliderFlags_Logarithmic;
 
 // Graphics memory that no app is using. CUDA on Windows leaves out what other apps take. If a scene
 // needs more than this, Windows keeps moving memory out of the GPU and back, which freezes playback.
@@ -92,6 +97,13 @@ static uint64_t unusedGpuMemory() {
     return known ? memory.free : UINT64_MAX / 2;
 }
 
+// What the Properties panel shows
+struct Selection {
+    enum Kind { Scene, Material, Object, World, View } kind = Scene;
+    int index = 0;                         // of the material or object
+    bool operator==(const Selection&) const = default;
+};
+
 struct App : ProjectSettings {
     bool holding = false;                  // ball or pour active
     float holdHeight = 0;                  // plane the held tool slides on
@@ -111,6 +123,19 @@ struct App : ProjectSettings {
     uint32_t initialMask = 0;
     Scene scene;
     Sim sim;
+    Timeline timeline{sim};
+    std::string noFrames;                  // why it keeps none
+    bool keepFrames = true;                // off only to measure what it costs
+    double simulated = 0;                  // frames since the start, for when it doesn't
+    struct Player {
+        bool live = true;                  // on screen is the newest state, and playing simulates on from it
+        double frame = 0;                  // or this one from the past
+        int held = -1;                     // the hold that playback is at or was at last
+        double holdLeft = 0;               // seconds
+        bool baking = false, ended = false;   // ended: it played to the end of the shot by itself
+    } player;
+    int bakedFrom = 0;                     // the oldest frame when the bake started
+    Timeline::Frame past;                  // the one on screen
     bool paused = false, vsync = true, stepOnce = false;
     PlaybackClock clock;
     float physicsMs = 0;
@@ -119,8 +144,10 @@ struct App : ProjectSettings {
     View drawn;                            // the camera of the last frame
     int refreshRate = 60, refreshAge = 0;
     uint64_t tick = 0;
-    struct Picture { uint64_t revision = 0, tick = 0; uint32_t count = 0; int buffer = 0; };
-    Picture picture, staged;               // the grains on screen, and those for the next frame
+    struct Picture { uint64_t revision = 0, tick = 0; uint32_t count = 0; int buffer = 0; uint32_t skinVertices = 0, skinIndices = 0; int split = 1; bool fine = false; };
+    Picture picture, staged;               // the grains on screen, and those for a later frame
+    bool stepped = false;                  // since the last picture was staged
+    int shownFor = 0;                      // frames that show the same picture
     uint32_t shownStart = 0;
     struct { Vec3 eye, fwd, ray; } aim{};  // under the mouse
     bool clicked = false, letGo = false, newHold = false;
@@ -128,12 +155,119 @@ struct App : ProjectSettings {
     float rMax = 0.01f;                    // of the loaded scene
     uint32_t linkMask = 0;   // materials present, materials with links
 
+    Surface skin;
+    uint64_t skinRevision = 0;             // of the grains it goes around
+    float skinMs = 0;                      // to make it
+    bool skinFits = true;                  // in graphics memory
+
+    Split fine;                            // grains in place of the simulated ones
+    uint64_t fineRevision = 0;            // of those they were made from
+    float fineMs = 0;
+    int fineSplit = 0;                    // the number that this was measured for:
+    uint32_t fineMost = 0;                // that fit in graphics memory. 0 = not enough to split anything
+
     ParticleRun run;
     std::filesystem::path projectPath;
     std::string projectStatus;
     double statusUntil=0;
-    bool userInteraction=false, fileControlActive=false, openExport=false;
+    bool userInteraction=false;            // something to save since the project was opened, saved or started
+    bool openExport=false;
     std::vector<std::filesystem::path> dropped;
+
+    Area area;                             // the 3D view, between the panels. Empty without them
+    Selection sel;
+    bool showScene=true, showProperties=true, showTimeline=true, showPerformance=false, resetLayout=false;
+    float layoutScale=0;                   // display scale that the panels have their sizes for
+    std::string alert;                     // what went wrong, for a dialog
+    std::set<std::string> dismissed;       // warnings that were clicked away
+    double smoothAt=0;                     // when playback last kept up with real time
+
+    App() {
+        skin.use(sim.stream());
+        skin.launched = [this](const void* kernel, uint32_t rows) { sim.launched(kernel, rows); };
+        fine.use(sim.stream());
+        fine.launched = skin.launched;
+        sim.afterStep([this] {
+            const uint32_t slots = wrapped();
+            if (slots) wrap(slots);
+            if (splits(slots) && fineSplit == split) splitGrains(slots);
+        });
+    }
+    ~App() { sim.finish(); }
+
+    // Material slots that can have a surface around them
+    uint32_t wrappable() const {
+        uint32_t slots = 0;
+        for (int i = 0; i < scene.matCount; ++i) if (scene.mat[i].look != Look::None) slots |= 1u << i;
+        return editing ? 0 : slots & usedMask;
+    }
+    // And those that show it instead of their grains. The other colors tell something about each grain.
+    uint32_t wrapped() const { return surfaces && skinFits && color == ColorMode::Material ? wrappable() : 0; }
+    void wrap(uint32_t slots) {
+        cudaStreamSynchronize(sim.stream());   // measure only this
+        const double start = sim.busyTime();
+        try {
+            skin.clear();
+            const SceneSkins skins = skinsOf(scene, shownParams(), slots);
+            for (const FluidSkin& around : skins.fluids) skin.add(sim.grains(), around);
+            if (!skins.solids.empty()) skin.add(sim.grains(), sim.links(), skins.solids);
+            cudaStreamSynchronize(sim.stream());
+            skinRevision = sim.revision();
+        } catch (const std::runtime_error&) {  // out of graphics memory
+            skin.release();
+            skinFits = false;
+        }
+        skinMs = float(1000 * (sim.busyTime() - start));
+    }
+
+    // Whether small grains take the place of the ones that aren't in a surface
+    bool splits(uint32_t slots) const { return split > 1 && !editing && usedMask & ~slots && (fineMost || fineSplit != split); }
+    bool splitGrains(uint32_t slots) {
+        cudaStreamSynchronize(sim.stream());
+        const double start = sim.busyTime();
+        fineRevision = 0;
+        try {
+            fine.make(sim, shownParams(), color, slots, split, fineMost);
+            cudaStreamSynchronize(sim.stream());
+            fineRevision = sim.revision();
+        } catch (const std::runtime_error&) { fine.release(); }   // out of graphics memory
+        fineMs = float(1000 * (sim.busyTime() - start));
+        return fineRevision;
+    }
+    // Puts them in a buffer for drawing. False if there aren't any
+    bool splitFor(int buffer, uint32_t slots) {
+        if (!splits(slots)) return false;
+        if (std::exchange(fineSplit, split) != split) {
+            fineMost = roomToSplit();
+            fine.startOver();
+            fineRevision = 0;
+        }
+        const uint64_t revision = sim.revision(shownParams(), color, slots);
+        while (fineMost) {
+            if ((fineRevision == revision || splitGrains(slots)) && renderer->reserve(sim, Renderer::kSplitSlot + buffer, sizeof(SplitGrain) * uint64_t(fine.count())))
+                break;
+            fineRevision = 0;             // try again with fewer
+            fine.release();
+            fineMost = fineMost / 2 > sim.count() ? fineMost / 2 : 0;
+        }
+        if (!fineMost || !fine.count()) return false;
+        fine.write(sim.sharedBuffer(Renderer::kSplitSlot + buffer));
+        return true;
+    }
+    void joinGrains() {                    // gives their memory back
+        fine.release();
+        renderer->release(sim, Renderer::kSplitSlot);
+        fineSplit = 0;
+        fineRevision = 0;
+    }
+    uint32_t roomToSplit() {
+        uint64_t scene, host;
+        sim.memoryUsage(scene, host);
+        const uint64_t rest = scene + renderer->sharedBytes(0) + renderer->sharedBytes(Renderer::kSkinSlot) + skin.memory() + Split::bytes(sim.count(), 0)
+                            + (timeline.on() ? Timeline::shownBytes(sim.count() + sim.room()) : 0), gpu = budget().gpu;
+        const uint64_t most = gpu > rest ? (gpu - rest) / Split::bytes(0, 1) : 0;
+        return most > sim.count() ? uint32_t(std::min<uint64_t>(most, Split::kLimit)) : 0;
+    }
 
     ViewerBudget budget() {
         size_t free, total;
@@ -143,23 +277,26 @@ struct App : ProjectSettings {
         uint64_t oldGpu, oldHost;
         sim.memoryUsage(oldGpu, oldHost);
         auto reserve = [](uint64_t bytes, uint64_t margin) { return bytes > margin ? bytes - margin : 0; };
-        const uint64_t ours = oldGpu + 32ull * renderCapacity;
+        uint64_t ours = oldGpu + skin.memory() + fine.memory();
+        for (int slot : {0, Renderer::kSkinSlot, Renderer::kSplitSlot}) ours += renderer->sharedBytes(slot);
         const uint64_t gpu = reserve(std::min<uint64_t>(total, free + ours), std::max<uint64_t>(512ull << 20, total / 12));
         return {
             std::min(gpu, reserve(unusedGpuMemory() + ours, 768ull << 20)),
             reserve(std::min(ram.ullAvailPhys, ram.ullAvailPageFile), std::max<uint64_t>(2ull << 30, ram.ullTotalPhys / 6)),
-            oldHost, renderer->grainLimit(), canMap};
+            oldHost + timeline.memory(), renderer->grainLimit(), canMap};
     }
 
     ViewerPlan plan(int requested) { return planScene(preset, requested, budget()); }
 
     void editParticles() {
+        endTimeline();
+        if (params.grabbing) sim.grabEnd();
         if (!custom) {
             cam = {};
             cam.target = {0, .83f, 0};
             cam.dist = 4.5f;
+            if (loadedPreset != Preset::Count) params = {};   // the world of a built-in scene stays there
         }
-        if (params.grabbing) sim.grabEnd();
         params.grabbing = params.ball = holding = false;
         pendingGrains = 0;
         warning.clear();
@@ -172,7 +309,7 @@ struct App : ProjectSettings {
     void setProjectName(const std::filesystem::path& path) {
         projectPath=path;
         auto name=path.filename().u8string();
-        title=std::string(name.begin(),name.end())+" - Granularity " GRANULARITY_VERSION;
+        title=std::string(name.begin(),name.end())+(name.empty() ? "" : " - ")+"Granularity " GRANULARITY_VERSION;
         if (window) glfwSetWindowTitle(window,title.c_str());
     }
 
@@ -207,10 +344,12 @@ struct App : ProjectSettings {
     }
 
     BlenderExport blender;
-    bool blendReady=false;
+    bool blendReady=false, blendSurfaces=false;
+    uint32_t blendGrains=0;                // outside of surfaces, or the small ones in their place
     std::string blendMessage;
 
     std::filesystem::path chooseBlenderFile(bool destination) {
+        if (!window) return {};
         wchar_t path[32768]{};
         OPENFILENAMEW dialog{sizeof(OPENFILENAMEW)};
         dialog.hwndOwner=glfwGetWin32Window(window);
@@ -231,6 +370,8 @@ struct App : ProjectSettings {
     }
 
     bool exportScene() {
+        if (blender.mode!=BlenderExport::Still) goLive();   // past frames can't be simulated on
+        shareSettings();
         auto settings=static_cast<const ProjectSettings&>(*this);
         settings.grains=custom ? 250000 : loadedGrains;
         if (!custom) settings.editor={};
@@ -243,74 +384,90 @@ struct App : ProjectSettings {
             if (!frame) return {"Preparing particles"};
             return {"Exporting frame "+std::to_string(frame)+" of "+std::to_string(frames),float(frame-1)/frames};
         };
-        return runJob(status,[&] { blender.write(sim,std::move(settings),run,scene,camera,mapped); },&cancelJob);
+        return runJob(status,[&] { blender.write(sim,std::move(settings),run,scene,camera,mapped,fine.radius()); },&cancelJob);
     }
 
-    void exportPanel() {
-        if (std::exchange(openExport, false) && window) {
+    void exportDialog() {
+        if (std::exchange(openExport, false)) {
             paused=true;
-            stepOnce=false;
+            stepOnce=player.baking=false;
             blendReady=false;
             blendMessage.clear();
             if (blender.executable.empty()) blender.executable=BlenderExport::findBlender();
             if (!sim.count()) blender.mode=BlenderExport::FromStart;
+            const auto counts=sim.countMaterials();
+            const uint32_t wrapped=surfaces ? SkinExport::covered(scene) : 0;
+            blendGrains=0;
+            blendSurfaces=false;
+            for (uint32_t i=0;i<counts.size();++i) {
+                if (wrapped>>i&1) blendSurfaces|=counts[i]>0;
+                else blendGrains+=counts[i];
+            }
+            if (picture.fine) blendGrains=picture.count;
             ImGui::OpenPopup("Export to Blender");
         }
-        if (!ImGui::BeginPopupModal("Export to Blender",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) return;
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+ui::px(420));
+        bool open=true;
+        if (!beginDialog("Export to Blender",&open)) return;
+        const float width=ui::px(430);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+width);
+        ImGui::Dummy({width,0});
         if (!blendReady) {
-            ui::row("Export");
-            ImGui::SetNextItemWidth(ui::px(280));
-            ImGui::Combo("##export",&blender.mode,"Current frame\0Animation from beginning\0Animation from here\0");
-            if (blender.mode!=BlenderExport::Still) {
-                ui::row("Frames");
-                ImGui::SetNextItemWidth(ui::px(130));
-                ImGui::InputInt("##frames",&blender.frames,1,24);
-                blender.frames=std::clamp(blender.frames,2,10000);
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(ui::px(110));
-                ImGui::InputInt("FPS",&blender.fps);
-                blender.fps=std::clamp(blender.fps,1,120);
-                ImGui::Text("%.2f seconds at %d fps",double(blender.frames)/blender.fps,blender.fps);
+            const bool animation=blender.mode!=BlenderExport::Still;
+            const auto grains=withCommas(blendGrains)+(split>1 ? " small grains" : " grains");
+            if (ui::beginRows("export")) {
+                ui::rowChoice("Export",&blender.mode,"Current frame\0Animation from beginning\0Animation from here\0");
+                if (animation) {
+                    ui::row("Frames");
+                    ImGui::InputInt("##frames",&blender.frames,1,24);
+                    blender.frames=std::clamp(blender.frames,2,10000);
+                    ui::row("Frames per second");
+                    ImGui::InputInt("##fps",&blender.fps);
+                    blender.fps=std::clamp(blender.fps,1,120);
+                    char text[64];
+                    snprintf(text,sizeof text,"%.2f seconds",double(blender.frames)/blender.fps);
+                    ui::rowText("Length",text);
+                    if (blendGrains) {
+                        // Small grains have a speed and size in every frame. Their number changes
+                        const double size=(split>1 ? 25.6 : 12.)*blendGrains*blender.frames/1e6;
+                        snprintf(text,sizeof text,"%.1f MB%s",size,blendSurfaces ? " plus the surfaces" : "");
+                        ui::rowText("Motion file",text,split>1 ? "For the small grains that are there now. The file gets smaller with Upres off."
+                                                               : "For the grains that are there now.");
+                    }
+                }
+                ui::row("Blender");
+                const auto folder=blender.executable.parent_path().filename().u8string();
+                if (ImGui::Button(blender.executable.empty() ? "Choose Blender 4.5 or newer..." :
+                                  (std::string(folder.begin(),folder.end())+"##blender").c_str(),{-FLT_MIN,0})) {
+                    try {
+                        auto path=chooseBlenderFile(false);
+                        if (!path.empty()) blender.executable=path;
+                    } catch (const std::exception& e) { blendMessage=e.what(); }
+                }
+                ui::tip("Choose another blender.exe");
+                ui::endRows();
+            }
+            ImGui::Dummy({0,ui::px(2)});
+            ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            if (animation) {
                 ImGui::TextWrapped("%s",blender.mode==BlenderExport::FromStart ?
                     "Reruns the original setup with your current settings. Mouse gestures are not recorded." :
-                    "Starts with the particles you see now and simulates forward.");
-                if (sim.count()) {
-                    double size=12.*sim.count()*blender.frames/1e6;
-                    ImGui::Text("Motion file at current count: %.1f MB",size);
-                }
-                ImGui::TextWrapped("Keep the .blend and .pc2 files together. You can cancel at any time.");
-            } else {
-                ImGui::TextWrapped("One .blend file with %s particles, a camera, lights and editable materials.",
-                                   withCommas(sim.count()).c_str());
-            }
-            ImGui::Separator();
-            if (blender.executable.empty()) ImGui::TextWrapped("Choose Blender 4.5 or newer.");
-            else {
-                auto folder=blender.executable.parent_path().filename().u8string();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(std::string(folder.begin(),folder.end()).c_str());
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Choose Blender...")) {
-                try {
-                    auto path=chooseBlenderFile(false);
-                    if (!path.empty()) blender.executable=path;
-                } catch (const std::exception& e) { blendMessage=e.what(); }
-            }
+                    player.live ? "Starts from what you see now and simulates forward." : "Starts from the newest frame and simulates forward.");
+                ImGui::TextWrapped("Keep the %s files together. You can cancel at any time.", split>1 ? ".blend and .usdc" :
+                                   !blendSurfaces ? ".blend and .pc2" : blendGrains ? ".blend, .pc2 and .usdc" : ".blend and .usdc");
+            } else ImGui::TextWrapped("One .blend file with %s, a camera, lights and editable materials.",
+                                      !blendSurfaces ? grains.c_str() : blendGrains ? (grains+", the surfaces").c_str() : "the surfaces");
+            ImGui::PopStyleColor();
         } else {
             auto name=blender.destination.filename().u8string();
             ImGui::TextWrapped("Saved %s",std::string(name.begin(),name.end()).c_str());
             if (blender.mode!=BlenderExport::Still)
-                ImGui::TextWrapped("Keep the .pc2 motion file beside the .blend. Press Space in Blender to play.");
+                ImGui::TextWrapped("Keep the files with the same name beside the .blend. Press Space in Blender to play.");
             ImGui::TextWrapped("Press F12 in Blender to render a frame.");
         }
         if (!blendMessage.empty()) ui::note(ui::kWarn,blendMessage.c_str());
-        ImGui::Separator();
-        if (ImGui::Button(blendReady?"Close":"Cancel",{ui::px(120),0})) ImGui::CloseCurrentPopup();
-        ImGui::SameLine();
+        ImGui::Dummy({0,ui::px(4)});
         ImGui::BeginDisabled(blender.executable.empty());
-        if (ui::primary(blendReady?"Open in Blender":"Export...",ui::px(292))) {
+        if (ui::primary(blendReady?"Open in Blender":"Choose file and export...")) {
             try {
                 if (blendReady) {
                     blender.openResult();
@@ -329,8 +486,52 @@ struct App : ProjectSettings {
             } catch (const std::exception& e) { blendMessage=e.what(); }
         }
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(blendReady?"Close":"Cancel",{ui::px(96),0}) || escape()) ImGui::CloseCurrentPopup();
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
+    }
+
+    // In the middle of the window. Call ImGui::EndPopup() if it's open
+    static bool beginDialog(const char* name,bool* open=nullptr) {
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetWorkCenter(),ImGuiCond_Always,{.5f,.5f});
+        return ImGui::BeginPopupModal(name,open,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove);
+    }
+    // Closes a dialog, but not while it leaves a text box or a list inside of it
+    static bool escape() { return ImGui::IsWindowFocused() && !ImGui::GetCurrentContext()->ActiveIdPreviousFrame && ImGui::IsKeyPressed(ImGuiKey_Escape,false); }
+
+    void dialogs() {
+        const ImVec2 button(ui::px(96),0);
+        if (asked.open && !ImGui::IsPopupOpen("Unsaved changes")) ImGui::OpenPopup("Unsaved changes");
+        if (beginDialog("Unsaved changes")) {
+            ImGui::TextUnformatted(asked.action==FileAction::Open ? "Save the current simulation before opening another project?"
+                                                                  : "Save the current simulation before starting a new project?");
+            ImGui::Dummy({ui::px(330),ui::px(8)});
+            const bool save=ui::primary("Save",button.x);
+            ImGui::SameLine();
+            const bool skip=ImGui::Button("Don't save",button);
+            ImGui::SameLine();
+            const bool cancel=ImGui::Button("Cancel",button) || escape();
+            if (save || skip || cancel) {
+                asked.open=false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+            if (skip || (save && projectAction(FileAction::Save))) projectAction(asked.action,asked.path,false);
+        }
+        if (!alert.empty() && !ImGui::IsPopupOpen("Granularity##alert")) ImGui::OpenPopup("Granularity##alert");
+        if (beginDialog("Granularity##alert")) {
+            ImGui::PushTextWrapPos(ui::px(460));
+            ImGui::TextUnformatted(alert.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::Dummy({ui::px(330),ui::px(8)});
+            if (ui::primary("OK",button.x) || escape() || ImGui::IsKeyPressed(ImGuiKey_Enter,false)) {
+                alert.clear();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        exportDialog();
     }
 
     bool saveProject(const std::filesystem::path& path) {
@@ -349,6 +550,7 @@ struct App : ProjectSettings {
         },&cancelJob);
         if (!saving) return false;
         setProjectName(path);
+        userInteraction=false;
         projectStatus="Saved";
         return true;
     }
@@ -373,7 +575,7 @@ struct App : ProjectSettings {
             preset=saved.preset;
             grains=saved.grains;
             fasterSand=saved.fasterSand;
-            restart(false,false);
+            restart(false,false,saved.wholeLayers);
             if (!warning.empty()) throw std::runtime_error(warning);
             renderer->setColliders({});
             run={};
@@ -401,10 +603,33 @@ struct App : ProjectSettings {
             }
         }
         setProjectName(path);
+        sel=editing && !editor.setup.objects.empty() ? Selection{Selection::Object,editor.selected} : Selection{};
+        userInteraction=false;
         projectStatus=editing ? "Setup opened" : "Opened paused";
     }
 
+    // Back to the scene and settings the app starts with
+    void newProject() {
+        ProjectSettings fresh;
+        const auto allocation=planScene(fresh.preset,fresh.grains,budget());
+        if (allocation.problem) throw std::runtime_error(allocation.problem);
+        if (params.grabbing) sim.grabEnd();
+        fresh.wholeLayers=wholeLayers;     // describes the loaded scene until restart() replaces it
+        static_cast<ProjectSettings&>(*this)=std::move(fresh);
+        renderer->setColliders({});
+        run={};
+        paused=stepOnce=false;
+        setProjectName({});
+        restart(false,false);
+        substeps=scene.substeps;
+        if (!warning.empty()) throw std::runtime_error(warning);
+        sel={};
+        userInteraction=false;
+        projectStatus="New project";
+    }
+
     std::filesystem::path chooseProject(bool save) {
+        if (!window) return {};
         wchar_t path[32768]{};
         OPENFILENAMEW dialog{sizeof(OPENFILENAMEW)};
         dialog.hwndOwner=glfwGetWin32Window(window);
@@ -426,44 +651,46 @@ struct App : ProjectSettings {
         return result;
     }
 
-    enum class FileAction { Open, Save, SaveAs };
-    void projectAction(FileAction action,std::filesystem::path path={}) {
-        if (!window) return;
+    enum class FileAction { New, Open, Save, SaveAs };
+    struct { FileAction action; std::filesystem::path path; bool open=false; } asked;   // waits for an answer about unsaved changes
+    // False if it was cancelled, failed or has to wait for that answer
+    bool projectAction(FileAction action,std::filesystem::path path={},bool ask=true) {
         try {
-            if (action==FileAction::Open) {
-                if (path.empty()) path=chooseProject(false);
-                if (path.empty()) return;
-                if (custom || !projectPath.empty() || !editor.setup.objects.empty() || userInteraction) {
-                    int answer=MessageBoxW(glfwGetWin32Window(window),
-                        L"Save the current simulation before opening another project?",
-                        L"Granularity",MB_ICONQUESTION|MB_YESNOCANCEL);
-                    if (answer!=IDYES && answer!=IDNO) return;
-                    if (answer==IDYES) {
-                        auto current=projectPath.empty() ? chooseProject(true) : projectPath;
-                        if (current.empty() || !saveProject(current)) return;
-                    }
-                }
-                openProject(path);
+            if (action==FileAction::New || action==FileAction::Open) {
+                const bool open=action==FileAction::Open;
+                if (open && path.empty()) path=chooseProject(false);
+                if (open && path.empty()) return false;
+                if (ask && userInteraction) { asked={action,path,true}; return false; }
+                if (open) openProject(path); else newProject();
             } else {
                 auto current=action==FileAction::Save ? projectPath : std::filesystem::path();
                 if (current.empty()) current=chooseProject(true);
-                if (current.empty() || !saveProject(current)) return;
+                if (current.empty() || !saveProject(current)) return false;
             }
-            warning.clear();
             statusUntil=ImGui::GetTime()+3;
         } catch (const std::exception& e) {
-            warning=dynamic_cast<const std::bad_alloc*>(&e) ?
+            alert=dynamic_cast<const std::bad_alloc*>(&e) ?
                 "Not enough memory for this project. Close other apps and try again." : e.what();
-            MessageBoxA(glfwGetWin32Window(window),warning.c_str(),"Granularity",MB_ICONWARNING);
         }
+        warning.clear();
+        return alert.empty();
     }
 
     void importMesh(const std::filesystem::path& path) {
-        if (editor.addMesh(path, warning)) editParticles();
+        if (!editor.addMesh(path, warning)) return;
+        editParticles();
+        userInteraction=true;
+        sel={Selection::Object, editor.selected};
     }
 
     void allocate(uint32_t capacity, bool useRam) {
         capacity = std::max(kMaxParticles, capacity);
+        sim.finish();
+        endTimeline();
+        skin.release();
+        renderer->release(sim, Renderer::kSkinSlot);
+        fine.setScene(0, {}, 0);
+        joinGrains();
         if (capacity != renderCapacity || mapped || useRam) sim.releaseScene();
         if (capacity != renderCapacity) {
             renderCapacity = 0;
@@ -476,9 +703,11 @@ struct App : ProjectSettings {
     void resetPlayback() {
         if (!custom && projectPath.empty()) { restart(true); return; }
         if (editing) return;
+        userInteraction = true;
         sim.reset();
+        pulled = 0;
         if (custom) run.rewind();
-        params.grabbing = params.ball = holding = stepOnce = false;
+        params.grabbing = params.ball = holding = stepOnce = player.baking = false;
         clock = {};
         pourOwed = 0;
         rng.seed(11);
@@ -536,6 +765,8 @@ struct App : ProjectSettings {
             const bool loaded = runJob("Loading the scene", [&] {
                 allocate(limit, useRam);
                 sim.load(s, true, {limit, useRam, setup.radius(), moved(required) > 0});
+                skin.setSolids({}, 0);
+                fine.setScene(s.pos.empty() ? 0.91f * setup.radius() : usualRadius(s), {}, 0);
             }, cancel);
             if (!loaded) {
                 clearScene();
@@ -551,12 +782,10 @@ struct App : ProjectSettings {
             usedMask = (1u << s.matCount)-1;
             linkMask = 0;
             params = {};
-            if (loadedPreset == Preset::Count) {
-                params.gravity = previous.gravity;
-                params.wallFriction = previous.wallFriction;
-                params.airDrag = previous.airDrag;
-                params.sleeping = previous.sleeping;
-            }
+            params.gravity = previous.gravity;
+            params.wallFriction = previous.wallFriction;
+            params.airDrag = previous.airDrag;
+            params.sleeping = previous.sleeping;
             for (int i = 0; i < scene.matCount; ++i) {
                 scene.mat[i] = params.mat[i] = s.mat[i];
                 scene.matName[i] = s.matName[i];
@@ -589,28 +818,237 @@ struct App : ProjectSettings {
         }
     }
 
-    void play(bool singleStep = false) {
-        userInteraction=true;
-        if (editing && !buildParticles()) return;
-        stepOnce = singleStep;
-        paused = singleStep || !paused;
+    // ---- timeline. Frames are 1/60 s of simulated time. The past ones are only pictures: tools and settings
+    // act on the newest state, and simulating goes on from there
+
+    SimStats shownStats() { return sim.showsPast() ? past.stats : sim.stats(); }
+    SimParams shownParams() const {
+        SimParams p = params;
+        if (!sim.showsPast()) return p;
+        p.grabbing = false;
+        p.ball = past.ballRadius > 0;
+        p.ballRadius = past.ballRadius;
+        p.ballFrom = p.ballTo = past.ball;
+        return p;
     }
 
+    void startTimeline() {
+        player = {};
+        simulated = 0;
+        noFrames.clear();
+        timeline.stop();
+        if (!keepFrames || editing) return;
+        const uint64_t most = uint64_t(sim.count()) + sim.room();
+        MEMORYSTATUSEX ram{sizeof ram};
+        GlobalMemoryStatusEx(&ram);
+        try {
+            const uint64_t skins = skinFits && wrappable() ? 450ull * sim.count() : 0;
+            if (Timeline::deviceBytes(most) + Timeline::shownBytes(most) + skins > roomOnGpu()) throw std::runtime_error("Not enough graphics memory");
+            timeline.start(std::min<uint64_t>(16ull << 30, std::min(ram.ullAvailPhys, ram.ullAvailPageFile) / 2));
+        } catch (const std::exception&) {      // plays without it
+            timeline.stop();
+            noFrames = "Not enough free memory to keep the frames of this scene.";
+        }
+    }
+    void endTimeline() {
+        timeline.stop();
+        player = {};
+    }
+    uint64_t roomOnGpu() {
+        uint64_t used, host;
+        sim.memoryUsage(used, host);
+        used += skin.memory() + fine.memory();
+        for (int slot : {0, Renderer::kSkinSlot, Renderer::kSplitSlot}) used += renderer->sharedBytes(slot);
+        const uint64_t all = budget().gpu;
+        return all > used ? all - used : 0;
+    }
+
+    double playhead() const {
+        if (!player.live) return player.frame;
+        if (!timeline.on()) return simulated;
+        return timeline.newest() + (sim.betweenFrames() ? 1 - double(sim.substepsToFrame(substeps)) / substeps : 0);
+    }
+    void leaveLive(double frame) {
+        if (std::exchange(player.live, false)) {
+            if (params.grabbing) letGo = true;
+            params.grabbing = params.ball = holding = clicked = stepOnce = false;
+            staged = {};
+            stepped = false;
+        }
+        player.frame = std::clamp(frame, double(timeline.first()), double(timeline.newest()));
+    }
+    void goLive() {
+        if (std::exchange(player.live, true)) return;
+        player.baking = false;
+        timeline.hide();
+        staged = {};
+        stepped = false;
+        clock = {};
+    }
+    // The newest whole frame is only shown as one from the past if there's something after it
+    void seek(double frame) {
+        player.held = -1;
+        player.holdLeft = 0;
+        player.ended = false;
+        if (!timeline.on()) return;
+        const int newest = timeline.newest();
+        if (player.baking || frame < newest || (frame == newest && sim.betweenFrames())) leaveLive(frame);
+        else goLive();
+    }
+    void pauseAt(double frame) {
+        if (!timeline.on()) return;
+        paused = true;
+        stepOnce = false;
+        seek(frame);
+    }
+    void toNewest() { if (!player.live) pauseAt(timeline.newest() + 1); }
+    void stepBack() {
+        const double at = playhead(), whole = std::floor(at + 1e-6);
+        pauseAt(at - whole > 1e-6 ? whole : whole - 1);
+    }
+    void stepForward() {
+        if (player.live) {
+            userInteraction = true;
+            if (editing && !buildParticles()) return;
+            player.held = -1;
+            player.holdLeft = 0;
+            player.ended = false;
+            stepOnce = paused = true;
+        } else pauseAt(std::floor(player.frame + 1e-6) + 1);
+    }
+
+    void play() {
+        stepOnce = false;
+        if (editing) {
+            userInteraction = true;
+            if (buildParticles()) paused = false;
+            return;
+        }
+        paused = !paused;
+        if (paused) return;
+        if (player.live && player.ended) seek(timeline.first());   // watch it again
+        else if (player.live) userInteraction = true;
+        player.ended = false;
+        player.held = -1;
+        player.holdLeft = 0;
+    }
+    bool baked() const { return timeline.newest() >= length; }
+    void bake() {
+        if (editing || player.baking || !timeline.on() || baked()) return;
+        userInteraction = true;
+        player.baking = true;
+        player.ended = false;
+        bakedFrom = timeline.first();
+        if (player.live) leaveLive(timeline.newest());
+    }
+    // Simulates whole frames for about that long. The past is on screen in the meantime
+    void bakeFor(float ms) {
+        const auto start = std::chrono::steady_clock::now();
+        auto left = [&] { return ms - std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+        params.dt = 1.0f / 60.0f / substeps;
+        while (sim.work(std::max(left(), 0.5f)) && player.baking) {
+            if (std::exchange(letGo, false)) sim.grabEnd();
+            if (baked()) player.baking = false;
+            else if (timeline.first() > bakedFrom) {
+                player.baking = false;
+                warning = "The memory for past frames is full, so the bake stopped at frame " + std::to_string(timeline.newest()) + ". Use fewer grains or a shorter shot.";
+            } else if (left() < 0.5f) break;
+            else simulate(sim.substepsToFrame(substeps), true);
+        }
+    }
+
+    const Hold* holdAfter(int frame) const {
+        for (const Hold& h : holds) if (h.frame > frame) return &h;
+        return nullptr;
+    }
+    Hold* holdOn(int frame) {
+        for (Hold& h : holds) if (h.frame == frame) return &h;
+        return nullptr;
+    }
+    // Moves the playhead over the past, up to where the simulation goes on
+    void replay(double dt) {
+        if (paused) return;
+        dt = std::min(dt, 0.1);
+        if (player.holdLeft > 0) {
+            player.holdLeft -= dt;
+            if (player.holdLeft > 0) return;
+            dt = -std::exchange(player.holdLeft, 0);
+        }
+        const int newest = timeline.newest();
+        double move = dt * 60 * speed;
+        // While a bake is only a few frames ahead, slow down instead of stopping and starting
+        if (player.baking) move *= std::clamp((newest - player.frame) / 4, 0.0, 1.0);
+        const double next = std::min(player.frame + move, double(newest));
+        for (const Hold& h : holds) {
+            if (h.frame == player.held || h.frame < player.frame - 1e-9 || h.frame > next) continue;
+            player.frame = player.held = h.frame;
+            player.holdLeft = h.seconds;
+            return;
+        }
+        if (loop && next >= length) player.frame = timeline.first(), player.held = -1;
+        else if (next < newest || player.baking) player.frame = next;
+        else {
+            goLive();
+            if (newest == length && !sim.betweenFrames()) paused = player.ended = true;
+        }
+    }
+    // Shows the past and simulates the rest of a bake. False if it's time to go on with the newest state
+    bool playPast(double dt, float ms) {
+        const auto start = std::chrono::steady_clock::now();
+        auto left = [&] { return ms - std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+        clock = {};
+        smoothAt = ImGui::GetTime();
+        if (!sim.showsPast() && !sim.work(ms)) return true;   // first finish the step that is under way
+        if (std::exchange(letGo, false)) sim.grabEnd();
+        replay(dt);
+        if (player.live) return false;
+        player.frame = std::max(player.frame, double(timeline.first()));
+        try { past = timeline.show(player.frame); }
+        catch (const std::runtime_error&) {
+            goLive();
+            paused = true;
+            warning = "Not enough graphics memory to show past frames.";
+            return false;
+        }
+        if (stage()) show();
+        if (player.baking) bakeFor(left());
+        else if (sim.busy()) sim.work(std::max(left(), 0.5f));
+        return true;
+    }
+
+    // Links between different parts of an object keep the same proportions to each other
+    void shareSettings() {
+        for (int i = 0; i < scene.matCount; ++i) {
+            if (scene.partOf[i] < 0) continue;
+            const Material &now = params.mat[scene.partOf[i]], &was = scene.mat[scene.partOf[i]];
+            params.mat[i].linkStiffness = scene.mat[i].linkStiffness * now.linkStiffness / was.linkStiffness;
+            params.mat[i].linkBreak = scene.mat[i].linkBreak * now.linkBreak / was.linkBreak;
+            params.mat[i].linkDamping = now.linkDamping;
+        }
+    }
     void simulate(int steps, bool live = false) {   // live: sim.work() does the rest
         if (editing || !steps) return;
+        simulated += double(steps) / substeps;
+        if (!scene.grips.empty()) pullGrips(scene, params, pulled, pullSpeed, steps);
+        shareSettings();
         if (custom) run.advance(sim, params, steps, substeps, live);
         else if (live) sim.begin(params, steps);
         else sim.step(params, steps);
     }
 
     // False if the wall needs more memory than planned. Sets `replaced` once the old scene is gone.
-    bool load(const ViewerPlan& allocation, bool& replaced) {
-        Scene next = buildScene(preset, grains, 7, true, fasterSand);
+    bool load(const ViewerPlan& allocation, bool& replaced, bool layers) {
+        Scene next = buildScene(preset, grains, 7, true, fasterSand, layers);
         if (next.wall.count && next.wall.deviceBytes(next.pos.size()) > allocation.wallBytes) return false;
         stopIfCancelled();
         replaced = true;
+        skinFits = allocation.surfaces;
         allocate(allocation.storage.capacity, allocation.storage.mapped);
-        sim.load(next, false, allocation.storage);
+        sim.load(next, numbersGrains(next), allocation.storage);
+        try { skin.setSolids(skinFits ? next.solids : std::vector<Solid>(), next.pos.size()); }
+        catch (const std::runtime_error&) { skin.release(); skinFits = false; }
+        try { fine.setScene(usualRadius(next), next.solids, next.pos.size()); }
+        catch (const std::runtime_error&) { fine.setScene(usualRadius(next), {}, 0); }
         scene = std::move(next);
         return true;
     }
@@ -621,13 +1059,18 @@ struct App : ProjectSettings {
         warning.clear();
         if (count == loadedGrains) return;
         if (count <= int(kMaxParticles)) {
-            grains = count;
-            restart(false);
+            loadGrains(count);
             return;
         }
         pendingPlan = plan(count);
         if (pendingPlan.problem) warning = pendingPlan.problem;
         else pendingGrains = count;
+    }
+
+    void loadGrains(int count) {
+        userInteraction = true;
+        grains = count;
+        restart(false);
     }
 
     // Goes on with the scene that was there before. If that's gone already, it starts over.
@@ -647,11 +1090,12 @@ struct App : ProjectSettings {
         }
     }
 
-    void restart(bool keepCamera, bool canCancel = true) {
+    // layers: false only to open a project from 0.2.2, see buildScene()
+    void restart(bool keepCamera, bool canCancel = true, bool layers = true) {
         pendingGrains = 0;
         warning.clear();
         grains = std::max(grains, kMinGrains);
-        if (preset == loadedPreset && grains == loadedGrains && fasterSand == loadedFasterSand) {
+        if (preset == loadedPreset && grains == loadedGrains && fasterSand == loadedFasterSand && layers == wholeLayers) {
             sim.reset();
         } else {
             const ViewerPlan allocation = plan(grains);
@@ -665,7 +1109,7 @@ struct App : ProjectSettings {
             }
             try {
                 bool loaded = false, replaced = false;
-                auto job = [&] { loaded = load(allocation, replaced); };
+                auto job = [&] { loaded = load(allocation, replaced, layers); };
                 if (allocation.storage.capacity > kMaxParticles || allocation.storage.mapped || mapped) {
                     if (!runJob("Loading " + withCommas(grains) + " grains", job, canCancel ? &cancelJob : nullptr)) {
                         undoLoad(replaced);
@@ -701,14 +1145,21 @@ struct App : ProjectSettings {
             loadedPreset = preset;
             loadedGrains = grains;
             loadedFasterSand = fasterSand;
+            wholeLayers = layers;
             // Only scene metadata is needed by the panel and camera now.
             std::vector<Vec4>().swap(scene.pos);
             std::vector<Vec4>().swap(scene.vel);
             std::vector<uint32_t>().swap(scene.phase);
             std::vector<Link>().swap(scene.links);
+            for (Solid& s : scene.solids) {
+                std::vector<int>().swap(s.grain);
+                std::vector<uint32_t>().swap(s.paint);
+                if (!s.shift.empty()) std::vector<Vec3>(1).swap(s.shift);
+            }
             scene.wall = {};
         }
         usedMask = initialMask;
+        pulled = 0;
         params = {};
         std::copy(scene.mat, scene.mat + kMaxMaterials, params.mat);
         holding = false;
@@ -717,6 +1168,10 @@ struct App : ProjectSettings {
             float w = scene.boxMax.x - scene.boxMin.x;
             cam.target = {0, 0.08f * w, 0};
             cam.dist = 1.55f * w;
+            if (scene.distance > 0) {
+                cam.target = scene.focus;
+                cam.dist = scene.distance;
+            }
         }
     }
 
@@ -760,55 +1215,84 @@ struct App : ProjectSettings {
         return 60;
     }
 
-    // Physics of one displayed frame, in the time that drawing leaves of a smooth one. A step that
-    // doesn't fit goes on in the next frames. So a heavy scene plays in slow motion while the view
-    // and the panel keep up.
+    // Physics of one displayed frame, in the time that drawing leaves of it. A step that doesn't fit
+    // goes on in the next frames, and new grains only appear every few frames, at an even beat. So a
+    // heavy scene plays in slow motion while the view and the panel keep up.
     void playFrame(double realDt) {
         if (refreshAge++ % 120 == 0) refreshRate = windowRefresh();
         clock.tick(realDt, speed);
-        timeWanted += paused ? 0 : realDt * speed;
+        timeWanted += paused || !player.live ? 0 : realDt * speed;
         renderer->waitDrawn();             // from here on the GPU is all ours
         const auto start = std::chrono::steady_clock::now();
         pictureMs = std::chrono::duration<float, std::milli>(start - std::exchange(pictureDone, start)).count();
         auto spent = [&] { return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count(); };
         const Renderer::Cost cost = renderer->cost();
-        const float frame = smoothFrameMs(refreshRate, vsync) - 1.5f, redraw = cost.scene + cost.shadow;
+        const float redraw = cost.scene + cost.shadow, smooth = smoothFrameMs(refreshRate, vsync);
+        const float picturing = redraw + (wrapped() ? skinMs : 0) + (splits(wrapped()) ? fineMs : 0);
+        const float refresh = vsync ? std::min(1000.0f / refreshRate, smooth) : smooth;
         constexpr float least = 2;
         View v;
         cam.apply(v);
         const bool turned = memcmp(&v, &drawn, sizeof v) != 0;
         drawn = v;
+        PlaybackClock::Budget budget{refresh - 1.5f, picturing, turned ? cost.scene : 0.0f, (int)std::lround(smooth / refresh)};
+        budget.most = std::max(budget.most, (int)std::ceil(2 * picturing / budget.frame));   // half of the time for physics
 
         if (std::exchange(shownStart, sim.starts()) != sim.starts()) {   // don't wait for the first step of a new scene
             picture = staged = {};
+            fineSplit = 0;
+            stepped = false;
+            dismissed.clear();
+            startTimeline();
             stage();
+            shownFor = clock.every;
         }
-        const bool heavy = sim.busy(), late = show();   // late: finished after the last frame was planned
-        const float share = std::max(frame - (late ? redraw : turned ? cost.scene : 0.0f), least);
-        const float fresh = late ? share : std::max(frame - redraw, least);   // new grains by then can still be drawn
+        const bool waits = player.holdLeft > 0 || (holdOn(timeline.newest()) && player.held != timeline.newest());
+        if (player.live && !paused && loop && baked() && timeline.first() < length && !waits && !holding && !params.grabbing) seek(timeline.first());
+        if (!player.live) {
+            const bool idle = !player.baking && !sim.busy();
+            // Nobody sees that a picture that stands still is drawn less often
+            const bool still = player.baking && paused && !turned && !ImGui::IsAnyMouseDown();
+            const bool shown = playPast(realDt, std::max(budget.frame - redraw, still ? 30 : least));
+            physicsMs = idle ? 0 : spent();
+            if (shown) return;
+        }
+        if (!paused && player.holdLeft > 0) player.holdLeft -= realDt;
+        ++shownFor;
+        const bool heavy = sim.busy(), due = shownFor >= clock.every, late = due && show();   // late: finished in an earlier frame
+        const float share = std::max(budget.frame - (late ? redraw : budget.view), least);
+        const float fresh = late || !due ? share : std::max(budget.frame - redraw, least);   // new grains by then can still be drawn
         float limit = share;
-        for (;;) {
+        for (bool begun = false;;) {
             if (sim.busy() && !sim.work(limit - spent())) break;
             useClick();
             const SimStats s = sim.stats();
             if (s.gpuSubsteps) clock.measure(s.gpuMs / s.gpuSubsteps);
             if (spent() < fresh + least) limit = fresh;
-            const int steps = limit - spent() > 0.5f ? advance(limit - spent()) : 0;
+            if (!stage() || begun) break;  // no more than one step ahead of the picture that waits
+            const int steps = advance(budget);
             if (!steps) break;
-            if (steps * clock.perStepMs > limit - spent()) stage();   // the next ones won't be ready in time
             applyTool(steps);
             simulate(steps, true);
+            stepped = begun = true;
         }
-        if (!sim.busy()) stage();
-        if (!late && spent() < fresh + least) show();
+        if (due && !late && spent() < fresh + least) show();
         physicsMs = heavy || sim.busy() ? spent() : sim.stats().gpuMs;
     }
-    int advance(float ms) {
+    int advance(const PlaybackClock::Budget& budget) {
         params.dt = 1.0f / 60.0f / substeps;
-        if (stepOnce) { stepOnce = false; clock = {}; return substeps; }
+        if (stepOnce) { stepOnce = false; clock = {}; return sim.substepsToFrame(substeps); }
         if (paused) { clock = {}; return 0; }
-        int run = clock.take(substeps, ms, renderCapacity > kMaxParticles);
+        const int newest = timeline.newest();
+        if (timeline.on() && !sim.betweenFrames() && newest != player.held)
+            if (const Hold* h = holdOn(newest)) { player.held = newest; player.holdLeft = h->seconds; }
+        if (player.holdLeft > 0) { clock = {}; return 0; }
+        int run = clock.take(substeps, speed, budget, renderCapacity > kMaxParticles);
+        if (const Hold* h = holdAfter(newest); h && timeline.on())
+            run = (int)std::min<int64_t>(run, sim.substepsToFrame(substeps) + int64_t(h->frame - newest - 1) * substeps);
+        if (loop && timeline.on() && newest < length) run = (int)std::min<int64_t>(run, sim.substepsToFrame(substeps) + int64_t(length - newest - 1) * substeps);
         timeRun += run * (double)params.dt;
+        if (run && (custom || !projectPath.empty())) userInteraction = true;   // no longer what was saved
         return run;
     }
 
@@ -825,43 +1309,65 @@ struct App : ProjectSettings {
         }
         v.boxMin = scene.boxMin;
         v.boxMax = scene.boxMax;
-        const SimStats s = sim.stats();
-        float top = std::max(s.maxY, params.ball ? params.ballTo.y + ballRadius : 0.0f);
+        const SimStats s = shownStats();
+        const Vec3 ball = sim.showsPast() ? past.ball : params.ballTo;
+        const float ballRadius = sim.showsPast() ? past.ballRadius : params.ball ? this->ballRadius : 0;
+        float top = std::max(s.maxY, ballRadius > 0 ? ball.y + ballRadius : 0.0f);
         Vec3 lo = {s.minX - rMax, 0, s.minZ - rMax}, hi = {s.maxX + rMax, 0, s.maxZ + rMax};
-        if (params.ball) {
-            const Vec3 b = params.ballTo;
+        if (ballRadius > 0) {
+            const Vec3 b = ball;
             lo = {std::min(lo.x, b.x - ballRadius), 0, std::min(lo.z, b.z - ballRadius)};
             hi = {std::max(hi.x, b.x + ballRadius), 0, std::max(hi.z, b.z + ballRadius)};
         }
-        // Follow sand that leaves the scene box in steps, so one rolling grain doesn't make every shadow crawl
+        // Follow sand that leaves the scene box in steps that double, so a rolling grain doesn't make every shadow crawl
         const float step = (scene.boxMax.x - scene.boxMin.x) / 16;
-        auto below = [&](float at, float edge) { return at < edge ? edge - std::ceil((edge - at) / step) * step : edge; };
-        auto above = [&](float at, float edge) { return at > edge ? edge + std::ceil((at - edge) / step) * step : edge; };
+        auto room = [&](float over) { return over > 0 ? step * std::exp2(std::ceil(std::log2(std::max(over / step, 1.0f)))) : 0; };
+        auto below = [&](float at, float edge) { return edge - room(edge - at); };
+        auto above = [&](float at, float edge) { return edge + room(at - edge); };
         v.castMin = {below(lo.x, scene.boxMin.x), scene.boxMin.y, below(lo.z, scene.boxMin.z)};
-        v.castMax = {above(hi.x, scene.boxMax.x), std::clamp(top + 0.1f, scene.boxMin.y + 0.1f, scene.boxMax.y + 1.0f),
-                     above(hi.z, scene.boxMax.z)};
+        v.castMax = {above(hi.x, scene.boxMax.x), above(top + rMax, scene.boxMin.y), above(hi.z, scene.boxMax.z)};
         v.rMax = rMax;
         v.ao = ao;
         v.count = picture.count;
         v.grains = picture.buffer;
-        v.particleRevision = picture.revision;
-        v.ball = params.ballTo;
-        v.ballRadius = params.ball ? ballRadius : 0.0f;
+        v.skinVertices = picture.skinVertices;
+        v.skinIndices = picture.skinIndices;
+        v.split = picture.fine;
+        v.particleRevision = picture.tick;
+        v.ball = ball;
+        v.ballRadius = ballRadius;
         return v;
     }
     // Copies the grains for drawing to the buffer that isn't on screen. The next step can start right
-    // away, even if there is no time left to draw them in this frame.
-    void stage() {
-        if (editing) return;
+    // away, even if there is no time left to draw them in this frame. Returns false if they have to
+    // wait because that buffer still holds an earlier picture.
+    bool stage() {
+        if (editing) return true;
+        if (staged.revision) return !stepped;
+        stepped = false;
+        if (split == 1 && !picture.fine && fineSplit) joinGrains();
         const int buffer = 1 - picture.buffer;
-        const uint64_t revision = sim.writeRender(buffer, params, color);
-        if (revision == picture.revision || revision == staged.revision) return;
+        uint32_t slots = wrapped();
+        const SimParams shown = shownParams();
+        if (slots && sim.revision(shown, color, slots) != skinRevision) wrap(slots);   // changed without a step
+        if (slots && (!skinFits || !renderer->reserve(sim, Renderer::kSkinSlot + buffer, skin.drawBytes()))) {
+            skinFits = false;
+            skin.release();
+            slots = 0;
+        }
+        if (sim.revision(shown, color, slots) == picture.revision && split == picture.split) return true;
+        const bool splitting = splitFor(buffer, slots);
+        const uint64_t revision = splitting ? sim.revision() : sim.writeRender(buffer, shown, color, slots);
+        if (slots) skin.writeDraw(sim.sharedBuffer(Renderer::kSkinSlot + buffer));
         sim.signal(++tick);
-        staged = {revision, tick, sim.count(), buffer};
+        staged = {revision, tick, splitting ? fine.count() : usedMask & ~slots ? sim.count() : 0, buffer,
+                  slots ? skin.vertices() : 0, slots ? 6 * skin.quads() : 0, split, splitting};
+        return true;
     }
     bool show() {
         if (!staged.revision) return false;
         picture = std::exchange(staged, {});
+        shownFor = 0;
         return true;
     }
     void draw(Renderer& ren) {
@@ -869,14 +1375,20 @@ struct App : ProjectSettings {
         if (editing) v.particleRevision = UINT64_MAX;
         ren.draw(v, picture.tick, ImGui::GetDrawData());
     }
+    // The 3D view, or the whole window without panels
+    Area canvas() const {
+        const ImVec2 all = ImGui::GetIO().DisplaySize;
+        return area.width > 0 ? area : Area{0, 0, all.x, all.y};
+    }
     void mouse() {
         ImGuiIO& io = ImGui::GetIO();
+        const Area at = canvas();
         if (params.grabbing && !io.MouseDown[0]) { params.grabbing = false; letGo = true; }
         if (!io.WantCaptureMouse) {
             bool pan = io.MouseDown[2] || (io.MouseDown[1] && io.KeyShift);
             View v;
             cam.apply(v);
-            float perPx = 2 * cam.dist * std::tan(v.fovY / 2) / io.DisplaySize.y;
+            float perPx = 2 * cam.dist * std::tan(v.fovY / 2) / at.height;
             if (pan) cam.target = cam.target - v.right * (io.MouseDelta.x * perPx) + v.up * (io.MouseDelta.y * perPx);
             else if (io.MouseDown[1]) cam.orbit(-io.MouseDelta.x * 0.006f, io.MouseDelta.y * 0.006f);
             if (io.MouseWheel && holding) holdHeight = std::clamp(holdHeight + 0.04f * io.MouseWheel, scene.boxMin.y, scene.boxMax.y);
@@ -884,12 +1396,12 @@ struct App : ProjectSettings {
         }
         View v;
         cam.apply(v);
-        float ty = std::tan(v.fovY / 2), tx = ty * io.DisplaySize.x / io.DisplaySize.y;
-        Vec3 ray = normalize(v.fwd + v.right * ((2 * io.MousePos.x / io.DisplaySize.x - 1) * tx) +
-                             v.up * ((1 - 2 * io.MousePos.y / io.DisplaySize.y) * ty));
+        float ty = std::tan(v.fovY / 2), tx = ty * at.width / at.height;
+        Vec3 ray = normalize(v.fwd + v.right * ((2 * (io.MousePos.x - at.x) / at.width - 1) * tx) +
+                             v.up * ((1 - 2 * (io.MousePos.y - at.y) / at.height) * ty));
         if (editing) return;
         aim = {v.eye, v.fwd, ray};
-        if (ImGui::IsMouseClicked(0) && !io.WantCaptureMouse) userInteraction = clicked = true;
+        if (ImGui::IsMouseClicked(0) && !io.WantCaptureMouse && player.live) userInteraction = clicked = true;
         if (!io.MouseDown[0]) clicked = holding = params.ball = false;
         useClick();
         dragTool();
@@ -996,6 +1508,127 @@ struct App : ProjectSettings {
         return true;
     }
 
+    // Uses the timeline the way a person would. False once it's done
+    int tourAt = 0, tourFrames = 0, tourMark = 0;
+    double tourStart = 0, tourWas = 0, tourBake = 0;   // frames per second
+    bool tour() {
+        ImGuiIO& io = ImGui::GetIO();
+        const double now = glfwGetTime(), at = playhead();
+        const int newest = timeline.newest(), f = tourFrames++;
+        auto need = [&](bool ok, const char* what) {
+            if (!ok) fatal("Timeline, step %d: %s. Playhead %.2f, newest %d, %s, %s%s", tourAt, what, at, newest, paused ? "paused" : "playing",
+                           player.live ? "live" : "past", player.baking ? ", baking" : "");
+        };
+        auto next = [&] { ++tourAt; tourFrames = 0; tourStart = now; tourMark = timeline.newest(); tourWas = playhead(); return true; };
+        need(noFrames.empty() && warning.empty(), "it isn't kept");
+        need(f < 3 || now - tourStart < 20, "takes too long");
+        if (!f && !tourAt) tourStart = now;
+        switch (tourAt) {
+            case 0:                        // simulate
+                length = 90;
+                if (newest < 25) return true;
+                need(player.live && !paused && !sim.showsPast(), "isn't live");
+                play();
+                return next();
+            case 1:                        // paused: a step can finish, but no other one starts
+                if (f < 20) { tourMark = newest; tourWas = at; return true; }
+                if (f < 40) { need(newest == tourMark && at == tourWas, "moved while paused"); return true; }
+                stepBack();
+                return next();
+            case 2:
+                if (f < 3) return true;
+                need(!player.live && sim.showsPast() && at == std::floor(at) && at <= newest && at >= newest - 1, "didn't go back");
+                stepBack();
+                need(playhead() == at - 1, "didn't go back again");
+                stepForward();
+                need(playhead() == at, "didn't go forward");
+                pauseAt(timeline.first());
+                return next();
+            case 3:
+                if (f < 3) return true;
+                need(at == 0 && sim.showsPast() && newest == tourMark, "isn't at the first frame");
+                speed = 2;
+                play();
+                return next();
+            case 4:                        // plays the past and simulates on from there
+                if (player.live) {
+                    need(newest < tourMark + 5 && !paused, "went live too early");
+                    if (newest < tourMark + 5) { tourMark = newest; ++tourAt; tourFrames = 0; }
+                } else need(at >= tourWas && !paused && picture.count == sim.count(), "goes backwards");
+                tourWas = at;
+                return true;
+            case 5:
+                if (newest < tourMark + 5) return true;
+                need(player.live && !sim.showsPast(), "didn't go on");
+                speed = 1;
+                holds = {{newest + 3, 0.5f}};
+                return next();
+            case 6:                        // the simulation waits at a hold
+                if (newest < holds[0].frame) return true;
+                if (player.holdLeft > 0) { need(newest == holds[0].frame && !sim.betweenFrames(), "holds at another frame"); tourWas = -1; return true; }
+                if (newest < holds[0].frame + 2) return true;
+                need(tourWas == -1 && now - tourStart > 0.5, "didn't hold");
+                holds.clear();
+                play();
+                stepForward();
+                return next();
+            case 7:                        // finishes the frame it is in
+                if (f < 20) return true;
+                need(paused && !sim.betweenFrames() && at == newest && newest - tourMark < 3, "didn't finish the frame");
+                pauseAt(10);
+                bake();
+                return next();
+            case 8:
+                need(at == 10 && !player.live, "the bake moves the playhead");
+                if (player.baking) return true;
+                need(newest == length, "the bake stopped early");
+                tourBake = (newest - tourMark) / (now - tourStart);
+                return next();
+            case 9:                        // clicks on the track
+                if (f == 0) io.AddMousePosEvent(track.x + track.width * 0.5f, track.y + track.height * 0.6f);
+                if (f == 2) io.AddMouseButtonEvent(0, true);
+                if (f == 5) io.AddMousePosEvent(track.x + track.width * 0.8f, track.y + track.height * 0.6f);
+                if (f == 5) need(at == 45, "a click didn't move the playhead");
+                if (f == 8) io.AddMouseButtonEvent(0, false);
+                if (f < 11) return true;
+                need(at == 72 && paused && past.stats.awake <= sim.count(), "dragging didn't move the playhead");
+                io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                loop = true;
+                play();
+                return next();
+            case 10:                       // around once
+                if (at >= tourWas) { tourWas = at; return true; }
+                need(at < 5 && tourWas > 85 && !player.live, "didn't repeat");
+                loop = false;
+                return next();
+            case 11:
+                if (!player.live) return true;
+                need(paused && player.ended && newest == length && at == length, "didn't stop at the end");
+                play();
+                return next();
+            case 12:
+                if (f < 5) return true;
+                need(!player.live && at < 30, "didn't play again");
+                resetPlayback();
+                paused = true;
+                return next();
+            case 13:                       // playback can follow a bake
+                if (f < 5) return true;
+                need(player.live && !newest && !at, "didn't start over");
+                bake();
+                play();
+                return next();
+            case 14:
+                need(!player.live || !player.baking, "went live during the bake");
+                need(at <= newest, "is ahead of the bake");
+                if (!player.live) return true;
+                need(paused && newest == length && now - tourStart > 1, "didn't follow the bake");
+                printf("Timeline OK, %u grains, %.0f MB for %d frames, baked %.0f per second\n", sim.count(), timeline.memory() / 1e6, newest, tourBake);
+                return false;
+        }
+        return false;
+    }
+
     // Clicks the grain box and types into it, the way a person would.
     ImVec2 grainBoxMin, grainBoxMax, loadButton;
     void typeGrains(const char* text, int f) {
@@ -1038,6 +1671,10 @@ struct App : ProjectSettings {
             projectAction(io.KeyShift ? FileAction::SaveAs : FileAction::Save);
             return;
         }
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_N,false)) {
+            projectAction(FileAction::New);
+            return;
+        }
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O,false)) {
             projectAction(FileAction::Open);
             return;
@@ -1054,283 +1691,822 @@ struct App : ProjectSettings {
             if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + i), false)) tool = (Tool)i;
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) play();
         if (ImGui::IsKeyPressed(ImGuiKey_R, false)) resetPlayback();
-        if (ImGui::IsKeyPressed(ImGuiKey_Period)) play(true);
+        if (ImGui::IsKeyPressed(ImGuiKey_Comma)) stepBack();
+        if (ImGui::IsKeyPressed(ImGuiKey_Period)) stepForward();
+        if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) pauseAt(timeline.first());
+        if (ImGui::IsKeyPressed(ImGuiKey_End, false)) toNewest();
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) bake();
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) player.baking = false;
     }
 
-    void menus(const char* gpu) {
-        fileControlActive = false;
-        if (!ImGui::BeginMenuBar()) return;
-        const bool file = ImGui::BeginMenu("File");
-        // Opening a project from a fresh start shouldn't count as an edit
-        fileControlActive = file || ImGui::IsItemActive();
-        if (file) {
+    // ---- around the 3D view: menus, status bar and docked panels
+
+    void dock(float fps) {
+        menus();
+        statusBar(fps);
+        const ImGuiID id = ImGui::GetID("dock");
+        const float scale = ui::px(1), was = std::exchange(layoutScale, scale);
+        if (std::exchange(resetLayout, false) || !ImGui::DockBuilderGetNode(id)) layout(id);
+        else if (was > 0 && was != scale)  // another monitor, or a layout that was saved on one
+            for (const auto& node : ImGui::GetCurrentContext()->DockContext.Nodes.Data)
+                if (auto* n = static_cast<ImGuiDockNode*>(node.val_p)) n->SizeRef = {n->SizeRef.x * scale / was, n->SizeRef.y * scale / was};
+        ImGui::DockSpaceOverViewport(id, nullptr, ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingOverCentralNode);
+        const ImGuiDockNode* middle = ImGui::DockBuilderGetCentralNode(id);
+        area = {middle->Pos.x, middle->Pos.y, std::max(middle->Size.x, 1.0f), std::max(middle->Size.y, 1.0f)};
+        renderer->setArea(area, !ImGui::IsMouseDown(0));   // not while the edge of a panel is dragged
+    }
+
+    void layout(ImGuiID id) {
+        showScene = showProperties = showTimeline = true;
+        showPerformance = false;
+        const ImVec2 size = ImGui::GetMainViewport()->WorkSize;
+        ImGui::DockBuilderRemoveNode(id);
+        ImGui::DockBuilderAddNode(id, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(id, size);
+        // The panels keep a readable width on any screen. The 3D view gets the rest
+        const float right = std::clamp(ui::px(330) / size.x, 0.15f, 0.34f), left = std::clamp(ui::px(250) / size.x, 0.11f, 0.26f);
+        ImGuiID middle = id;
+        const ImGuiID bottom = ImGui::DockBuilderSplitNode(middle, ImGuiDir_Down, std::min(ui::px(128) / size.y, 0.3f), nullptr, &middle);
+        const ImGuiID properties = ImGui::DockBuilderSplitNode(middle, ImGuiDir_Right, right, nullptr, &middle);
+        ImGuiID list = ImGui::DockBuilderSplitNode(middle, ImGuiDir_Left, left / (1 - right), nullptr, &middle);
+        const ImGuiID performance = ImGui::DockBuilderSplitNode(list, ImGuiDir_Down, 0.45f, nullptr, &list);
+        ImGui::DockBuilderDockWindow("Scene", list);
+        ImGui::DockBuilderDockWindow("Performance", performance);
+        ImGui::DockBuilderDockWindow("Properties", properties);
+        ImGui::DockBuilderDockWindow("Timeline", bottom);
+        ImGui::DockBuilderFinish(id);
+    }
+
+    // Keeps the switches of the View menu in the same file as the places of the panels
+    void rememberSwitches() {
+        ImGuiSettingsHandler h;
+        h.TypeName = "Granularity";
+        h.TypeHash = ImHashStr(h.TypeName);
+        h.UserData = this;
+        h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler* self, const char*) { return self->UserData; };
+        h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line) {
+            App& a = *static_cast<App*>(entry);
+            int on, percent;
+            if (sscanf_s(line, "Scale=%d", &percent) == 1) a.layoutScale = percent * 0.01f;
+            if (sscanf_s(line, "Scene=%d", &on) == 1) a.showScene = on != 0;
+            if (sscanf_s(line, "Properties=%d", &on) == 1) a.showProperties = on != 0;
+            if (sscanf_s(line, "Timeline=%d", &on) == 1) a.showTimeline = on != 0;
+            if (sscanf_s(line, "Playback=%d", &on) == 1) a.resetLayout = true;   // from before there was a timeline
+            if (sscanf_s(line, "Performance=%d", &on) == 1) a.showPerformance = on != 0;
+        };
+        h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* self, ImGuiTextBuffer* out) {
+            const App& a = *static_cast<App*>(self->UserData);
+            out->appendf("[%s][View]\nScene=%d\nProperties=%d\nTimeline=%d\nPerformance=%d\nScale=%ld\n\n", self->TypeName,
+                         a.showScene, a.showProperties, a.showTimeline, a.showPerformance, std::lround(100 * a.layoutScale));
+        };
+        ImGui::AddSettingsHandler(&h);
+    }
+
+    // Bars and panels need a few frames to find their places
+    void settle(float drawMs) {
+        for (int i = 0; i < 4; ++i) {
+            ImGui_ImplVulkan_NewFrame();
+            if (window) ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
+            dock(0);
+            panels(drawMs);
+            ImGui::EndFrame();
+        }
+    }
+
+    void menus() {
+        if (!ImGui::BeginMainMenuBar()) return;
+        if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("New", "Ctrl+N")) projectAction(FileAction::New);
             if (ImGui::MenuItem("Open...", "Ctrl+O")) projectAction(FileAction::Open);
+            ImGui::Separator();
             if (ImGui::MenuItem("Save", "Ctrl+S")) projectAction(FileAction::Save);
-            if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S")) projectAction(FileAction::SaveAs);
+            if (ImGui::MenuItem("Save as...", "Ctrl+Shift+S")) projectAction(FileAction::SaveAs);
             ImGui::Separator();
             if (ImGui::MenuItem("Import mesh...")) pickMesh();
             if (ImGui::MenuItem("Export to Blender...", nullptr, false, !editing)) openExport = true;
+            ui::tip(editing ? "Simulate first" : "Saves a render-ready Blender scene with the current camera and materials");
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("View")) {
+            bool changed = ImGui::MenuItem("Scene", nullptr, &showScene);
+            changed |= ImGui::MenuItem("Properties", nullptr, &showProperties);
+            changed |= ImGui::MenuItem("Timeline", nullptr, &showTimeline);
+            changed |= ImGui::MenuItem("Performance", nullptr, &showPerformance);
+            if (changed) ImGui::MarkIniSettingsDirty();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Reset layout")) resetLayout = true;
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
             static constexpr const char* controls[][2] = {
-                {"Left drag", "Use the selected tool"}, {"Right drag, arrow keys", "Orbit"}, {"Middle drag", "Pan"},
+                {"Left-drag", "Use the selected tool"}, {"Right-drag, arrow keys", "Orbit"}, {"Middle-drag", "Pan"},
                 {"Scroll", "Zoom, or raise a held ball or stream"}, {"1  2  3", "Grab, Push ball, Pour"},
-                {"Space", "Play or pause"}, {".", "One step"}, {"R", "Reset"}};
+                {"Space", "Play or pause"}, {",  .", "One frame back or forward"}, {"Home  End", "First or newest frame"},
+                {"B", "Bake the shot"}, {"R", "Start over"},
+                {"Double-click a value", "Type a number"}};
             ui::heading("Controls");
             for (auto& [input, action] : controls) {
                 ImGui::TextUnformatted(input);
-                ImGui::SameLine(ui::px(190));
+                ImGui::SameLine(ui::px(170));
                 ImGui::TextDisabled("%s", action);
             }
             ImGui::Separator();
-            ImGui::TextDisabled("%s", gpu);
+            ImGui::TextDisabled("Granularity %s", GRANULARITY_VERSION);
             ImGui::TextDisabled("%s", GRANULARITY_COPYRIGHT);
             ImGui::TextDisabled("GPLv3. No warranty. See the notices folder.");
             ImGui::EndMenu();
         }
-        ImGui::EndMenuBar();
+        ImGui::EndMainMenuBar();
+    }
+
+    // The first warning that wasn't clicked away. Its key is empty if there is none
+    std::pair<std::string, std::string> problem() {
+        std::pair<std::string, std::string> first;
+        auto warn = [&](const std::string& key, bool on, const std::string& text) {
+            if (!on) dismissed.erase(key);
+            else if (first.first.empty() && !dismissed.contains(key)) first = {key, text};
+        };
+        char text[128];
+        if (!warning.empty()) first = {"warning", warning};
+        const SimStats s = shownStats();
+        const bool live = !editing, bad = live && s.badParticles;
+        warn("bad", bad, withCommas(s.badParticles) + " grains are invalid or more than 1 km away. Try Reset.");
+        warn("room", live && !sim.room() && (tool == Tool::Pour || !run.streams.empty()),
+             custom ? "Particle limit reached. Reset to refill." : "Grain limit reached. Press Reset.");
+        for (const ParticleStream& stream : run.streams) {
+            const size_t i = stream.source - 1;
+            const bool capped = live && i < editor.setup.objects.size() && stream.rate < uint32_t(editor.setup.objects[i].rate);
+            warn("flow" + std::to_string(i), capped, !capped ? "" : editor.label(int(i)) + ": flow capped at " + withCommas(stream.rate) +
+                 " grains per second. Widen the outlet or increase launch speed.");
+        }
+        int weak = 0;
+        while (weak < scene.matCount && !((usedMask >> weak & 1) && params.mat[weak].weakened(1.0f / (60 * substeps), rMax))) ++weak;
+        const bool tooWeak = live && weak < scene.matCount;
+        warn("sticky", tooWeak, tooWeak ? std::string(scene.matName[weak]) + " needs a higher Quality under World to reach full stickiness." : "");
+        warn("surfaces", wrappable() && !skinFits, "Not enough graphics memory for surfaces. Try fewer grains.");
+        const bool splitting = live && fineSplit == split && split > 1, all = splitting && fineMost && picture.count;
+        warn("split memory", splitting && !fineMost, "Not enough graphics memory for upres.");
+        warn("split", all && !picture.fine, "This scene has too many grains for upres.");
+        snprintf(text, sizeof text, "Upres is at %dx. More would be too many grains to draw.", fine.each());
+        warn("split less", all && picture.fine && fine.each() < split, text);
+        // This one can come and go all the time. It has to last, and once dismissed it stays away until the next scene
+        if (!live || paused || clock.rate >= 0.97f) smoothAt = ImGui::GetTime();
+        snprintf(text, sizeof text, "Too heavy for real time. Running at %.*f%% of this speed.", clock.rate < 0.01f ? 2 : clock.rate < 0.1f ? 1 : 0, 100 * clock.rate);
+        if (ImGui::GetTime() - smoothAt > 1.5) warn("heavy", true, text);
+        return first;
+    }
+
+    void statusBar(float fps) {
+        const float height = ImGui::GetFrameHeight();
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {ui::px(10), 0});
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+        const bool open = ImGui::BeginViewportSideBar("##status", ImGui::GetMainViewport(), ImGuiDir_Down, height,
+                                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        if (open) {
+            const SimStats s = shownStats();
+            const bool bad = !editing && s.badParticles, slow = !editing && mapped;
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float r = ui::px(4);
+            ImGui::BeginGroup();
+            ImGui::GetWindowDrawList()->AddCircleFilled({p.x + r, p.y + height * 0.5f}, r, ImGui::GetColorU32(bad ? ui::kBad : slow ? ui::kWarn : ui::kGood));
+            ImGui::Dummy({2 * r, height});
+            ImGui::SameLine(0, ui::px(7));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(renderer->deviceName());
+            ImGui::EndGroup();
+            ui::tip(slow ? "This graphics card runs the simulation. The scene doesn't fit in its memory, so part of it is in system RAM and playback is slow."
+                         : "This graphics card runs the simulation.");
+            auto item = [](const ImVec4& color, const std::string& text) {
+                ImGui::SameLine(0, ui::px(22));
+                ImGui::TextColored(color, "%s", text.c_str());
+            };
+            const ImVec4 plain = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            if (!editing) {
+                item(plain, withCommas(sim.count()) + " grains");
+                item(plain, withCommas(std::min(s.awake, sim.count())) + " moving");
+            }
+            if (fps > 0) item(plain, std::to_string(std::lround(fps)) + " fps");
+            if (ImGui::GetTime() < statusUntil) item(ui::kGood, projectStatus);
+            if (const auto [key, text] = problem(); !key.empty()) {
+                // Comes last, but in a narrow window it covers the numbers instead of falling off the edge
+                ImGui::SameLine(0, ui::px(22));
+                const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+                const float end = ImGui::GetWindowWidth() - ui::px(12);
+                const float from = std::max(0.0f, std::min(ImGui::GetCursorPosX(), end - std::min(size.x, ui::px(420))));
+                ImGui::SetCursorPosX(from);
+                const float top = ImGui::GetStyle().FramePadding.y, width = std::min(size.x, end - from);
+                const ImVec2 at = ImGui::GetCursorScreenPos(), to(at.x + width, at.y + top + size.y);
+                ImDrawList* d = ImGui::GetWindowDrawList();
+                d->AddRectFilled({at.x - ui::px(8), at.y}, {at.x + end - from + ui::px(12), at.y + height}, ImGui::GetColorU32(ImGuiCol_MenuBarBg));
+                if (ImGui::InvisibleButton("warning", {width, height})) {
+                    if (key == "warning") warning.clear(); else dismissed.insert(key);
+                }
+                ui::tip((text + "\n\nClick to dismiss.").c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kWarn);
+                ImGui::RenderTextEllipsis(d, {at.x, at.y + top}, to, to.x, to.x, text.c_str(), nullptr, &size);
+                ImGui::PopStyleColor();
+            }
+        }
+        ImGui::End();
     }
 
     void pickMesh() {
-        userInteraction = true;
         try { importMesh(chooseMesh(window)); }
         catch (const std::exception& e) { warning = e.what(); }
     }
+    void addEmitter() {
+        editor.addNozzle();
+        editParticles();
+        userInteraction = true;
+        sel = {Selection::Object, editor.selected};
+    }
+
+    // ---- panels
+
+    // Everything but the bars. The mouse has been used in the 3D view by now
+    void panels(float drawMs) {
+        const int objects = (int)editor.setup.objects.size();
+        if ((sel.kind == Selection::Material && (editing || sel.index >= scene.matCount || !(usedMask >> sel.index & 1))) ||
+            (sel.kind == Selection::Object && (!custom || sel.index >= objects))) sel = {};
+        if (sel.kind == Selection::Object) editor.selected = sel.index;
+        if (showScene) scenePanel();
+        if (showProperties) propertiesPanel();
+        if (showTimeline) timelinePanel();
+        if (showPerformance) performancePanel(drawMs);
+        toolbar();
+        if (custom) editor.overlay(view(), canvas(), editing, sel.kind == Selection::Object);
+        hint();
+        // Only changed values count as an edit, not a selection, a moved panel or an open menu
+        if (ui::takeEdits()) userInteraction = true;
+        dialogs();
+        ui::takeEdits();
+    }
+
+    static bool beginPanel(const char* name, bool* open) {
+        ImGuiWindowClass plain;            // the tab has a button to close it already
+        plain.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoCloseButton;
+        ImGui::SetNextWindowClass(&plain);
+        ImGui::SetNextWindowSize({ui::px(300), ui::px(260)}, ImGuiCond_FirstUseEver);
+        const bool shown = ImGui::Begin(name, open);
+        if (!*open) ImGui::MarkIniSettingsDirty();
+        // A panel pulled loose is as long as the side it came from, so it would hang off the window
+        bool* docked = ImGui::GetStateStorage()->GetBoolRef(ImGui::GetID("docked"));
+        if (*docked && !ImGui::IsWindowDocked()) {
+            const ImVec2 size = ImGui::GetWindowSize();
+            ImGui::SetWindowSize({std::min(size.x, ui::px(420)), std::min(size.y, ui::px(360))});
+        }
+        *docked = ImGui::IsWindowDocked();
+        return shown;
+    }
 
     void scenePanel() {
-        ui::row("Scene");
-        if (ImGui::BeginCombo("##scene", custom ? "Custom scene" : presetName(preset))) {
-            if (ImGui::Selectable("Custom scene", custom) && !custom) editParticles();
-            for (int i = 0; i < (int)Preset::Count; ++i) {
-                if (ImGui::Selectable(presetName((Preset)i), !custom && preset == (Preset)i)) {
-                    if (custom) {
-                        // Check before discarding a custom setup. Preset::Count
-                        // marks the custom scene and has no built-in geometry.
-                        auto check = planScene((Preset)i, grains, budget());
-                        if (check.problem) { warning = check.problem; continue; }
-                        renderer->setColliders({});
-                        run = {};
-                        paused = editing = custom = false;
-                    }
-                    userInteraction=true;
-                    preset = (Preset)i;
-                    restart(false);
-                    substeps = scene.substeps;
-                }
+        if (!beginPanel("Scene", &showScene)) { ImGui::End(); return; }
+        if (ImGui::Button("Add")) ImGui::OpenPopup("add");
+        ImGui::SetNextWindowPos({ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + ui::px(2)});
+        if (ImGui::BeginPopup("add")) {
+            if (ImGui::MenuItem("Import mesh...")) pickMesh();
+            ui::tip("An OBJ or STL. You can also drop a file here");
+            if (ImGui::MenuItem("Emitter")) addEmitter();
+            ui::tip("A round outlet that releases grains. Rotate it to aim the stream");
+            ImGui::EndPopup();
+        }
+        if (!ImGui::BeginTable("list", 1, ImGuiTableFlags_ScrollY | ImGuiTableFlags_NoPadOuterX)) { ImGui::End(); return; }
+        Selection next = sel;
+        int remove = -1;
+        auto line = [&](Selection what, int depth, ui::Icon icon, const std::string& name, const char* kind = nullptr, const float* color = nullptr) {
+            ImGui::PushID(what.kind * 1000 + what.index);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            const float height = ImGui::GetFrameHeight(), width = ImGui::GetContentRegionAvail().x;
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const bool chosen = sel == what;
+            if (chosen) ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+            if (ImGui::Selectable("##row", chosen, ImGuiSelectableFlags_SpanAllColumns, {0, height})) next = what;
+            if (chosen) ImGui::PopStyleColor();
+            if (what.kind == Selection::Object && ImGui::BeginPopupContextItem("menu")) {
+                next = what;
+                if (ImGui::MenuItem("Remove")) remove = what.index;
+                ImGui::EndPopup();
             }
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const float size = ui::px(11), x = p.x + ui::px(6 + 16.0f * depth), from = x + size + ui::px(7), y = p.y + (height - ImGui::GetFontSize()) * 0.5f;
+            const ImU32 mark = color ? ImGui::GetColorU32({color[0], color[1], color[2], 1}) : chosen ? ImGui::GetColorU32(ui::kAccent) : IM_COL32(150, 156, 164, 255);
+            ui::drawIcon(d, icon, {x + size * 0.5f, p.y + height * 0.5f}, size, mark);
+            float end = p.x + width - ui::px(6);
+            const float text = ImGui::CalcTextSize(name.c_str()).x, note = kind ? ImGui::CalcTextSize(kind).x : 0;
+            if (kind && from + text + ui::px(12) + note < end) {
+                d->AddText({end - note, y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), kind);
+                end -= note + ui::px(12);
+            }
+            const ImVec2 full(text, ImGui::GetFontSize());
+            ImGui::RenderTextEllipsis(d, {from, y}, {end, y + full.y}, end, end, name.c_str(), nullptr, &full);
+            if (from + text > end) ui::tip(name.c_str());
+            ImGui::PopID();
+        };
+        line({Selection::Scene}, 0, ui::Icon::Scene, custom ? "Custom scene" : presetName(preset));
+        if (!editing)
+            for (int i = 0; i < scene.matCount; ++i)
+                if (usedMask >> i & 1) line({Selection::Material, i}, 1, ui::Icon::Material, scene.matName[i], nullptr, params.mat[i].color);
+        if (custom)
+            for (int i = 0; i < (int)editor.setup.objects.size(); ++i) {
+                static constexpr ui::Icon icons[] = {ui::Icon::Source, ui::Icon::Emitter, ui::Icon::Collider};
+                static constexpr const char* kinds[] = {"Source", "Emitter", "Collider"};
+                const ParticleObject& o = editor.setup.objects[i];
+                line({Selection::Object, i}, 1, icons[(int)o.role], editor.label(i), o.mesh ? kinds[(int)o.role] : nullptr);
+            }
+        line({Selection::World}, 0, ui::Icon::World, "World");
+        line({Selection::View}, 0, ui::Icon::View, "View");
+        ImGui::EndTable();
+        ImGui::End();
+        sel = next;
+        if (remove >= 0) {
+            editor.selected = remove;
+            removeObject();
+        }
+    }
+    void removeObject() {                  // the selected one
+        editor.remove();
+        editParticles();
+        userInteraction = true;
+        sel = {};
+    }
+
+    void propertiesPanel() {
+        if (beginPanel("Properties", &showProperties)) {
+            ImGui::PushID(sel.kind * 1000 + sel.index);
+            switch (sel.kind) {
+                case Selection::Scene: sceneProperties(); break;
+                case Selection::Material: materialProperties(sel.index); break;
+                case Selection::Object: objectProperties(); break;
+                case Selection::World: worldProperties(); break;
+                case Selection::View: viewProperties(); break;
+            }
+            ImGui::PopID();
+        }
+        ImGui::End();
+    }
+
+    void choosePreset(Preset p) {
+        if (custom) {
+            // Check before discarding a custom setup. Preset::Count
+            // marks the custom scene and has no built-in geometry.
+            auto check = planScene(p, grains, budget());
+            if (check.problem) { warning = check.problem; return; }
+            renderer->setColliders({});
+            run = {};
+            paused = editing = custom = false;
+        }
+        userInteraction = true;
+        preset = p;
+        restart(false);
+        substeps = scene.substeps;
+    }
+
+    void sceneProperties() {
+        if (!ui::beginRows("scene")) return;
+        ui::row("Preset");
+        if (ImGui::BeginCombo("##preset", custom ? "Custom scene" : presetName(preset))) {
+            if (ImGui::Selectable("Custom scene", custom) && !custom) editParticles();
+            for (int i = 0; i < (int)Preset::Count; ++i)
+                if (ImGui::Selectable(presetName((Preset)i), !custom && preset == (Preset)i)) choosePreset((Preset)i);
             ImGui::EndCombo();
         }
-        if (!custom) {
-            if (!typingGrains) snprintf(grainText, sizeof grainText, "%s", withCommas(grains).c_str());
-            ui::row("Grains");
-            ImGui::SetNextItemWidth(-ImGui::GetFrameHeight());
-            ImGui::InputText("##grains", grainText, sizeof grainText, ImGuiInputTextFlags_AutoSelectAll);
-            const bool typed = ImGui::IsItemDeactivatedAfterEdit();
-            typingGrains = ImGui::IsItemActive();
-            if (!pendingGrains && warning.empty() && !typingGrains)
-                ImGui::SetItemTooltip("Type a count such as 300k or 1.5M and press Enter.\nThis restarts the scene. More grains can slow playback.");
-            grainBoxMin = ImGui::GetItemRectMin();
-            grainBoxMax = ImGui::GetItemRectMax();
-            if (typed) {
-                if (const int n = parseGrains(grainText)) setGrains(n);
-                else warning = "Type a number of grains, such as 300k or 1.5M.";
-            }
-            ImGui::SameLine(0, 0);
-            if (ImGui::BeginCombo("##common grains", "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
-                for (int n : {50000, 100000, 250000, 500000, 1000000, 2000000, int(kMaxParticles)})
-                    if (n <= int(renderer->grainLimit()) && ImGui::Selectable(withCommas(n).c_str(), n == loadedGrains)) setGrains(n);
-                ImGui::EndCombo();
-            }
+        if (custom) {
+            if (editor.sceneRows(int(std::min(kMaxIndexedParticles, renderer->grainLimit())))) editParticles();
+        } else {
+            grainsRow();
             if (pendingGrains) {
-                ImGui::Text("Load %s grains?", withCommas(pendingGrains).c_str());
-                ImGui::TextDisabled("Needs about %.1f GB GPU and %.1f GB RAM", pendingPlan.gpu / 1e9, pendingPlan.ram / 1e9);
-                if (pendingPlan.storage.mapped) ImGui::TextDisabled("Uses system RAM. Expect slow playback.");
-                const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
-                if (ui::primary("Load scene", half)) { grains = pendingGrains; restart(false); }
-                loadButton = ImGui::GetItemRectMin();
-                loadButton.x += 15;
-                loadButton.y += 8;
-                ImGui::SameLine();
-                if (ImGui::Button("Cancel", {half, 0})) pendingGrains = 0;
+                ui::endRows();
+                loadQuestion();
+                if (!ui::beginRows("more")) return;
             }
         }
         if (!editing && usesDrySand()) {
             int choice = fasterSand;
             static constexpr const char* names[] = {"Realistic", "Faster"};
+            static constexpr const char* tips[] = {"Dry sand barely squashes or bounces when it lands. Changing this restarts the scene.",
+                                                   "Dry sand is a bit softer and needs half the physics steps. Changing this restarts the scene."};
             ui::row("Dry sand");
-            if (ui::segments("dry sand", &choice, names, 2)) setFasterSand(choice != 0);
-            ImGui::SetItemTooltip("Realistic sand barely squashes or bounces when it lands.\nFaster is a bit softer and needs half the substeps.\nChanging this restarts the scene.");
+            if (ui::segments("dry sand", &choice, names, tips, 2)) setFasterSand(choice != 0);
         }
-        if (custom) {
-            const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
-            if (ImGui::Button("Import mesh...", {half, 0})) pickMesh();
-            ImGui::SetItemTooltip("Add an OBJ or STL. You can also drop a file here.");
-            ImGui::SameLine();
-            if (ImGui::Button("+ Emitter", {half, 0})) { editor.addNozzle(); editParticles(); }
-            ImGui::SetItemTooltip("Add a round outlet. Rotate it to aim the stream.");
-        }
-        if (!warning.empty()) ui::note(ui::kWarn, warning.c_str());
-        if (ImGui::GetTime() < statusUntil) ui::note(ui::kGood, projectStatus.c_str());
+        if (custom && !editing && !run.streams.empty()) ui::row("Emit grains", &run.emitting, "Turn this off to stop all emitters.");
+        if (!editing && !scene.grips.empty())
+            ui::row("Pull speed", &pullSpeed, 0.0f, 5.0f, "%.2fx", "How fast the clamps move apart. 0 holds them still.");
+        ui::endRows();
     }
-
-    void playbackPanel() {
-        const float gap = ImGui::GetStyle().ItemSpacing.x, space = ImGui::GetContentRegionAvail().x - 2 * gap;
-        ImGui::BeginDisabled(editing && editor.setup.objects.empty());
-        if (ui::primary(editing ? "Simulate" : paused ? "Play" : "Pause", space * 0.5f)) play();
-        ImGui::SetItemTooltip(editing ? "Start from this setup (Space)" : "Play or pause (Space)");
+    void grainsRow() {
+        if (!typingGrains) snprintf(grainText, sizeof grainText, "%s", withCommas(grains).c_str());
+        ui::row("Grains");
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - gap);
+        ImGui::InputText("##grains", grainText, sizeof grainText, ImGuiInputTextFlags_AutoSelectAll);
+        const bool typed = ImGui::IsItemDeactivatedAfterEdit();
+        typingGrains = ImGui::IsItemActive();
+        if (!typingGrains) ui::tip("Type a count such as 300k or 1.5M and press Enter. This restarts the scene. More grains can slow playback.");
+        grainBoxMin = ImGui::GetItemRectMin();
+        grainBoxMax = ImGui::GetItemRectMax();
+        if (typed) {
+            if (const int n = parseGrains(grainText)) setGrains(n);
+            else warning = "Type a number of grains, such as 300k or 1.5M.";
+        }
+        ImGui::SameLine(0, gap);
+        if (ImGui::BeginCombo("##common grains", "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
+            for (int n : {50000, 100000, 250000, 500000, 1000000, 2000000, int(kMaxParticles)})
+                if (n <= int(renderer->grainLimit()) && ImGui::Selectable(withCommas(n).c_str(), n == loadedGrains)) setGrains(n);
+            ImGui::EndCombo();
+        }
+    }
+    void loadQuestion() {
+        ImGui::Dummy({0, ui::px(2)});
+        ImGui::TextWrapped("Load %s grains?", withCommas(pendingGrains).c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Needs about %.1f GB of graphics memory and %.1f GB of RAM.%s", pendingPlan.gpu / 1e9, pendingPlan.ram / 1e9,
+                           pendingPlan.storage.mapped ? " Part of it runs from system RAM, so expect slow playback." : "");
+        ImGui::PopStyleColor();
+        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+        const int wanted = pendingGrains;
+        const bool load = ui::primary("Load", half);
+        loadButton = ImGui::GetItemRectMin();
+        loadButton.x += 15;
+        loadButton.y += 8;
         ImGui::SameLine();
-        if (ImGui::Button("Step", {space * 0.25f, 0})) play(true);
-        ImGui::SetItemTooltip("Advance one frame ( . )");
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(editing);
-        if (ImGui::Button("Reset", {space * 0.25f, 0})) resetPlayback();
-        ImGui::SetItemTooltip("Back to the start (R)");
-        ImGui::EndDisabled();
-        if (editing) {
-            if (!editor.setup.objects.empty()) ImGui::TextDisabled("Simulate starts from this setup.");
-            return;
-        }
-        ui::row("Speed");
-        ImGui::SliderFloat("##speed", &speed, 0.05f, 2.0f, "%.2fx", kLogClamped);
-        if (clock.rate < 0.97f && !paused) {
-            char text[96];
-            snprintf(text, sizeof text, "Too heavy for real time. Running at %.*f%% of this speed.", clock.rate < 0.01f ? 2 : clock.rate < 0.1f ? 1 : 0, 100 * clock.rate);
-            ui::note(ui::kWarn, text);
-        }
+        if (ImGui::Button("Cancel", {half, 0})) pendingGrains = 0;
+        ImGui::Dummy({0, ui::px(2)});
+        if (load) loadGrains(wanted);
     }
 
-    void toolPanel() {
-        static constexpr const char* names[] = {"Grab", "Push ball", "Pour"};
-        int t = (int)tool;
-        ui::heading("Mouse tool");
-        if (ui::segments("tool", &t, names, 3)) tool = (Tool)t;
-        ImGui::SetItemTooltip("Drag with the left mouse button. Keys 1, 2 and 3 switch tools.");
-        ui::row(tool == Tool::Grab ? "Grab size" : tool == Tool::Ball ? "Ball size" : "Stream width");
-        if (tool == Tool::Grab) ImGui::SliderFloat("##grab", &grabRadius, 0.03f, 0.6f, "%.2f m", kClamped);
-        if (tool == Tool::Ball) ImGui::SliderFloat("##ball", &ballRadius, 0.04f, 0.6f, "%.2f m", kClamped);
-        if (tool == Tool::Pour) ImGui::SliderFloat("##stream", &pourWidth, 0.02f, 0.3f, "%.2f m", kClamped);
-        if (tool == Tool::Pour && !sim.room()) ui::note(ui::kWarn, "Grain limit reached, press Reset");
-    }
-
-    void materialPanel(int i) {
-        auto slider = [](const char* label, float* value, float lo, float hi, const char* format, ImGuiSliderFlags flags = kClamped) {
-            ui::row(label);
-            ImGui::PushID(label);
-            ImGui::SliderFloat("##value", value, lo, hi, format, flags);
-            ImGui::PopID();
-        };
+    void materialProperties(int i) {
         Material& m = params.mat[i];
-        const bool linked = linkMask >> i & 1;
-        ui::row("Color");
-        ImGui::ColorEdit3("##color", m.color, ImGuiColorEditFlags_NoInputs);
-        slider("Friction", &m.friction, 0.0f, 1.5f, "%.2f");
-        if (!linked) {
-            slider("Rolling resistance", &m.rolling, 0.0f, 1.5f, "%.2f");
-            ImGui::SetItemTooltip("How much the shape of the grains keeps them from rolling.\n0 is a smooth ball, 0.3 is sand.");
+        const bool linked = linkMask >> i & 1, moves = !(scene.gripped >> i & 1);   // grips move by themselves
+        const bool mud = scene.mat[i].model == Model::Mud;    // has its own law between its grains
+        if (ui::beginRows("material")) {
+            ui::rowColor("Color", m.color);
+            if (mud) ui::row("Thickness", &m.yield, 50.0f, 10000.0f, "%.0f Pa",
+                             "How hard you have to push before the mud flows. Low is runny and spreads out, high keeps its shape.", kLog);
+            else ui::row("Friction", &m.friction, 0.0f, 1.5f, "%.2f");
+            if (moves && !linked && !mud)
+                ui::row("Rolling resistance", &m.rolling, 0.0f, 1.5f, "%.2f",
+                        "How much the shape of the grains keeps them from rolling. 0 is a smooth ball, 0.3 is sand.");
+            if (moves) ui::row("Density", &m.density, 0.1f, 10.0f, "%.2f", nullptr, kLog);
+            ui::endRows();
         }
-        slider("Density", &m.density, 0.1f, 10.0f, "%.2f", kLogClamped);
-        if (linked) {
-            slider("Link stiffness", &m.linkStiffness, 1e3f, 1e9f, "%.1e", kLogClamped);
-            slider("Link damping", &m.linkDamping, 0.0f, 0.95f, "%.2f");
-            slider("Link breaks at", &m.linkBreak, 0.0f, 1.0f, m.linkBreak > 0 ? "%.3f stretch" : "never", kLogClamped);
+        if (!moves) return;
+        if (linked && ui::section("Links") && ui::beginRows("links")) {
+            ui::row("Stiffness", &m.linkStiffness, 1e3f, 1e9f, "%.1e", "Of the links that hold the grains together.", kLog);
+            ui::row("Damping", &m.linkDamping, 0.0f, 0.95f, "%.2f", "How fast the links stop swinging.");
+            ui::row("Breaks at", &m.linkBreak, 0.0f, scene.mat[i].model == Model::Flesh ? 4.0f : 1.0f, m.linkBreak > 0 ? "%.3f stretch" : "never",
+                    "How far a link can stretch before it breaks.", kLog);
+            ui::endRows();
         }
-        slider("Stickiness", &m.stick, 0.0f, 1.0f, m.stick > 0 ? "%.2f" : "dry");
-        if (m.stick > 0) slider("Tears at", &m.stickBreak, 0.005f, 0.5f, "%.3f stretch", kLogClamped);
+        if (!mud && ui::section("Sticking") && ui::beginRows("stickiness")) {
+            ui::row("Stickiness", &m.stick, 0.0f, 1.0f, m.stick > 0 ? "%.2f" : "dry");
+            if (m.stick > 0) ui::row("Tears at", &m.stickBreak, 0.005f, 0.5f, "%.3f stretch", nullptr, kLog);
+            ui::endRows();
+        }
     }
 
-    void worldPanel() {
-        ui::row("Gravity");
-        ImGui::SliderFloat("##gravity", &params.gravity, -5.0f, 25.0f, "%.1f", kClamped);
-        ui::row("Floor grip");
-        ImGui::SliderFloat("##grip", &params.wallFriction, 0.0f, 1.5f, "%.2f", kClamped);
-        ui::row("Air drag");
-        ImGui::SliderFloat("##drag", &params.airDrag, 0.0f, 5.0f, "%.2f", kClamped);
+    void objectProperties() {
+        ImGui::PushTextWrapPos(0);
+        ui::heading(editor.label(editor.selected).c_str());
+        ImGui::PopTextWrapPos();
+        if (editor.objectRows(editing ? nullptr : &run)) editParticles();
+        ImGui::Dummy({0, ui::px(2)});
+        if (ImGui::Button("Remove")) removeObject();
+    }
+
+    void worldProperties() {
+        if (ui::beginRows("world")) {
+            ui::row("Gravity", &params.gravity, -5.0f, 25.0f, "%.1f m/s\xC2\xB2");
+            ui::row("Floor grip", &params.wallFriction, 0.0f, 1.5f, "%.2f");
+            ui::row("Air drag", &params.airDrag, 0.0f, 5.0f, "%.2f");
+            ui::endRows();
+        }
+        if (editing || !ui::section("Simulation") || !ui::beginRows("simulation")) return;   // a new setup picks its own quality
         ImGui::BeginDisabled(custom && !run.streams.empty());
-        ui::row("Quality");
-        ImGui::SliderInt("##quality", &substeps, 6, kMaxSubsteps, "%d substeps", kLogClamped);
-        ImGui::SetItemTooltip("Physics steps per 1/60 s. Too few make sand squash and bounce.");
+        ui::row("Quality", &substeps, 6, kMaxSubsteps, "%d substeps", "Physics steps per 1/60 s. Too few make sand squash and bounce.", kLog);
         ImGui::EndDisabled();
-        for (int i = 0; i < scene.matCount; ++i)
-            if ((usedMask >> i & 1) && params.mat[i].weakened(1.0f / (60 * substeps), rMax)) {
-                ImGui::TextWrapped("%s needs more substeps to reach full stickiness.", scene.matName[i]);
-                break;
-            }
-        ImGui::Checkbox("Let resting sand sleep", &params.sleeping);
-        ImGui::SetItemTooltip("Grains at rest are skipped until something disturbs them.");
+        ui::row("Rest when still", &params.sleeping, "Grains at rest are skipped until something disturbs them.");
+        ui::endRows();
     }
 
-    void viewPanel() {
-        int c = (int)color;
-        ui::row("Color by");
-        if (ImGui::Combo("##color by", &c, "Material\0Speed\0Pressure\0Awake or resting\0")) color = (ColorMode)c;
-        ui::row("Crevice shading");
-        ImGui::SliderFloat("##crevices", &ao, 0.0f, 2.0f, "%.2f", kClamped);
-        ui::row("Render scale");
-        ImGui::SliderFloat("##render scale", &renderScale, 0.5f, 2.0f, "%.2fx", kClamped);
-        ImGui::SetItemTooltip("Above 1 smooths edges, costs drawing time.");
-        ImGui::Checkbox("Vsync", &vsync);
+    static constexpr const char* kShow[] = {"Grains", "Surfaces"};
+    static constexpr const char* kShowTips[] = {"Show every grain.",
+        "Wrap mud and solids in a skin instead of showing their grains. The physics stay the same. Needs Color by set to Material."};
+    void showSwitch() {
+        int choice = surfaces;
+        ImGui::BeginDisabled(color != ColorMode::Material || !skinFits);
+        if (ui::segments("show", &choice, kShow, kShowTips, 2)) {
+            surfaces = choice != 0;
+            userInteraction = true;
+        }
+        ImGui::EndDisabled();
     }
 
-    void statusPanel(float fps, float drawMs) {
-        const SimStats s = sim.stats();
-        if (s.badParticles) {
-            char text[96];
-            snprintf(text, sizeof text, "%u particles invalid or beyond 1 km, try Reset", s.badParticles);
-            ui::note({1, 0.4f, 0.3f, 1}, text);
+    void viewProperties() {
+        if (ui::beginRows("view")) {
+            int c = (int)color;
+            if (ui::rowChoice("Color by", &c, "Material\0Speed\0Pressure\0Awake or resting\0")) color = (ColorMode)c;
+            if (wrappable()) { ui::row("Show"); showSwitch(); }
+            ui::row("Upres", &split, 1, Split::kMost, split > 1 ? "%dx" : "off",
+                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and don't take longer.", kLog);
+            if (!editing && picture.fine) ui::rowText("Shown as", withCommas(picture.count) + " grains");
+            ui::row("Crevice shading", &ao, 0.0f, 2.0f, "%.2f");
+            if (custom && !editing && !run.streams.empty()) ui::row("Show emitters", &editor.guides);
+            ui::endRows();
         }
-        if (custom) ImGui::TextDisabled("%s grains", withCommas(sim.count()).c_str());
-        else ImGui::TextDisabled("%s grains, %s moving", withCommas(sim.count()).c_str(), withCommas(s.awake).c_str());
-        if (sim.linkCount()) ImGui::TextDisabled("%s links, %s broken", withCommas(sim.linkCount()).c_str(), withCommas(s.brokenLinks).c_str());
-        if (s.stickyLinks) ImGui::TextDisabled("%s stuck contacts", withCommas(s.stickyLinks).c_str());
-        if (fps > 0) ImGui::TextDisabled("%.0f fps, physics %.1f ms, drawing %.1f ms", fps, physicsMs, drawMs);
-        else ImGui::TextDisabled("Physics %.1f ms, drawing %.1f ms", s.gpuMs, drawMs);
-        if (mapped) ImGui::TextDisabled("Using system RAM for this scene");
+        if (!ui::section("Drawing") || !ui::beginRows("drawing")) return;
+        ui::row("Render scale", &renderScale, 0.5f, 2.0f, "%.2fx", "Above 1 smooths edges, costs drawing time.");
+        ImGui::PushID("vsync");            // belongs to this computer, not to the project
+        ui::row("Vsync", "Shows each picture for a whole refresh of the screen, so it never tears.");
+        ImGui::Checkbox("##v", &vsync);
+        ImGui::PopID();
+        ui::endRows();
     }
 
-    void panel(float fps, float drawMs, const char* gpu) {
-        const float margin = ui::px(12), width = ui::px(350);
-        ImGui::SetNextWindowPos({margin, margin}, ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints({width, 0}, {width, std::max(ui::px(160), ImGui::GetIO().DisplaySize.y - 2 * margin)});
-        ImGui::Begin(editing ? "Set up particles###panel" : "Granularity " GRANULARITY_VERSION "###panel", nullptr,
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_MenuBar);
-        menus(gpu);
-        scenePanel();
-        ImGui::Separator();
-        playbackPanel();
-        if (custom) {
-            if (!editing && !run.streams.empty()) {
-                if (!sim.room()) ui::note(ui::kWarn, "Particle limit reached. Reset to refill.");
-                else ImGui::Checkbox("Emit particles", &run.emitting);
-            }
-            if (!editing && !run.notice.empty()) ImGui::TextWrapped("%s", run.notice.c_str());
-            ImGui::Separator();
-            if (editor.settings(int(std::min(kMaxIndexedParticles, renderer->grainLimit())), editing ? nullptr : &run)) editParticles();
-            if (!editing && !run.streams.empty()) ImGui::Checkbox("Show emitters", &editor.guides);
-            editor.overlay(view(), editing);
+    void timelinePanel() {
+        if (!beginPanel("Timeline", &showTimeline)) { ImGui::End(); return; }
+        const float tight = ui::px(2), apart = ui::px(14);
+        const double at = playhead();
+        const int frame = wholeFrame(at);
+        const char* none = noFrames.empty() ? "" : noFrames.c_str();
+        auto button = [&](const char* id, ui::Icon icon, const char* text, bool enabled, bool active = false, float width = 0) {
+            ImGui::BeginDisabled(!enabled);
+            const bool pressed = ui::iconButton(id, icon, enabled || !*none ? text : none, active, width);
+            ImGui::EndDisabled();
+            ImGui::SameLine(0, tight);
+            return pressed;
+        };
+        const bool ready = !editing || !editor.setup.objects.empty();
+        if (button("start", ui::Icon::Start, "First frame (Home)", timeline.on())) pauseAt(timeline.first());
+        if (button("back", ui::Icon::Back, "One frame back ( , )", timeline.on())) stepBack();
+        if (button("play", paused ? ui::Icon::Play : ui::Icon::Pause, editing ? "Start from this setup (Space)" : !paused ? "Pause (Space)" :
+                   player.live && !player.ended ? "Simulate (Space)" : "Play (Space)", ready, !paused, ui::px(44))) play();
+        if (button("forward", ui::Icon::Forward, "One frame forward ( . )", ready)) stepForward();
+        if (button("end", ui::Icon::End, "The newest frame, where the simulation goes on (End)", timeline.on() && !player.live)) toNewest();
+        if (button("loop", ui::Icon::Loop, "Repeat the shot", timeline.on() || editing, loop)) { loop = !loop; userInteraction = true; }
+
+        ImGui::SameLine(0, apart);
+        const float width = ui::px(84);
+        if (editing) {
+            ImGui::BeginDisabled(!ready);
+            if (ui::primary("Simulate###bake", width)) play();
+            ImGui::EndDisabled();
+            ui::tip("Start from this setup (Space)");
+        } else if (player.baking) {
+            if (ImGui::Button("Cancel###bake", {width, 0})) player.baking = false;
+            ui::tip("Stop simulating (Esc). The finished frames stay");
+        } else {
+            ImGui::BeginDisabled(!timeline.on() || baked());
+            if (ui::primary("Bake###bake", width)) bake();
+            ImGui::EndDisabled();
+            ui::tip(*none ? none : baked() ? "All frames of the shot are there" : "Simulate the rest of the shot as fast as possible, then play it smoothly (B)");
         }
-        ImGui::Separator();
-        if (editing) ImGui::TextDisabled("Right drag to orbit, middle drag to pan");
-        else {
-            toolPanel();
-            ImGui::Spacing();
-            // Only the first starts open: two or three would push the rest off the screen
-            for (int i = 0, open = !custom; i < scene.matCount; ++i) {
-                if (!(usedMask >> i & 1)) continue;
-                ImGui::PushID(i);
-                if (ui::section(scene.matName[i], std::exchange(open, 0))) materialPanel(i);
-                ImGui::PopID();
-            }
-            if (ui::section("World")) worldPanel();
-            if (ui::section("View")) viewPanel();
-            ImGui::Spacing();
-            if (ImGui::Button("Export to Blender...", {-FLT_MIN, 0})) openExport = true;
-            ImGui::SetItemTooltip("Save a render-ready Blender scene with the current camera and materials.");
-            statusPanel(fps, drawMs);
+        ImGui::SameLine(0, ui::px(6));
+        ImGui::BeginDisabled(editing);
+        if (ImGui::Button("Reset")) resetPlayback();
+        ImGui::EndDisabled();
+        ui::tip("Start over and forget all frames (R)");
+
+        ImGui::SameLine(0, apart);
+        ImGui::AlignTextToFramePadding();
+        // Keeps its place while the number gets longer
+        const float digits = ImGui::CalcTextSize(std::to_string(frame).c_str()).x, start = ImGui::GetCursorPosX(), end = start + std::max(ImGui::CalcTextSize("0000").x, digits);
+        ImGui::SetCursorPosX(end - digits);
+        ui::heading(std::to_string(frame).c_str());
+        ImGui::SameLine(end + ui::px(6));
+        ImGui::TextDisabled("/");
+        ImGui::SameLine(0, ui::px(5));
+        ImGui::SetNextItemWidth(ui::px(52));
+        ui::drag("##length", &length, 2, kShortestShot, kLongestShot);
+        ui::tip("Frames in the shot, 60 for each second. Bake simulates that many and Repeat goes back from there. Drag it, or double-click to type");
+        auto room = [&](float after) {         // for the next item. What doesn't fit is left out
+            ImGui::SameLine(0, after);
+            return ImGui::GetContentRegionAvail().x;
+        };
+        const float slider = ui::px(120), label = ImGui::CalcTextSize("Speed").x + ImGui::GetStyle().ItemSpacing.x, clockWidth = ImGui::CalcTextSize("000.000 s").x;
+        if (room(ui::px(8)) > clockWidth + slider + 2 * apart) {
+            const float x = ImGui::GetCursorPosX();
+            ImGui::TextDisabled("%.3f s", at / 60);
+            ImGui::SameLine(x + clockWidth);
         }
-        exportPanel();
+        if (room(apart) > slider + label + ui::px(110)) {
+            ImGui::TextDisabled("Speed");
+            ImGui::SameLine();
+        }
+        ImGui::SetNextItemWidth(std::min(slider, std::max(ImGui::GetContentRegionAvail().x - ui::px(42), ui::px(40))));
+        if (ui::slider("##speed", &speed, 0.05f, 2.0f, "%.2fx", kLog))
+            for (float nice : {0.1f, 0.25f, 0.5f, 1.0f}) if (std::abs(speed / nice - 1) < 0.05f) speed = nice;
+        ui::tip("Slow motion or fast forward");
+        Hold* held = timeline.on() ? holdOn(frame) : nullptr;
+        if (room(ui::px(10)) > ui::px(30)) {
+            if (button("hold", ui::Icon::Hold, held ? "Remove the hold on this frame" : "Hold playback on this frame for a second", timeline.on(), held)) {
+                userInteraction = true;
+                if (held) holds.erase(holds.begin() + (held - holds.data()));
+                else {
+                    holds.push_back({frame, 1});
+                    std::sort(holds.begin(), holds.end(), [](const Hold& a, const Hold& b) { return a.frame < b.frame; });
+                    if (!paused && player.held != frame) { player.held = frame; player.holdLeft = 1; }
+                }
+                held = holdOn(frame);
+            }
+            if (held && room(tight) > ui::px(64)) {
+                ImGui::SetNextItemWidth(ui::px(60));
+                ui::drag("##holdtime", &held->seconds, 0.02f, 0.05f, 60, "%.2f s");
+                ui::tip("How long playback stays here");
+            }
+        }
+        if (const float left = room(apart); player.baking && left > ui::px(90)) {
+            const std::string text = "Frame " + std::to_string(timeline.newest()) + " of " + std::to_string(length);
+            ImGui::ProgressBar(float(timeline.newest()) / length, {std::min(left, ui::px(200)), 0}, text.c_str());
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
+        frameTrack(at);
         ImGui::End();
+    }
+
+    // The frames there are, when links broke, how much was moving, holds and the playhead
+    void frameTrack(double at) {
+        const ImVec2 p = ImGui::GetCursorScreenPos(), size(std::max(ImGui::GetContentRegionAvail().x, 50.0f), std::max(ImGui::GetContentRegionAvail().y, ui::px(38)));
+        ImGui::InvisibleButton("track", size);
+        track = {p.x + ui::px(8), p.y, size.x - 2 * ui::px(8), size.y};
+        ImDrawList* d = ImGui::GetWindowDrawList();
+        const float mouse = ImGui::GetIO().MousePos.x, top = p.y + ui::px(17), bottom = p.y + size.y, pad = ui::px(8), left = track.x, span = track.width;
+        const int first = std::max(timeline.first(), 0), newest = std::max(timeline.newest(), 0);
+        // One shot, or as many as it takes when playing went on
+        const int from = first / length * length;
+        int shots = 1;
+        while (from + int64_t(shots) * length < std::max(double(newest), at)) shots *= 2;
+        const double frames = double(shots) * length;
+        const auto xOf = [&](double f) { return left + float((f - from) / frames) * span; };
+        const auto frameAt = [&](float x) { return from + int(std::lround((x - left) / span * frames)); };
+        const ImU32 faint = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        d->AddRectFilled({p.x, top}, {p.x + size.x, bottom}, IM_COL32(24, 25, 27, 255), ui::px(4));
+        d->PushClipRect(p, {p.x + size.x, bottom}, true);
+        if (timeline.on()) {
+            d->AddRectFilled({xOf(first), top}, {xOf(std::max<double>(newest, player.live ? at : 0)), bottom}, IM_COL32(255, 255, 255, 13));
+            // A bar for each frame, or for a few of them when they get too thin. Broken links are on a square root scale,
+            // so that single cracks show next to an impact
+            const auto& activity = timeline.activity();
+            const int last = std::min(newest, int(activity.size()) - 1);
+            const float step = span / float(frames), floor = bottom - ui::px(6), room = floor - top - ui::px(6);
+            const int each = std::max(1, int(std::ceil(ui::px(2) / step)));
+            const float wide = each * step;
+            struct Bar { float moving = 0, broken = 0; int frame = 0; };
+            static std::vector<Bar> bars;
+            bars.clear();
+            Bar most{1, 1};
+            for (int f = first / each * each; f <= last; f += each) {
+                Bar bar;
+                bar.frame = f;
+                int n = 0;
+                for (int k = std::max(f, first); k <= std::min(f + each - 1, last); ++k, ++n) {
+                    bar.moving += activity[k].moving;
+                    bar.broken += activity[k].broken;
+                }
+                bar.moving /= std::max(n, 1);
+                most = {std::max(most.moving, bar.moving), std::max(most.broken, bar.broken)};
+                bars.push_back(bar);
+            }
+            for (const Bar& bar : bars) {
+                const float x = xOf(bar.frame - 0.5), x0 = std::max(x, xOf(first)), x1 = std::min(x + wide, xOf(last));
+                if (bar.moving > 0) d->AddRectFilled({x0, floor - bar.moving / most.moving * room}, {x1, floor}, IM_COL32(255, 255, 255, 20));
+                if (bar.broken <= 0) continue;
+                const float h = std::max(2.0f, std::sqrt(bar.broken / most.broken) * room), gap = wide > ui::px(3) ? wide * 0.14f : 0;
+                d->AddRectFilled({x0 + gap, floor - h}, {x1 - gap, floor}, IM_COL32(240, 106, 44, 175));
+            }
+            d->AddRectFilled({xOf(first), bottom - ui::px(3)}, {xOf(newest), bottom - ui::px(1)}, ImGui::GetColorU32(baked() ? ui::kGood : ui::kWarn));
+            if (from + frames > length && from < length) d->AddLine({xOf(length), top}, {xOf(length), bottom}, IM_COL32(255, 255, 255, 50));
+        }
+        int every = 1;
+        for (int n : {1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 3000, 6000, 12000, 30000, 60000, 600000})
+            if (span / frames * (every = n) > ui::px(42)) break;
+        const float tiny = ImGui::GetFontSize() * 0.8f;
+        for (int64_t f = (from + every - 1) / every * every; f <= from + frames; f += every) {
+            const std::string text = std::to_string(f);
+            const float x = xOf(double(f)), wide = ImGui::GetFont()->CalcTextSizeA(tiny, FLT_MAX, 0, text.c_str()).x;
+            d->AddLine({x, top - ui::px(4)}, {x, top}, IM_COL32(255, 255, 255, 70));
+            d->AddText(ImGui::GetFont(), tiny, {std::min(x + ui::px(2), p.x + size.x - wide), p.y}, faint, text.c_str());
+        }
+        for (const Hold& h : holds) {
+            const float x = xOf(h.frame);
+            d->AddLine({x, top}, {x, bottom}, IM_COL32(240, 200, 90, 160), ui::px(1.5f));
+            ui::drawIcon(d, ui::Icon::Hold, {x, bottom - ui::px(12)}, ui::px(11), IM_COL32(240, 200, 90, 255));
+        }
+        if (timeline.on()) {
+            const float x = xOf(at);
+            const ImU32 color = ImGui::GetColorU32(ui::kAccent);
+            d->AddLine({x, top}, {x, bottom}, color, ui::px(2));
+            d->AddRectFilled({x - ui::px(5), top - ui::px(7)}, {x + ui::px(5), top + ui::px(2)}, color, ui::px(2));
+        } else {
+            const char* text = editing ? "Simulate to fill the timeline." : noFrames.c_str();
+            const ImVec2 wide = ImGui::CalcTextSize(text);
+            d->AddText({p.x + std::max((size.x - wide.x) / 2, pad), (top + bottom - wide.y) / 2}, faint, text);
+        }
+        d->PopClipRect();
+        if (!timeline.on()) return;
+        if (ImGui::IsItemActive()) {
+            const int f = std::max(frameAt(mouse), first);
+            if (f >= newest && !player.baking) paused = true, toNewest();   // where the tools work
+            else if (f != wholeFrame(at) || !paused) pauseAt(f);
+        } else if (const int f = frameAt(mouse); f >= first && f <= newest && f < int(timeline.activity().size()) && ImGui::BeginItemTooltip()) {
+            const Timeline::Activity now = timeline.activity()[f];
+            ImGui::Text("Frame %d, %.3f s", f, f / 60.0);
+            ImGui::TextDisabled("%s grains moving", withCommas(now.moving).c_str());
+            if (now.broken) ImGui::TextDisabled("%s links broke", withCommas(now.broken).c_str());
+            ImGui::EndTooltip();
+        }
+    }
+    Area track;                            // on the screen, from its first frame to the last
+    static int wholeFrame(double at) { return int(at + 1e-6); }
+
+    void performancePanel(float drawMs) {
+        if (beginPanel("Performance", &showPerformance) && ui::beginRows("performance", false)) {
+            const SimStats s = shownStats();
+            char text[64];
+            auto ms = [&](float value) { snprintf(text, sizeof text, "%.1f ms", value); return std::string(text); };
+            uint64_t device, host;
+            sim.memoryUsage(device, host);
+            auto size = [&](uint64_t bytes) { snprintf(text, sizeof text, "%.2f GB", bytes / 1e9); return std::string(text); };
+            ui::rowText("Physics", ms(window ? physicsMs : s.gpuMs), "Time per frame that the graphics card simulates");
+            ui::rowText("Drawing", ms(drawMs), "Time per frame that the graphics card draws");
+            if (sim.linkCount()) ui::rowText("Links", withCommas(sim.linkCount()) + ", " + withCommas(s.brokenLinks) + " broken", "They hold the grains of solids together");
+            ui::rowText("Stuck contacts", withCommas(s.stickyLinks), "Grains that stick to each other");
+            ui::rowText("GPU memory", size(device), "Of this simulation");
+            ui::rowText("System RAM", host ? size(host) : "Not used", "Used by scenes that don't fit in graphics memory. They play much slower");
+            ui::rowText("Timeline", timeline.on() ? size(timeline.memory()) : "Off", "System RAM for past frames. The oldest ones go when it gets too much");
+            ui::endRows();
+        }
+        ImGui::End();
+    }
+
+    // Over the top of the 3D view. What doesn't fit in one line goes on in the next
+    void toolbar() {
+        const float margin = ui::px(10), room = area.width - 2 * margin;
+        if (room < ui::px(60)) return;
+        ImGui::SetNextWindowPos({area.x + margin, area.y + margin});
+        ImGui::SetNextWindowSizeConstraints({0, 0}, {room, std::max(area.height - 2 * margin, 1.0f)});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, {1, 1});
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(44, 45, 48, 225));
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(44, 45, 48, 225));
+        ImGui::Begin("##tools", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
+        ImGui::PopStyleVar(2);             // tooltips and lists keep theirs
+        float used = 0;
+        auto place = [&](float width) {
+            width = std::min(width, room);
+            if (used > 0 && used + margin + width <= room) { ImGui::SameLine(0, margin); used += margin + width; }
+            else used = width;
+            ImGui::SetNextItemWidth(width);
+        };
+        ImGui::BeginDisabled(editing || !player.live);
+        static constexpr const char* names[] = {"Grab", "Push ball", "Pour"};
+        static constexpr const char* tips[] = {"Drag grains with the left mouse button (1)", "Push a ball through the grains with the left mouse button (2)",
+                                               "Hold the left mouse button to pour grains (3)"};
+        int t = (int)tool;
+        place(ui::segmentsWidth(names, 3));
+        if (ui::segments("tool", &t, names, tips, 3)) tool = (Tool)t;
+        place(ui::px(130));
+        if (tool == Tool::Grab) ui::slider("##grab", &grabRadius, 0.03f, 0.6f, "Size %.2f m");
+        if (tool == Tool::Ball) ui::slider("##ball", &ballRadius, 0.04f, 0.6f, "Size %.2f m");
+        if (tool == Tool::Pour) ui::slider("##stream", &pourWidth, 0.02f, 0.3f, "Width %.2f m");
+        ui::tip(tool == Tool::Grab ? "Radius of what you grab" : tool == Tool::Ball ? "Radius of the ball" : "Radius of the stream");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(editing);
+        static constexpr const char* colors[] = {"Color by material", "Color by speed", "Color by pressure", "Awake or resting"};
+        place(ui::px(160));
+        if (ImGui::BeginCombo("##color", colors[(int)color])) {
+            for (int i = 0; i < 4; ++i)
+                if (ImGui::Selectable(colors[i], (int)color == i) && (int)color != i) {
+                    color = (ColorMode)i;
+                    userInteraction = true;
+                }
+            ImGui::EndCombo();
+        }
+        if (wrappable()) {
+            place(ui::segmentsWidth(kShow, 2));
+            showSwitch();
+        }
+        ImGui::EndDisabled();
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+    }
+
+    // What to do next, at the bottom of the 3D view
+    void hint() const {
+        const char* text = !player.live ? paused && !player.baking ? "This is an earlier frame. Tools and settings work on the newest one, press End to go there." : "" :
+                           !custom ? "" : !editing ? (sim.count() ? "" : run.notice.c_str()) : editor.setup.objects.empty() ? "Drop an OBJ or STL here, or choose Add in the Scene panel." :
+                           "Simulate starts from this setup. Right-drag to orbit, middle-drag to pan.";
+        const float wrap = area.width - ui::px(44);
+        if (!*text || wrap < ui::px(60)) return;
+        const ImVec2 size = ImGui::CalcTextSize(text, nullptr, false, wrap), at(area.x + ui::px(18), area.y + area.height - size.y - ui::px(15));
+        ImDrawList* d = ImGui::GetBackgroundDrawList();
+        d->AddRectFilled({at.x - ui::px(8), at.y - ui::px(5)}, {at.x + size.x + ui::px(8), at.y + size.y + ui::px(5)}, IM_COL32(18, 19, 21, 205), ui::px(5));
+        d->AddText(ImGui::GetFont(), ImGui::GetFontSize(), at, ImGui::GetColorU32(ImGuiCol_Text), text, nullptr, wrap);
     }
 
     static std::string withCommas(uint32_t v) {
@@ -1355,6 +2531,18 @@ static GLFWmonitor* nvidiaMonitor() {
     return glfwGetPrimaryMonitor();
 }
 
+// Where the panels are is kept beside the crash log
+static std::string layoutPath() {
+    wchar_t base[32768];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, 32768);
+    if (!n || n >= 32768) return {};
+    const std::filesystem::path folder = std::filesystem::path(base) / L"Granularity";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const auto path = (folder / L"layout.ini").u8string();
+    return ec ? std::string() : std::string(path.begin(), path.end());
+}
+
 int wmain(int argc, wchar_t** argv) try {
     auto utf8 = [](const wchar_t* value) {
         int n = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
@@ -1367,7 +2555,12 @@ int wmain(int argc, wchar_t** argv) try {
     // --stress 1 switches scenes, grain counts and tools in the window by itself, then quits.
     // --stress 4 exercises a requested count in the live loop, then shrinks it.
     // --stress 5 orbits the camera for --seconds of live playback and prints how long frames took.
+    // --stress 6 goes back and forth on the timeline and checks where it ends up.
+    // --frame n shows this frame from the past after --seconds (with --shot).
+    // --timeline 0 keeps no past frames.
     // --type text types into the grain box (with --shot).
+    // --panel 0 leaves everything but the 3D view out of the picture (with --shot).
+    // --surfaces 1 shows surfaces instead of grains where a material has one.
     // --demo 1 sweeps the push ball through the scene after 1.5 s, --demo 2 pours at the center,
     // --demo 3 grabs what is in the middle of the picture and lifts it.
     std::string shot, typed, title = "Granularity " GRANULARITY_VERSION;
@@ -1376,8 +2569,10 @@ int wmain(int argc, wchar_t** argv) try {
     BlenderExport output;
     if (argc==2 && !_wcsicmp(std::filesystem::path(argv[1]).extension().c_str(),L".gran")) openFile=argv[1];
     float seconds = 2.0f;
-    int width = 1920, height = 1080, preset = 0, grains = 250000, colorMode = 0, demo = 0, stress = 0;
+    int width = 1920, height = 1080, preset = 0, grains = 250000, colorMode = 0, demo = 0, stress = 0, split = 1;
     float yaw = 0.6f, pitch = 0.42f, zoom = 1.0f, scale = 1.0f, uiScale = 1.0f;
+    bool panel = true, surfaces = false, keepFrames = true;
+    double frame = -1;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = utf8(argv[i]), value = utf8(argv[i+1]);
         const char* v = value.c_str();
@@ -1403,9 +2598,14 @@ int wmain(int argc, wchar_t** argv) try {
         else if (k == "--scale") scale = (float)atof(v);
         else if (k == "--ui-scale") uiScale = std::clamp((float)atof(v), 0.5f, 4.0f);
         else if (k == "--type") typed = v;
+        else if (k == "--panel") panel = atoi(v) != 0;
         else if (k == "--stress") stress = atoi(v);
         else if (k == "--demo") demo = atoi(v);
         else if (k == "--color") colorMode = atoi(v);
+        else if (k == "--timeline") keepFrames = atoi(v) != 0;
+        else if (k == "--frame") frame = atof(v);
+        else if (k == "--surfaces") surfaces = atoi(v) != 0;
+        else if (k == "--split") split = std::clamp(atoi(v), 1, Split::kMost);
         else { fprintf(stderr, "Unknown option %s\n", k.c_str()); return 1; }
     }
 
@@ -1431,10 +2631,19 @@ int wmain(int argc, wchar_t** argv) try {
     }
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    if (window) glfwGetWindowContentScale(window, &uiScale, nullptr);
+    // Smaller than this and controls would no longer fit
+    auto limitSize = [&] { glfwSetWindowSizeLimits(window, int(640 * uiScale), int(360 * uiScale), GLFW_DONT_CARE, GLFW_DONT_CARE); };
+    if (window) {
+        glfwGetWindowContentScale(window, &uiScale, nullptr);
+        limitSize();
+    }
     ui::loadFonts(uiScale);
     ui::setScale(uiScale);
-    ImGui::GetIO().IniFilename = nullptr;
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+    const std::string layoutFile = window && !stress ? layoutPath() : "";   // tests always start from the usual layout
+    io.IniFilename = layoutFile.empty() ? nullptr : layoutFile.c_str();
     if (window) ImGui_ImplGlfw_InitForVulkan(window, true);
 
     {
@@ -1457,7 +2666,11 @@ int wmain(int argc, wchar_t** argv) try {
         app->preset = (Preset)preset;
         app->grains = grains;
         app->color = (ColorMode)colorMode;
+        app->surfaces = surfaces;
+        app->split = split;
+        app->keepFrames = keepFrames;
         app->renderScale = scale;
+        app->rememberSwitches();
         if (!openFile.empty()) {
             app->openProject(openFile);
         } else if (imports.empty()) {
@@ -1488,9 +2701,10 @@ int wmain(int argc, wchar_t** argv) try {
                 auto* state=static_cast<App*>(glfwGetWindowUserPointer(w));
                 for (int i=0; i<count; ++i) state->dropped.push_back(std::filesystem::u8path(paths[i]));
             });
+            app->settle(0);
             if (stress < 4) glfwShowWindow(window);
             auto last = std::chrono::steady_clock::now();
-            float fps = 60;
+            float fps = 60, usual = 1.0f / 60;   // the time between frames, which can be uneven
             int liveFrames = 0;
             std::vector<float> frameMs;
             double liveFor = 0;
@@ -1510,25 +2724,29 @@ int wmain(int argc, wchar_t** argv) try {
                 }
                 ren.setVsync(app->vsync);
                 ren.setScale(app->renderScale);
-                if (ren.beginFrame() < 0) { glfwWaitEventsTimeout(0.1); last = std::chrono::steady_clock::now(); continue; }
+                if (ren.beginFrame() < 0) {        // minimized
+                    if (app->player.baking) app->bakeFor(50); else glfwWaitEventsTimeout(0.1);
+                    last = std::chrono::steady_clock::now(); continue; }
                 auto now = std::chrono::steady_clock::now();
                 double dt = std::chrono::duration<double>(now - last).count();
                 last = now;
-                fps += 0.05f * ((float)(1.0 / std::max(dt, 1e-4)) - fps);
+                usual += 0.05f * ((float)std::clamp(dt, 1e-4, 0.1) - usual);
+                fps = 1 / usual;
 
                 // Another monitor can have another scale
                 float shown = uiScale;
                 glfwGetWindowContentScale(window, &shown, nullptr);
-                if (shown != uiScale) ui::setScale(uiScale = shown);
+                if (shown != uiScale) {
+                    ui::setScale(uiScale = shown);
+                    limitSize();
+                }
                 ImGui_ImplVulkan_NewFrame();
                 ImGui_ImplGlfw_NewFrame();
                 ImGui::NewFrame();
+                app->dock(fps);
                 app->keys();
                 app->mouse();
-                // Mark edits after processing the Open button, so a fresh
-                // launch can open a project without a redundant prompt.
-                app->panel(fps, ren.gpuMs(), ren.deviceName());
-                if (ImGui::IsAnyItemActive() && !app->fileControlActive) app->userInteraction=true;
+                app->panels(ren.gpuMs());
                 ImGui::Render();
 
                 if (stress == 5) {
@@ -1559,6 +2777,8 @@ int wmain(int argc, wchar_t** argv) try {
                             fatal("Could not release the large scene.");
                         glfwSetWindowShouldClose(window, 1);
                     }
+                } else if (stress == 6) {
+                    if (!app->tour()) glfwSetWindowShouldClose(window, 1);
                 } else if (stress && !app->stress(stress, fps)) glfwSetWindowShouldClose(window, 1);
                 app->playFrame(dt);
                 app->draw(ren);
@@ -1570,19 +2790,33 @@ int wmain(int argc, wchar_t** argv) try {
             ImGui::GetIO().DisplaySize = {(float)width, (float)height};
             const int frames = std::max(1, (int)(seconds * 60));
             float drawMs = 0;
+            if (frame >= 0) app->startTimeline();
+            if (panel) app->settle(0);
             auto start = std::chrono::steady_clock::now();
-            for (int f = 0; f < frames; ++f) {
+            for (int f = 0; f < frames + (frame >= 0); ++f) {
                 ren.beginFrame();
                 drawMs = ren.gpuMs();
                 if (!typed.empty()) app->typeGrains(typed.c_str(), f);
                 ImGui_ImplVulkan_NewFrame();
                 ImGui::NewFrame();
-                app->panel(0, drawMs, ren.deviceName());
+                if (panel) {
+                    app->dock(0);
+                    app->panels(drawMs);
+                }
                 ImGui::Render();
-                if (demo) app->demo(demo, f);
-                if (seconds>0 || openFile.empty()) app->simulate(app->substeps);
-                app->stage();
-                app->show();
+                if (f == frames) {
+                    app->pauseAt(frame);
+                    app->playPast(0, 0);
+                    if (panel) {               // again, now with that frame
+                        app->settle(drawMs);
+                        ImGui::Render();
+                    }
+                } else {
+                    if (demo) app->demo(demo, f);
+                    if (seconds>0 || openFile.empty()) app->simulate(app->substeps);
+                    app->stage();
+                    app->show();
+                }
                 app->draw(ren);
             }
             app->sim.finish();
@@ -1590,6 +2824,9 @@ int wmain(int argc, wchar_t** argv) try {
             double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             printf("%u particles: %.3f fps over %d frames, each 1/60 s of simulation, %u invalid, %s\n",
                    app->sim.count(), frames / took, frames, app->sim.stats().badParticles, app->mapped ? "GPU + RAM" : "GPU");
+            if (app->picture.fine)
+                printf("Shown as %u small grains, %d for each one, made in %.2f ms with %.0f MB\n",
+                       app->picture.count, app->fine.each(), app->fineMs, app->fine.memory() / 1e6);
             if (app->loadedPreset == Preset::Shatter) {
                 uint64_t device, host;
                 app->sim.memoryUsage(device, host);
@@ -1610,6 +2847,8 @@ int wmain(int argc, wchar_t** argv) try {
             printf("%s %s, drawing %.2f ms\n", ok ? "wrote" : "FAILED to write", shot.c_str(), drawMs);
         }
         app->sim.finish();
+        if (io.IniFilename) ImGui::SaveIniSettingsToDisk(io.IniFilename);
+        io.IniFilename = nullptr;          // the switches in it belong to the app
         app.reset();                       // CUDA lets go of the shared memory first
         if (window) ImGui_ImplGlfw_Shutdown();
     }

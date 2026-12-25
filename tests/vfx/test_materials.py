@@ -51,8 +51,9 @@ class MaterialTests(unittest.TestCase):
         catalog = {m["key"]: m for m in json.loads(subprocess.check_output(
             [worker, "--catalog"]))}
         self.assertFalse(any(m["evidence"]["physically_validated"] for m in catalog.values()))
-        self.assertAlmostEqual(catalog[13]["law"]["yield_Pa"],4.758,places=5)
-        self.assertAlmostEqual(catalog[13]["law"]["K_Pa_s_n"],4.588,places=5)
+        # The stress of thicker mud, which gains as much from flowing faster as the mixture in the paper
+        self.assertEqual(catalog[13]["law"]["yield_Pa"],400)
+        self.assertAlmostEqual(catalog[13]["law"]["K_Pa_s_n"]/400,4.588/4.758,places=5)
         self.assertAlmostEqual(catalog[13]["law"]["n"],.396,places=5)
         self.assertEqual(catalog[13]["law"]["rho_kg_m3"],1554)
         self.assertEqual(catalog[14]["evidence"]["approximate"],["tau_s"])

@@ -31,9 +31,9 @@ Windows application
   GLFW 3.4, zlib/libpng license. See GLFW.txt and SDL-mappings.txt.
   https://www.glfw.org/license.html
 
-  Dear ImGui 1.91.9b, including the GLFW and Vulkan backends, and
+  Dear ImGui 1.91.9b with docking, including the GLFW and Vulkan backends, and
   ProggyClean by Tristan Grimmer. MIT. See ImGui.txt and ProggyClean.txt.
-  https://github.com/ocornut/imgui/blob/v1.91.9b/LICENSE.txt
+  https://github.com/ocornut/imgui/blob/v1.91.9b-docking/LICENSE.txt
 
   stb_image_write and the ImGui versions of stb_rect_pack, stb_textedit
   and stb_truetype. MIT or public domain. See the individual stb notices.

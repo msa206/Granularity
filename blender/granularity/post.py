@@ -12,7 +12,18 @@ from .cache import Take, atomic_json, geometry, mesh_points
 from .effects import generate
 
 
-def usd(t, out, frames, name):
+def shown_shapes(t, surfaces):
+    """The meshes of the sources, without cloth that is written as a surface."""
+    return [s for s in geometry(t) if not surfaces or s[0]["id"] not in surfaces.covered]
+
+
+def shown_grains(f, a, surfaces, small):
+    """The grains of a frame that are not inside a surface, or the small ones that stand for them."""
+    own = np.isin(a["object"], np.array(surfaces.loose, np.uint32)) if surfaces else slice(None)
+    return small.read(f, a, own) if small else a[own]
+
+
+def usd(t, out, frames, name, surfaces=None, small=None):
     from pxr import Usd, UsdGeom, Vt, Sdf
     stage=Usd.Stage.CreateNew(str(out/"take.usdc"))
     UsdGeom.SetStageUpAxis(stage,UsdGeom.Tokens.y)
@@ -21,12 +32,14 @@ def usd(t, out, frames, name):
     stage.SetFramesPerSecond(t.fps)
     stage.SetStartTimeCode(frames[0])
     stage.SetEndTimeCode(frames[-1])
-    points=UsdGeom.Points.Define(stage,"/"+name)
-    points.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
-    api=UsdGeom.PrimvarsAPI(points)
-    mat=api.CreatePrimvar("sand_material",Sdf.ValueTypeNames.UIntArray,UsdGeom.Tokens.vertex)
+    grains=not surfaces or surfaces.loose
+    if grains:
+        points=UsdGeom.Points.Define(stage,"/"+name)
+        points.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
+        api=UsdGeom.PrimvarsAPI(points)
+        mat=api.CreatePrimvar("sand_material",Sdf.ValueTypeNames.UIntArray,UsdGeom.Tokens.vertex)
     meshes=[]
-    for shape in geometry(t):
+    for shape in shown_shapes(t,surfaces):
         ref,vertices,faces,_=shape
         mesh=UsdGeom.Mesh.Define(stage,"/source_"+str(ref["id"]))
         mesh.GetPrim().SetDisplayName(ref["name"])
@@ -34,42 +47,103 @@ def usd(t, out, frames, name):
         mesh.CreateFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(faces.ravel()))
         mesh.CreateFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(np.full(len(faces),3,np.int32)))
         meshes.append((mesh,shape))
+    skins=usd_surfaces(stage,surfaces) if surfaces else []
     for f in frames:
         a=t.read(f)
-        points.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(a["position"])),f)
-        points.GetVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(a["velocity"])),f)
-        points.GetIdsAttr().Set(Vt.Int64Array.FromNumpy(a["id"].astype(np.int64)),f)
-        points.GetWidthsAttr().Set(Vt.FloatArray.FromNumpy(a["radius"]*2),f)
-        mat.Set(Vt.UIntArray.FromNumpy(np.ascontiguousarray(a["material"])),f)
         for mesh,shape in meshes:
             mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(mesh_points(shape,t,f,a)),f)
+        if grains:
+            a=shown_grains(f,a,surfaces,small)
+            points.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(a["position"])),f)
+            points.GetVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(a["velocity"])),f)
+            points.GetIdsAttr().Set(Vt.Int64Array.FromNumpy(a["id"].astype(np.int64)),f)
+            points.GetWidthsAttr().Set(Vt.FloatArray.FromNumpy(a["radius"]*2),f)
+            mat.Set(Vt.UIntArray.FromNumpy(np.ascontiguousarray(a["material"])),f)
+        for (mesh,uv,number,subsets),data in zip(skins,surfaces.read(f) if surfaces else ()):
+            mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(data["points"]),f)
+            mesh.GetVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(data["velocity"]),f)
+            mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(data["normal"]),f)
+            mesh.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(data["counts"]),f)
+            mesh.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(data["corners"]),f)
+            if uv:
+                uv.Set(Vt.Vec2fArray.FromNumpy(data["uv"]),f)
+            number.Set(Vt.IntArray.FromNumpy(data["material"]),f)
+            for i,subset in enumerate(subsets):
+                subset.GetIndicesAttr().Set(Vt.IntArray.FromNumpy(np.flatnonzero(data["material"]==i).astype(np.int32)),f)
     stage.GetRootLayer().Save()
 
 
-def alembic(t, file, frames, name, worker, progress=None):
+def usd_surfaces(stage, surfaces):
+    """Empty meshes for all surfaces, with a set of faces for each of their materials."""
+    from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
+    materials={}
+    for title,(name,color) in surfaces.materials.items():
+        material=materials[name]=UsdShade.Material.Define(stage,"/materials/"+name)
+        material.GetPrim().SetDisplayName(title)
+        shader=UsdShade.Shader.Define(stage,f"/materials/{name}/preview")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor",Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(),"surface")
+    skins=[]
+    for part in surfaces.parts:
+        mesh=UsdGeom.Mesh.Define(stage,"/"+part["name"])
+        mesh.GetPrim().SetDisplayName(part["title"])
+        mesh.CreateSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
+        mesh.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        uv=part["textured"] and UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "st",Sdf.ValueTypeNames.TexCoord2fArray,UsdGeom.Tokens.faceVarying)
+        # Blender doesn't look at the subsets again after the first frame, but it does at this
+        number=UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "material_index",Sdf.ValueTypeNames.IntArray,UsdGeom.Tokens.uniform)
+        subsets=[]
+        for name in part["materials"]:
+            subset=UsdGeom.Subset.CreateGeomSubset(mesh,name,UsdGeom.Tokens.face,Vt.IntArray(),UsdShade.Tokens.materialBind)
+            UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(materials[name])
+            subsets.append(subset)
+        skins.append((mesh,uv,number,subsets))
+    return skins
+
+
+def text(value):
+    data = value.encode()
+    return struct.pack("<I", len(data)) + data
+
+
+def alembic(t, file, frames, name, worker, progress=None, surfaces=None, small=None):
     worker = Path(worker).resolve() if worker else Path(__file__).parent / "bin/sand-bake.exe"
     if not worker.is_file():
         raise ValueError("Alembic export needs the bundled worker. Reinstall Granularity or clear the worker override.")
-    shapes = geometry(t)
+    shapes = shown_shapes(t, surfaces)
+    grains = not surfaces or bool(surfaces.loose)
     # A failed read, interrupted export or full disk must leave any previous
     # archive intact. Stage beside the destination for a same-volume replace.
     with tempfile.TemporaryDirectory(dir=file.parent) as tmp:
         staged = Path(tmp) / "take.abc"
         with tempfile.TemporaryFile(dir=tmp) as log, subprocess.Popen(
-                [worker, "--alembic", name], cwd=tmp, stdin=subprocess.PIPE, stderr=log,
+                [worker, "--alembic", name, *(["--with-surfaces"] if surfaces else [])], cwd=tmp, stdin=subprocess.PIPE, stderr=log,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
             try:
                 with proc.stdin as pipe:
                     pipe.write(struct.pack("<diII", t.fps, frames[0], len(frames), len(shapes)))
+                    if surfaces:
+                        pipe.write(struct.pack("<I", grains))
                     for ref, vertices, faces, _ in shapes:
                         pipe.write(struct.pack("<III", ref["id"], len(vertices), len(faces)))
                         pipe.write(faces.tobytes())
+                    if surfaces:
+                        pipe.write(struct.pack("<I", len(surfaces.parts)))
+                        for part in surfaces.parts:
+                            pipe.write(text(part["name"]) + struct.pack("<II", part["textured"], len(part["materials"])))
+                            for material in part["materials"]:
+                                pipe.write(text(material))
                     for i, f in enumerate(frames):
                         a = t.read(f)
-                        pipe.write(struct.pack("<I", len(a)))
-                        for value in (a["position"], a["velocity"], a["id"].astype("<u8"),
-                                      a["radius"]*2, a["material"]):
-                            pipe.write(np.ascontiguousarray(value))
+                        if grains:
+                            shown = shown_grains(f, a, surfaces, small)
+                            pipe.write(struct.pack("<I", len(shown)))
+                            for value in (shown["position"], shown["velocity"], shown["id"].astype("<u8"),
+                                          shown["radius"]*2, shown["material"]):
+                                pipe.write(np.ascontiguousarray(value))
                         for shape in shapes:
                             vertices = mesh_points(shape, t, f, a)
                             # The worker reads a fixed number of vertices per mesh.
@@ -77,6 +151,11 @@ def alembic(t, file, frames, name, worker, progress=None):
                             if vertices.shape != shape[1].shape or not np.isfinite(vertices).all():
                                 raise ValueError(f"Invalid mesh for {shape[0]['name']} at frame {f}")
                             pipe.write(vertices)
+                        for part, data in zip(surfaces.parts, surfaces.read(f)) if surfaces else ():
+                            pipe.write(struct.pack("<III", len(data["points"]), len(data["counts"]), len(data["corners"])))
+                            for key in ("points", "velocity", "counts", "corners", "normal", "uv", "material"):
+                                if key != "uv" or part["textured"]:
+                                    pipe.write(np.ascontiguousarray(data[key]))
                         if progress:
                             progress(i+1)
             except BrokenPipeError:
@@ -200,17 +279,17 @@ def selection(path, stream, start, end):
 
 
 def convert(path,dest,fmt,scene=None,worker=None,start=None,end=None,stream=None,voxel=.005,
-            shutter=.5,observations=4):
+            shutter=.5,observations=4,surfaces=None,small=None):
     t, name, frames = selection(path, stream, start, end)
     if fmt=="OpenVDB" and name not in ("dust","powder"):
         raise ValueError("Select the dust or powder playback object")
     out=Path(dest).resolve()
     out.mkdir(parents=True,exist_ok=False)
     if fmt=="USD":
-        usd(t,out,frames,name)
+        usd(t,out,frames,name,surfaces,small)
     elif fmt=="Alembic":
         try:
-            alembic(t,out/"take.abc",frames,name,worker)
+            alembic(t,out/"take.abc",frames,name,worker,surfaces=surfaces,small=small)
         except Exception:
             # The folder was created by this call. Allow retry at the same path.
             if not any(out.iterdir()):

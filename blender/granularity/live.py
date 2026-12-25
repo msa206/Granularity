@@ -11,7 +11,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 from bpy.props import EnumProperty
 
-from . import installation, playback, sceneio
+from . import installation, playback, sceneio, upres
 
 current = None
 MAX_PARTICLES = 4_000_000
@@ -103,6 +103,7 @@ class Session:
         self.hidden = []
 
     def start(self, context):
+        upres.stop()                     # the simulation needs the graphics memory
         worker = installation.check()
         if context.screen.is_animation_playing:
             bpy.ops.screen.animation_cancel(restore_frame=False)

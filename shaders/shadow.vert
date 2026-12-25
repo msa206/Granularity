@@ -11,5 +11,5 @@ void main() {
     vec3 u = normalize(cross(w, vec3(0, 0, 1)));
     vec3 v = cross(u, w);
     uv = kCorner[gl_VertexIndex % 3];
-    gl_Position = f.lightViewProj * vec4(g.p + (u * uv.x + v * uv.y) * r, 1.0);
+    gl_Position = vec4(shadowPlace(g.p + (u * uv.x + v * uv.y) * r), 1.0);
 }

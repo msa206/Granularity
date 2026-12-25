@@ -66,9 +66,27 @@ void contactRows(StateIO& io, uint32_t total, uint32_t cap, uint32_t base, uint3
 }
 }
 
+// Projects from 0.2.2 have no numbers for the grains of solids and cloth. Links keep the order of the scene, so
+// they tell which grain is which. All others look the same, and get the numbers that are left.
+static std::vector<uint2> numbersFrom(const std::vector<uint32_t>& known) {
+    std::vector<bool> taken(known.size());
+    for (uint32_t number:known) if (number) {
+        StateIO::require(number<=known.size() && !taken[number-1]);
+        taken[number-1]=true;
+    }
+    std::vector<uint2> ids(known.size());
+    uint32_t next=0;
+    for (size_t i=0;i<ids.size();++i) {
+        if (!known[i]) while (taken[next++]);
+        ids[i]=make_uint2(known[i] ? known[i] : next,1);
+    }
+    return ids;
+}
+
 void Sim::checkpoint(StateIO& io) {
     auto& m=*d;
-    if (m.models || m.events.p || m.impulses.p)
+    // Snow, slime and foam remember more about each grain or link than this saves
+    if (m.initialSize.p || m.linkMemory.p || m.events.p || m.impulses.p)
         throw std::runtime_error("Only standalone simulations can be saved as projects.");
     m.slice.settle(m.stream);
     m.flushRows();
@@ -77,7 +95,10 @@ void Sim::checkpoint(StateIO& io) {
     io.expect(uint32_t(m.initialPos.n));
     io.expect(m.nLinks);
     io.expect(uint32_t(m.wall.n));
-    io.expect(bool(m.identity.p));
+    bool numbered=m.numbered;
+    io.field(numbered);
+    const bool find=m.numbered && !numbered && m.links.n;
+    if (!find) StateIO::same(numbered,m.numbered);
     io.expect(m.rMax);
     uint32_t count=m.n;
     io.range(count,uint32_t(m.initialPos.n),m.cap);
@@ -122,7 +143,7 @@ void Sim::checkpoint(StateIO& io) {
         std::vector<uint32_t> phase(n);
         std::vector<uint8_t> calm(n);
         std::vector<float> pressure(n);
-        std::vector<uint2> ids(m.identity.p?n:0);
+        std::vector<uint2> ids(numbered?n:0);
         transferRange(io,m.pos[m.cur],pos,base);
         transferRange(io,m.move[m.cur],move,base);
         if (!io.reading && m.spin[0].p) downloadRange(m.spin[m.cur],spin.data(),base,n);
@@ -135,7 +156,7 @@ void Sim::checkpoint(StateIO& io) {
         transferRange(io,m.phase,phase,base);
         transferRange(io,m.calm,calm,base);
         transferRange(io,m.pressure,pressure,base);
-        if (m.identity.p) transferRange(io,m.identity,ids,base);
+        if (numbered) transferRange(io,m.identity,ids,base);
         if (io.reading) {
             for (uint32_t i=0;i<n;++i) {
                 auto& p=pos[i];
@@ -143,7 +164,7 @@ void Sim::checkpoint(StateIO& io) {
                 memcpy(&w,&p.w,sizeof w);
                 StateIO::require(std::abs(p.x)<=1001 && std::abs(p.y)<=1001 && std::abs(p.z)<=1001 &&
                                  (w&255) && materialOf(w)==(phase[i]&255) && std::isfinite(pressure[i]));
-                if (m.identity.p) StateIO::require(ids[i].x && ids[i].x<=count);
+                if (numbered) StateIO::require(ids[i].x && ids[i].x<=count);
                 w&=~kGrabbed;  // a mouse drag ends when the project is closed
                 if (materialOf(w)) m.sandOnly=false;
                 m.last.minX=std::min(m.last.minX,p.x);
@@ -166,7 +187,7 @@ void Sim::checkpoint(StateIO& io) {
             m.phase.upload(phase.data(),n,base);
             m.calm.upload(calm.data(),n,base);
             m.pressure.upload(pressure.data(),n,base);
-            if (m.identity.p) m.identity.upload(ids.data(),n,base);
+            if (numbered) m.identity.upload(ids.data(),n,base);
             CK(cudaMemset(m.wake.p+base,0,n));
             // Recheck all potentially sleeping neighbors on the first rebuild.
             CK(cudaMemset(m.flag.p+base,1,n));
@@ -176,6 +197,7 @@ void Sim::checkpoint(StateIO& io) {
 
     // Explicit links follow the sorted particles. Rest lengths and materials
     // come from the trusted initial scene. The high bit marks a snapped link.
+    std::vector<uint32_t> known(find ? count : 0);
     for (size_t base=0;base<m.links.n;base+=chunk) {
         size_t n=std::min<size_t>(chunk,m.links.n-base);
         std::vector<LinkG> links(n);
@@ -187,13 +209,22 @@ void Sim::checkpoint(StateIO& io) {
         if (io.reading) {
             for (size_t i=0;i<n;++i) {
                 auto& l=links[i];
+                const uint32_t a=l.a, b=l.b;                   // in the scene
                 l.a=ends[i].x;
                 l.b=ends[i].y&0x7fffffffu;
                 StateIO::require(l.a<count && l.b<count && l.a!=l.b);
+                if (find) for (auto [now,number]:{std::pair{l.a,a+1},std::pair{l.b,b+1}}) {
+                    StateIO::require(!known[now] || known[now]==number);
+                    known[now]=number;
+                }
                 if (ends[i].y>>31) { l.rest=-l.rest; ++broken; }
             }
             m.links.upload(links.data(),n,base);
         }
+    }
+    if (find) {
+        const auto ids=numbersFrom(known);
+        m.identity.upload(ids.data(),ids.size());
     }
     for (size_t base=0;base<m.wallIndices.n;base+=chunk) {
         size_t n=std::min<size_t>(chunk,m.wallIndices.n-base);
@@ -202,6 +233,19 @@ void Sim::checkpoint(StateIO& io) {
         if (io.reading) {
             for (auto id:order) StateIO::require(id<count);
             m.wallIndices.upload(order.data(),n,base);
+        }
+    }
+    if (m.held.n) {
+        for (auto& g:m.grips) {
+            for (float* c:{&g.center.x,&g.center.y,&g.center.z}) io.range(*c,-1000.f,1000.f);
+            for (float* q:{&g.rotation.x,&g.rotation.y,&g.rotation.z,&g.rotation.w}) io.range(*q,-1.001f,1.001f);
+        }
+        io.field(m.gripsMoved);
+        std::vector<uint32_t> index(m.heldIndex.n);
+        transferRange(io,m.heldIndex,index,0);
+        if (io.reading) {
+            for (auto i:index) StateIO::require(i<count);
+            m.heldIndex.upload(index.data(),index.size());
         }
     }
     // A packed wall needs just one bit per lane in the project.
@@ -231,6 +275,10 @@ void Sim::checkpoint(StateIO& io) {
         m.broken.upload(&broken,1);
         ++m.revision;
         ++m.starts;
+        m.past.on=false;
+        m.frameDone=0;
+        m.frameMoved=true;
+        if (m.identity.p && !m.numbered) m.number();
         // Rebuild transient spatial indices from the restored state.
         m.clearLinkPasses();
         m.disturb();

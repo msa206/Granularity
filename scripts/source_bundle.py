@@ -9,8 +9,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "Granularity-Source.tar.gz"
-PARTS = ("__init__", "version", "cache", "effects", "installation", "live", "playback",
-         "post", "sceneio", "shutter", "ui")
+PARTS = ("__init__", "version", "cache", "cells", "effects", "installation", "live", "looks", "playback",
+         "post", "sceneio", "shutter", "skins", "split", "surface", "ui", "upres")
 
 
 def addon_sources(root, version):
@@ -35,7 +35,7 @@ def inputs(version):
         "THIRD_PARTY.txt", "third_party/notices/CCCL-3.2.0.txt",
         "third_party/notices/Microsoft-STL-17.14.txt",
         "third_party/nlohmann/LICENSE.MIT", "third_party/nlohmann/json.hpp", "third_party/stb_image_write.h")]
-    paths += tracked(ROOT, "src/*.cpp", "src/*.cu", "src/*.cuh", "src/*.h", "src/version.rc.in",
+    paths += tracked(ROOT, "src/*.cpp", "src/*.cu", "src/*.cuh", "src/*.h", "src/version.rc.in", "src/granularity.ico",
                      "shaders/*.glsl", "shaders/*.vert", "shaders/*.frag")
     paths += tracked(ROOT / "third_party/glfw", "CMakeLists.txt", "CMake", "include", "src", "LICENSE.md")
     paths += tracked(ROOT / "third_party/imath", "LICENSE.md", "CMakeLists.txt",

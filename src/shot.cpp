@@ -1,11 +1,13 @@
 #include "shot.h"
 #include "cancel.h"
 #include "constitutive.h"
+#include "flesh.h"
 #include <algorithm>
 #include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <execution>
 #include <map>
 #include <set>
 #include <random>
@@ -23,13 +25,14 @@ Json describe(const PresetMaterial& m) {
             {"substeps",m.steps},{"effect",m.effect},{"experimental",m.experimental}};
     if(m.model==Model::Snow) info["law"]={{"type","plastic_cap"},{"yield",law::yield},
         {"hardening",law::hardening},{"radius_cap",law::cap},{"flow_per_s",law::flow}};
-    if(m.model==Model::Mud) info["law"]={{"type","herschel_bulkley"},{"yield_Pa",law::tauY},
-        {"K_Pa_s_n",law::consistency},{"n",law::exponent},{"rho_kg_m3",law::rho}};
+    if(m.model==Model::Mud) info["law"]={{"type","herschel_bulkley"},{"yield_Pa",law::mudYield},
+        {"K_Pa_s_n",law::mudYield*law::gain},{"n",law::exponent},{"rho_kg_m3",law::rho}};
     if(m.model==Model::Slime) info["law"]={{"type","standard_linear_solid"},{"tau_s",law::relaxation},
         {"equilibrium_fraction",law::equilibrium},{"rupture_normalized",law::tearStress}};
     if(m.model==Model::Foam) info["law"]={{"type","recoverable_crush"},{"buckling",law::buckle},
         {"densification",law::dense},{"crush_s",law::crushTime},{"recovery_s",law::recovery},
         {"loss",law::loss},{"unloading",law::unloading},{"bulk_kg_m3",foamBulkDensity}};
+    if(m.model==Model::Flesh) info["law"]={{"type","wavy_fibers"},{"slack",law::slack},{"core",law::core}};
     if(m.model!=Model::Standard)info["reference_radius_m"]=referenceRadius(m.model);
     if(m.model==Model::Mud || m.model==Model::Foam)info["density_reference_kg_m3"]=referenceDensity;
     // Scope the provenance to individual numbers. Experimental agreement
@@ -40,8 +43,11 @@ Json describe(const PresetMaterial& m) {
     if(m.model==Model::Snow)evidence["basis"]="provisional pressure proxy, no calibrated yield stress";
     if(m.model==Model::Mud){
         evidence["source"]="https://repository.gatech.edu/server/api/core/bitstreams/0d9a0c1e-87c0-4ead-948a-d9ef479822b2/content#page=183";
-        evidence["basis"]="Wang (2013), Table 4.8, 40% kaolin by dry mass, 34.1% solids by volume";
-        evidence["reported"]={"yield_Pa","K_Pa_s_n","n","rho_kg_m3"};
+        evidence["basis"]="Wang (2013), Table 4.8, 40% kaolin by dry mass, 34.1% solids by volume. Yield stress of thicker mud with the same K/yield";
+        evidence["reported"]={"n","rho_kg_m3"};
+        evidence["chosen"]={"yield_Pa"};
+        evidence["fitted"]={"slump"};
+        evidence["comparison"]="https://doi.org/10.1122/1.550780";
     }
     if(m.model==Model::Slime){
         evidence["source"]="https://doi.org/10.1016/S0032-3861(96)00755-0";
@@ -208,16 +214,44 @@ Vec4 norm(Vec4 a){
     must(d>1e-5 && std::isfinite(d),"Invalid rotation");
     return {a.x/d,a.y/d,a.z/d,a.w/d};
 }
+// The way of an object through a shot. It waits at the start for the frames before the first one
+struct Way {
+    std::vector<Pose> keys;                // one for each frame, or just one
+    int count,pre;
+    double fps;
+    Way(const Json& source,const Json& job)
+        : count(job["end"].get<int>()-job["start"].get<int>()+1),pre(job["preroll"]),
+          fps(job["fps"][0].get<double>()/job["fps"][1].get<double>()) {
+        for(auto& k:source.at("poses")) {
+            const auto& q=k.at("q");
+            keys.push_back({vec(k.at("p")),norm({q.at(0),q.at(1),q.at(2),q.at(3)})});
+        }
+        must(keys.size()==1 || keys.size()==count,"Missing animation samples");
+    }
+    int64_t steps(int rate) const {return int64_t(std::ceil((pre+count-1)*rate/fps));}
+    Pose at(int64_t tick,int rate) const {
+        double frame=std::clamp(tick*fps/rate-pre,0.,double(keys.size()-1));
+        int i=int(frame);
+        auto a=keys[i],b=keys[std::min(i+1,int(keys.size()-1))];
+        float t=float(frame-i),s=1-t;
+        auto q=a.rotation,w=b.rotation;
+        float k=cosine(q,w)<0?-t:t;
+        return {a.center*s+b.center*t,norm({q.x*s+w.x*k,q.y*s+w.y*k,q.z*s+w.z*k,q.w*s+w.w*k}),float(frame)};
+    }
+};
+// How far any point within `bound` of its origin moves at most from one pose to the other
+float travelled(const Pose& from,const Pose& to,float bound) {
+    Vec4 v=from.rotation,d=to.rotation;
+    float sign=cosine(v,d)<0?-1.f:1.f;
+    Vec4 delta{v.x-d.x*sign,v.y-d.y*sign,v.z-d.z*sign,v.w-d.w*sign};
+    return length(from.center-to.center)+2*bound*std::sqrt(cosine(delta,delta));
+}
 void animate(Collider& g,const Json& source,const Json& job,int rate,float r,
              const std::vector<Vec3>& base,const std::vector<Face>& faces) {
-    std::vector<Pose> keys;
-    for(auto& k:source.at("poses")) {
-        const auto& q=k.at("q");
-        keys.push_back({vec(k.at("p")),norm({q.at(0),q.at(1),q.at(2),q.at(3)})});
-    }
-    int count=job["end"].get<int>()-job["start"].get<int>()+1, pre=job["preroll"];
-    must(keys.size()==1 || keys.size()==count,"Missing animation samples");
-    double fps=job["fps"][0].get<double>()/job["fps"][1].get<double>();
+    const Way way(source,job);
+    const auto& keys=way.keys;
+    const int count=way.count;
+    const double fps=way.fps;
     float shapeTravel=0;
     if(source.contains("deformation")) {
         const auto& samples=source.at("deformation");
@@ -257,35 +291,26 @@ void animate(Collider& g,const Json& source,const Json& job,int rate,float r,
             }
         }
     }
-    int64_t steps=int64_t(std::ceil((pre+count-1)*rate/fps));
+    const int64_t steps=way.steps(rate);
     must(steps<=10000000,"Animation exceeds 10 million steps");
     for(int64_t tick=0;tick<=steps;++tick) {
-        double frame=std::clamp(tick*fps/rate-pre,0.,double(keys.size()-1));
-        int i=int(frame);
-        auto a=keys[i],b=keys[std::min(i+1,int(keys.size()-1))];
-        float t=float(frame-i),s=1-t;
-        auto q=a.rotation,w=b.rotation;
-        float k=cosine(q,w)<0?-t:t;
-        Pose pose{a.center*s+b.center*t,norm({q.x*s+w.x*k,q.y*s+w.y*k,q.z*s+w.z*k,q.w*s+w.w*k}),float(frame)};
-        if(!g.motion.empty()){
-            const Pose& last=g.motion.back();
-            Vec4 v=last.rotation,d=pose.rotation;
-            float sign=cosine(v,d)<0?-1.f:1.f;
-            Vec4 delta{v.x-d.x*sign,v.y-d.y*sign,v.z-d.z*sign,v.w-d.w*sign};
-            float travel=length(last.center-pose.center)+2*g.bound*std::sqrt(cosine(delta,delta));
-            must(travel+shapeTravel*float(fps/rate)<=.5f*r,"Surface travels more than half a radius per substep. Slow the animation or increase the grain radius");
-        }
+        const Pose pose=way.at(tick,rate);
+        if(!g.motion.empty())
+            must(travelled(g.motion.back(),pose,g.bound)+shapeTravel*float(fps/rate)<=.5f*r,"Surface travels more than half a radius per substep. Slow the animation or increase the grain radius");
         g.motion.push_back(pose);
     }
 }
 
-// Speed of the fastest launch or fall in the shot. Falls end at the floor or the lowest
+// Whether an object moves along its own way instead of being made of grains
+bool rigid(const std::string& role) {return role=="collider" || role=="grip";}
+
+// Speed of the fastest launch, fall or grip in the shot. Falls end at the floor or the lowest
 // collider. Without either they last as long as the shot.
 float landingSpeed(const Json& job) {
     const float g=std::abs(job.value("solver",Json::object()).value("gravity",9.81f));
     const double frames=double(job["end"].get<int>()-job["start"].get<int>())+job["preroll"].get<int>();
     const float time=float(frames*job["fps"][1].get<double>()/job["fps"][0].get<double>());
-    float low=job.value("floor",FLT_MAX), launch=0, fall=0;
+    float low=job.value("floor",FLT_MAX), launch=0, fall=0, pull=0;
     if(!job.contains("floor")) for(auto& o:job.at("geometry")) if(o.at("role")=="collider") {
         for(auto& k:o.at("poses")) {
             const auto& q=k.at("q");
@@ -298,12 +323,125 @@ float landingSpeed(const Json& job) {
             }
         }
     }
-    for(auto& o:job.at("geometry")) if(o.at("role")!="collider") {
+    for(auto& o:job.at("geometry")) if(o.at("role")=="grip") {
+        const Way way(o,job);
+        float bound=0;
+        for(auto& item:o.at("vertices")) bound=std::max(bound,length(vec(item)));
+        for(size_t i=1;i<way.keys.size();++i) pull=std::max(pull,float(way.fps)*travelled(way.keys[i-1],way.keys[i],bound));
+    }
+    for(auto& o:job.at("geometry")) if(!rigid(o.at("role"))) {
         launch=std::max(launch,length(vec(o.value("velocity",Json::array({0,0,0})))));
         for(auto& item:o.at("vertices")) fall=std::max(fall,vec(item).y-low);
     }
     const float gained=low==FLT_MAX?g*time:std::min(g*time,std::sqrt(2*g*std::max(fall,0.f)));
-    return std::sqrt(launch*launch+gained*gained);
+    return std::max(pull,std::sqrt(launch*launch+gained*gained));
+}
+
+// The way a mesh lies: along its longest side, up through its thinnest one, and across. If sides are about
+// as long, the ones that are closer to the x axis and to vertical come first.
+std::array<Vec3,3> lieOf(const std::vector<Vec3>& v,const std::vector<Face>& faces) {
+    double area=0,mean[3]{},a[3][3]{},turn[3][3]={{1,0,0},{0,1,0},{0,0,1}};
+    struct Side { double area=0; Vec3 normal{0,0,0}; };
+    std::map<std::array<int,3>,Side> sides;              // flat ones, and the ones across from them
+    for(auto f:faces) {
+        const Vec3 p[3]={v[f[0]]-v[0],v[f[1]]-v[0],v[f[2]]-v[0]};
+        Vec3 n=cross(p[1]-p[0],p[2]-p[0]);
+        const float size=length(n);
+        if(!(size>0))continue;
+        const double at[3][3]={{p[0].x,p[0].y,p[0].z},{p[1].x,p[1].y,p[1].z},{p[2].x,p[2].y,p[2].z}};
+        const double sum[3]={at[0][0]+at[1][0]+at[2][0],at[0][1]+at[1][1]+at[2][1],at[0][2]+at[1][2]+at[2][2]};
+        for(int i=0;i<3;++i) {
+            mean[i]+=size*sum[i]/3;
+            for(int j=0;j<3;++j)a[i][j]+=size/12.*(sum[i]*sum[j]+at[0][i]*at[0][j]+at[1][i]*at[1][j]+at[2][i]*at[2][j]);
+        }
+        area+=size;
+        n=n*(1/size);
+        const float largest=std::max({std::abs(n.x),std::abs(n.y),std::abs(n.z)})*.999f;
+        if((std::abs(n.x)>=largest ? n.x : std::abs(n.y)>=largest ? n.y : n.z)<0)n=n*-1;
+        Side& side=sides[{int(std::lround(64*n.x)),int(std::lround(64*n.y)),int(std::lround(64*n.z))}];
+        side.area+=size;
+        side.normal=side.normal+n*size;
+    }
+    for(double& m:mean)m/=area;
+    for(int i=0;i<3;++i)for(int j=0;j<3;++j)a[i][j]=a[i][j]/area-mean[i]*mean[j];
+    // Turn two axes at a time until all of them are independent
+    for(int round=0;round<12;++round)for(int i=0;i<2;++i)for(int j=i+1;j<3;++j) {
+        if(std::abs(a[i][j])<=1e-9*(a[i][i]+a[j][j]))continue;
+        const double angle=.5*std::atan2(2*a[i][j],a[i][i]-a[j][j]),c=std::cos(angle),s=std::sin(angle);
+        for(int k=0;k<3;++k){const double u=a[i][k],v=a[j][k];a[i][k]=c*u+s*v;a[j][k]=c*v-s*u;}
+        for(int k=0;k<3;++k){const double u=a[k][i],v=a[k][j];a[k][i]=c*u+s*v;a[k][j]=c*v-s*u;}
+        for(int k=0;k<3;++k){const double u=turn[i][k],v=turn[j][k];turn[i][k]=c*u+s*v;turn[j][k]=c*v-s*u;}
+    }
+    std::array<int,3> order={0,1,2};
+    std::sort(order.begin(),order.end(),[&](int i,int j){return a[i][i]>a[j][j];});
+    const double size[3]={a[order[0]][order[0]],a[order[1]][order[1]],a[order[2]][order[2]]};
+    auto axis=[&](int i){return Vec3{float(turn[i][0]),float(turn[i][1]),float(turn[i][2])};};
+    // Close to a direction and at right angles to another one: the way a flat side faces, or else right there
+    constexpr float any=.1f,close=.985f;                 // how close such a side has to be, as a cosine
+    auto find=[&](Vec3 want,Vec3 to,float least,Vec3 otherwise) {
+        Vec3 best{0,0,0};
+        for(const auto& [key,side]:sides) {
+            if(side.area<.08*area)continue;
+            Vec3 d=side.normal-to*dot(side.normal,to);
+            if(length(d)<.9f*length(side.normal))continue;
+            d=d*(1/length(d));
+            for(Vec3 e:{d,cross(to,d)})
+                if(const float k=dot(e,want);std::abs(k)>least){least=std::abs(k)+1e-4f;best=k<0?e*-1:e;}
+        }
+        if(length(best)>.5f)return best;
+        const Vec3 d=want-to*dot(want,to);
+        return length(d)>.2f ? d*(1/length(d)) : otherwise;
+    };
+    constexpr double alike=1.1;                          // of their squares
+    constexpr Vec3 none{0,0,0},x{1,0,0},y{0,1,0};
+    Vec3 along=axis(order[0]),up=axis(order[2]);
+    if(size[0]<alike*size[2]){up=find(y,none,any,y);along=find(x,up,any,x);}
+    else if(size[1]<alike*size[2]){along=find(along,none,close,along);up=find(y,along,any,up);}
+    else {up=find(up,none,close,up);along=size[0]<alike*size[1] ? find(x,up,any,along) : find(along,up,close,along);}
+    if(up.y<0)up=up*-1;
+    const Vec3 across=cross(along,up);
+    return {cross(up,across),up,across};
+}
+
+// How many cells it is from each filled one to the closest empty one, from center to center. Everything
+// outside of the lattice is empty. Distances add up one axis at a time (Felzenszwalb and Huttenlocher, 2012).
+std::vector<float> depths(const std::vector<int>& ids,int nx,int ny,int nz) {
+    constexpr float unknown=1e12f;
+    std::vector<float> out(ids.size());
+    for(size_t i=0;i<ids.size();++i)out[i]=ids[i]<0?0:unknown;
+    auto pass=[&](int n,size_t stride,int lines,auto&& first) {
+        std::vector<int> each(lines);
+        std::iota(each.begin(),each.end(),0);
+        std::for_each(std::execution::par,each.begin(),each.end(),[&](int line) {
+            float* f=out.data()+first(line);
+            // The lowest of the parabolas that stand on the known distances
+            std::vector<int> foot;
+            std::vector<float> height,from;
+            for(int q=-1;q<=n;++q) {
+                const float h=q<0 || q==n ? 0 : f[q*stride];
+                if(h>=unknown)continue;
+                float start=-1e9f;
+                while(!foot.empty()) {
+                    const int p=foot.back();
+                    start=((h+float(q)*q)-(height.back()+float(p)*p))/(2.f*(q-p));
+                    if(start>from.back())break;
+                    foot.pop_back();height.pop_back();from.pop_back();
+                    start=-1e9f;
+                }
+                foot.push_back(q);height.push_back(h);from.push_back(start);
+            }
+            for(size_t q=0,k=0;q<size_t(n);++q) {
+                while(k+1<foot.size() && from[k+1]<float(q))++k;
+                const float d=float(q)-foot[k];
+                f[q*stride]=height[k]+d*d;
+            }
+        });
+    };
+    pass(nx,1,ny*nz,[&](int i){return size_t(i)*nx;});
+    pass(nz,nx,ny*nx,[&](int i){return size_t(i/nx)*nz*nx+i%nx;});
+    pass(ny,size_t(nx)*nz,nz*nx,[&](int i){return size_t(i);});
+    for(float& d:out)d=std::sqrt(d);
+    return out;
 }
 
 struct Build {
@@ -313,6 +451,11 @@ struct Build {
     std::vector<std::vector<Link>> groups;
     uint32_t limit,object=0,slot=0;
     Vec3 velocity{};
+    // Animated shapes that hold on to the parts of solids and cloth inside them
+    struct Grip { Collider shape; Pose start; std::string name; bool holds=false; };
+    std::vector<Grip> grips;
+    uint32_t tissue=0,fat=0;               // slots of what's between the fibers of flesh
+    float longest=0;                       // of all pieces of it, in meters
     uint32_t add(Vec3 p,float r,bool pin=false) {
         must(s.pos.size()<limit,"Particle budget exceeded. Increase the budget or the particle radius");
         s.pos.push_back({p.x,p.y,p.z,r});
@@ -322,7 +465,21 @@ struct Build {
         used.push_back(0);
         return uint32_t(s.pos.size()-1);
     }
-    void link(uint32_t a,uint32_t b) {
+    // Called for the grains of linked objects. Loose ones would only get stuck in the air
+    void hold(uint32_t grain) {
+        const Vec4 p=s.pos[grain];
+        for(uint32_t k=0;k<grips.size();++k) {
+            auto& g=grips[k];
+            const Vec4 q=g.start.rotation;
+            const Vec3 d=Vec3{p.x,p.y,p.z}-g.start.center,u{q.x,q.y,q.z},t=cross(u,d)*2;
+            if(dot(d,d)>g.shape.bound*g.shape.bound || distance(g.shape,d-t*q.w+cross(u,t))>=0)continue;
+            s.phase[grain]|=heldBy(k);
+            g.holds=true;
+            return;
+        }
+    }
+    void link(uint32_t a,uint32_t b) {link(a,b,slot,1);}
+    void link(uint32_t a,uint32_t b,uint32_t material,float strength) {
         const uint64_t slots=~(used[a]|used[b]);
         must(slots!=0,"Too many linked neighbors. Simplify this mesh");
         int color=std::countr_zero(slots);
@@ -331,12 +488,12 @@ struct Build {
         auto p=s.pos[a],q=s.pos[b];
         float rest=length({p.x-q.x,p.y-q.y,p.z-q.z});
         must(rest>1e-7f,"Zero-length edge");
-        groups[color].push_back({a,b,rest,slot});
+        groups[color].push_back({a,b,rest,uint16_t(material),uint16_t((1-strength)*65535)});
     }
     void cloth(const std::vector<Vec3>& v,const std::vector<Face>& faces,const Json& pins,float r) {
         uint32_t base=uint32_t(s.pos.size());
         must(pins.empty()||pins.size()==v.size(),"Pin weights must match evaluated vertices");
-        for(size_t i=0;i<v.size();i++) add(v[i],r,!pins.empty() && pins[i].get<float>()>.5f);
+        for(size_t i=0;i<v.size();i++) hold(add(v[i],r,!pins.empty() && pins[i].get<float>()>.5f));
         std::map<std::pair<unsigned,unsigned>,uint32_t> edges;
         std::set<std::pair<unsigned,unsigned>> pairs;
         for(auto f:faces)for(int i=0;i<3;i++) {
@@ -347,7 +504,9 @@ struct Build {
         }
         for(auto [a,b]:pairs)link(base+a,base+b);
     }
-    void fill(const Collider& g,const Bounds& bb,float r,bool solid,uint32_t key) {
+    // The mesh is in the space of the grid of a solid, which only flesh turns. It starts at `corner` in the world
+    void fill(const Collider& g,const Bounds& bb,float r,bool solid,uint32_t key,const std::string& skin,
+              const std::array<Vec3,3>& axis,Vec3 corner) {
         const float pitch=solid?2*r:2.08f*r, rise=solid?pitch:1.69f*r;
         const Vec3 d=bb.hi-bb.lo;
         int nx=int(d.x/pitch)+1,ny=int(d.y/rise)+1,nz=int(d.z/pitch)+1;
@@ -355,6 +514,17 @@ struct Build {
         std::vector<int> ids;
         if(solid)ids.assign(size_t(nx)*ny*nz,-1);
         auto index=[&](int x,int y,int z){return (y*nz+z)*nx+x;};
+        const bool flesh=solid && s.mat[slot].model==Model::Flesh;
+        const uint32_t first=uint32_t(s.pos.size());
+        // The neighbors of a cell that come before it
+        auto before=[&](int x,int y,int z,int a,auto&& found) {
+            for(int Y=std::max(0,y-1);Y<=y;Y++)
+            for(int Z=std::max(0,z-1);Z<=std::min(nz-1,z+1);Z++)
+            for(int X=std::max(0,x-1);X<=std::min(nx-1,x+1);X++) {
+                int b=ids[index(X,Y,Z)];
+                if(b>=0 && b<a && std::abs(X-x)+std::abs(Y-y)+std::abs(Z-z)<=2)found(b);
+            }
+        };
         std::uniform_real_distribution<float> fraction(0.f,1.f);
         for(int y=0;y<ny;y++)for(int z=0;z<nz;z++)for(int x=0;x<nx;x++){
             if(!x)stopIfCancelled();
@@ -363,9 +533,11 @@ struct Build {
             float spread=key==7?.32f:.18f;
             float radius=solid?r:r*(1-spread*fraction(rng));
             if(distance(g,p)>-radius+1e-5f*r)continue;
-            int a=add(p,radius);
+            int a=add(corner+axis[0]*p.x+axis[1]*p.y+axis[2]*p.z,radius);
             if(!solid)continue;
             ids[index(x,y,z)]=a;
+            hold(a);
+            if(flesh)continue;                           // depends on the whole piece
             // Span multiple cells along each occupied foam strut. A single layer
             // of distance constraints can fold over itself under a platen
             // and stay inverted after the load is removed.
@@ -380,12 +552,88 @@ struct Build {
                 };
                 brace(x,1); brace(z,nx); brace(y,nx*nz);
             }
-            for(int Y=std::max(0,y-1);Y<=y;Y++)
-            for(int Z=std::max(0,z-1);Z<=std::min(nz-1,z+1);Z++)
-            for(int X=std::max(0,x-1);X<=std::min(nx-1,x+1);X++) {
-                int b=ids[index(X,Y,Z)];
-                if(b>=0 && b<a && std::abs(X-x)+std::abs(Y-y)+std::abs(Z-z)<=2)link(a,b);
+            before(x,y,z,a,[&](int b){link(a,b);});
+        }
+        if(!solid)return;
+        const Vec3 start=bb.lo+Vec3{r,r,r};
+        Solid made{corner+axis[0]*start.x+axis[1]*start.y+axis[2]*start.z,pitch,nx,ny,nz,{},slot};
+        std::copy(axis.begin(),axis.end(),made.axis);
+        if(flesh && s.pos.size()>first)weave(made,ids,first,skin,before);
+        made.grain=std::move(ids);
+        s.solids.push_back(std::move(made));
+    }
+    // Links the grains of a solid like flesh, with fibers along the rows of its grid. See flesh.h
+    template<class Before>
+    void weave(Solid& o,const std::vector<int>& ids,uint32_t first,const std::string& skin,Before&& before) {
+        const size_t count=s.pos.size()-first;
+        std::vector<Vec3> at(count);                     // each grain, in cells
+        Bounds range;
+        for(size_t i=0;i<ids.size();++i)if(ids[i]>=0)
+            range.add(at[ids[i]-first]={float(i%o.nx),float(i/o.nx/o.nz),float(i/o.nx%o.nz)});
+        for(Vec3& p:at)p=p-range.lo;
+        const Vec3 size=range.hi-range.lo;
+        Flesh f{int(size.x)+1,int(size.y)+1,int(size.z)+1};
+        const float thin=float(std::min(f.ny,f.nz));
+        f.bundle=std::clamp(thin/6,3.5f,9.f);
+        longest=std::max(longest,f.nx*o.pitch);
+        // It tears between the parts that something holds on to
+        double sum=0;
+        size_t free=0;
+        for(size_t i=0;i<count;++i)if(!(s.phase[first+i]&kFlagPinned)){sum+=at[i].x;++free;}
+        if(free) {
+            const float middle=float(sum/free);
+            float from=f.from,to=f.to;
+            for(size_t i=0;i<count;++i)if(s.phase[first+i]&kFlagPinned) {
+                if(at[i].x<middle)from=std::max(from,at[i].x+1);
+                else to=std::min(to,at[i].x);
             }
+            if(to-from>f.bundle){f.from=from;f.to=to;}
+        }
+        std::vector<float> depth(count,1e3f);
+        if(skin=="around") {
+            f.skin=std::max(1.7f,thin/20);               // or the steps around it would leave holes
+            f.fat=thin/14;
+            const auto deep=depths(ids,o.nx,o.ny,o.nz);
+            for(size_t i=0;i<ids.size();++i)if(ids[i]>=0)depth[ids[i]-first]=deep[i]-.5f;
+        } else if(skin=="top") {
+            f.skin=std::max(1.f,f.ny/16.f);
+            f.fat=f.ny/8.f;
+            // Below the highest grain of its column. Where the top isn't level, also below the ones beside it
+            std::vector<float> top(size_t(f.nx)*f.nz,-1),highest;
+            auto column=[&](const Vec3& p){return size_t(p.z)*f.nx+size_t(p.x);};
+            for(const Vec3& p:at)top[column(p)]=std::max(top[column(p)],p.y);
+            highest=top;
+            for(int z=0;z<f.nz;++z)for(int x=0;x<f.nx;++x)for(int k=0;k<4;++k) {
+                const int X=x+(k<2 ? 2*k-1 : 0),Z=z+(k<2 ? 0 : 2*k-5);
+                float& h=highest[size_t(z)*f.nx+x];
+                if(X>=0 && Z>=0 && X<f.nx && Z<f.nz)h=std::max(h,top[size_t(Z)*f.nx+X]);
+            }
+            for(size_t i=0;i<count;++i)depth[i]=highest[column(at[i])]-at[i].y+.5f;
+        } else must(skin=="none","Unknown kind of skin");
+        std::vector<Flesh::Cell> cell(count);
+        std::vector<uint32_t> each(count);
+        std::iota(each.begin(),each.end(),0u);
+        std::for_each(std::execution::par,each.begin(),each.end(),[&](uint32_t i) {
+            cell[i]=f.cellAt(at[i].x,at[i].y,at[i].z,depth[i]);
+        });
+        o.pattern=f.bundle;
+        o.paint.assign(ids.size(),0);
+        for(size_t i=0;i<ids.size();++i)if(ids[i]>=0)o.paint[i]=f.paint(cell[ids[i]-first]);
+        for(int k=0;k<3;++k) {
+            const Vec3 axis=o.axis[k]*(1/(o.pitch*f.bundle));
+            const float start=k==0?range.lo.x:k==1?range.lo.y:range.lo.z;
+            const float row[4]={axis.x,axis.y,axis.z,-dot(o.origin,axis)-start/f.bundle};
+            std::copy_n(row,4,o.fibers+4*k);
+        }
+        for(int y=0;y<o.ny;y++)for(int z=0;z<o.nz;z++)for(int x=0;x<o.nx;x++) {
+            if(!x)stopIfCancelled();
+            const int a=ids[(size_t(y)*o.nz+z)*o.nx+x];
+            if(a<0)continue;
+            before(x,y,z,a,[&](int b) {
+                const uint32_t i=a-first,j=b-first;
+                const auto [kind,strength]=f.bond(cell[j],cell[i],.5f*(at[i].x+at[j].x),at[j].z,Flesh::random(j,i));
+                link(a,b,kind==Flesh::Fiber?slot:kind==Flesh::Between?tissue:fat,strength);
+            });
         }
     }
 };
@@ -396,7 +644,7 @@ bool touchesStaticMesh(const Collider& grid, Vec3 point, float radius) {
     return intersects(grid, point, radius);
 }
 
-Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitterOnly) {
+Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitterOnly,bool known) {
     Build b;
     b.rng.seed(job.at("seed").get<unsigned>());
     b.limit=job.at("particles");
@@ -405,7 +653,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
     must(r>=.0001f && r<=.25f && h>=.25f*r && h<=r,"Use a radius between 0.1 and 250 mm and voxels between 0.25 and 1 radius");
     const bool faster=job.value("solver",Json::object()).value("faster_sand",false);
     std::map<unsigned,unsigned> slots;
-    for(auto& o:job.at("geometry")) if(o.at("role")!="collider"){
+    for(auto& o:job.at("geometry")) if(!rigid(o.at("role"))){
         unsigned key=o.at("material");
         auto def=presetByKey(key);
         must(def && def->builder==o.at("role").get<std::string>() && o.value("version",1)==1,
@@ -414,7 +662,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
         unsigned i=unsigned(slots.size());
         if(i>=8){
             std::ostringstream err; err<<"At most eight active materials. Assigned";
-            for(auto& q:job.at("geometry"))if(q.at("role")!="collider")err<<" "<<q.at("name")<<" ("<<q.at("material")<<")";
+            for(auto& q:job.at("geometry"))if(!rigid(q.at("role")))err<<" "<<q.at("name")<<" ("<<q.at("material")<<")";
             throw std::runtime_error(err.str());
         }
         slots[key]=i;
@@ -427,7 +675,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
             // Preserve the stiffness per mass and the distance travelled
             // per radius by scaling both coefficients and the fixed clock.
             float ratio=referenceRadius(def->model)/r;
-            if(def->model==Model::Slime || def->model==Model::Foam)
+            if(def->model==Model::Slime || def->model==Model::Foam || def->model==Model::Flesh)
                 s.mat[i].linkStiffness*=ratio*ratio;
             if(def->model==Model::Foam) {
                 // A four-cell brace also spans the nonuniformly compressed
@@ -445,6 +693,14 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
         s.substeps=std::max(s.substeps,steps);
         materials.push_back(info);
     }
+    if(slots.count(16)) {
+        must(s.matCount+2<=kMaxMaterials,"Flesh counts as three of the eight active materials. Use fewer of them");
+        b.tissue=s.matCount++;
+        b.fat=s.matCount++;
+        s.matName[b.tissue]="Tissue";
+        s.matName[b.fat]="Fat";
+        s.partOf[b.tissue]=s.partOf[b.fat]=int(slots.at(16));
+    }
     // Malformed geometry gets a proper message below.
     try {
         s.expectedSpeed=landingSpeed(job);
@@ -452,23 +708,47 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
     } catch(const std::exception&) {}
     std::set<unsigned> names;
     Bounds domain;
-    for(auto& o:job.at("geometry")){
+    // Grips first, because they mark what they hold
+    for(bool grips:{true,false})for(auto& o:job.at("geometry")){
+        if((o.value("role","")=="grip")!=grips)continue;
         try {
             b.object=o.at("id").get<uint32_t>();
             must(b.object && names.insert(b.object).second,"Object ID must be unique and positive");
             std::string role=o.at("role");
             std::vector<Vec3> v;
             Bounds box;
-            for(auto& item:o.at("vertices")) {Vec3 p=vec(item); v.push_back(p);box.add(p);if(role!="collider")domain.add(p);}
+            for(auto& item:o.at("vertices")) {Vec3 p=vec(item); v.push_back(p);box.add(p);if(!rigid(role))domain.add(p);}
             auto faces=o.at("triangles").get<std::vector<Face>>();
             must(!faces.empty(),"No triangles");
             for(auto f:faces)for(auto i:f)must(i<v.size(),"Invalid triangle");
             const uint32_t base=uint32_t(s.pos.size());
             b.velocity=vec(o.value("velocity",Json::array({0,0,0})));
-            if(role!="collider") b.slot=slots.at(o.at("material").get<unsigned>());
-            if(role=="cloth")b.cloth(v,faces,o.value("pins",Json::array()),r);
+            if(!rigid(role)) b.slot=slots.at(o.at("material").get<unsigned>());
+            if(role=="grip") {
+                must(!o.contains("deformation"),"A grip can only move and turn. Remove what deforms it");
+                must(b.grips.size()<size_t(kMaxGrips),"At most "+std::to_string(kMaxGrips)+" grips");
+                const Way way(o,job);
+                const int64_t steps=way.steps(60);
+                must(steps<=10000000,"Animation exceeds 10 million steps");
+                b.grips.push_back({voxelize(v,faces,h,r),way.at(0,60),o.at("name")});
+                auto& motion=s.gripMotion.emplace_back();
+                for(int64_t tick=0;tick<=steps;++tick) {
+                    motion.push_back(way.at(tick,60));
+                    must(!tick || 60*travelled(motion[tick-1],motion[tick],b.grips.back().shape.bound)<=1.01f*speedLimit(s.substeps,r),
+                         "Moves too fast for grains this small. Slow it down or increase the grain size");
+                }
+                s.grips.push_back(motion.front());
+            } else if(role=="cloth")b.cloth(v,faces,o.value("pins",Json::array()),r);
             else {
                 Collider grid{};
+                std::array<Vec3,3> axis={{{1,0,0},{0,1,0},{0,0,1}}};
+                Vec3 corner{0,0,0};
+                if(o.value("material",0)==16) {          // its fibers need a grid that lies along them
+                    axis=lieOf(v,faces);
+                    corner=v[0];
+                    box={};
+                    for(Vec3& p:v){p=p-corner;box.add(p={dot(p,axis[0]),dot(p,axis[1]),dot(p,axis[2])});}
+                }
                 if(role!="collider" || o.contains("deformation") || !flatSurface(grid,v,faces,r))
                     grid=voxelize(v,faces,h,r);
                 if(role=="collider"){
@@ -476,11 +756,24 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
                     must(grid.friction>=0 && grid.friction<=4,"Friction outside [0,4]");
                     animate(grid,o,job,s.substeps*60,r,v,faces);
                     s.colliders.push_back(std::move(grid));
-                } else b.fill(grid,box,r,role=="solid",o.at("material").get<unsigned>());
+                } else b.fill(grid,box,r,role=="solid",o.at("material").get<unsigned>(),o.value("skin","top"),axis,corner);
             }
-            must(role=="collider"||s.pos.size()>base,"No particles fit. Reduce radius or enlarge the volume");
+            must(rigid(role)||s.pos.size()>base,"No particles fit. Reduce radius or enlarge the volume");
             sources.push_back({{"id",b.object},{"name",o.at("name")},{"role",role},{"first_id",base+1},{"count",s.pos.size()-base}});
         } catch(const std::exception& e){throw std::runtime_error(o.value("name","Object")+": "+e.what());}
+    }
+    for(const auto& grip:b.grips)
+        must(grip.holds,grip.name+" doesn't hold anything. Place it around a part of a solid or cloth at the first frame");
+    if(b.longest>0) {
+        // The catalog is for pieces of up to 1.6 m. Longer ones weigh more on each fiber, and would sag further
+        auto& whole=s.mat[slots.at(16)];
+        whole.linkStiffness*=std::max(1.f,b.longest/1.6f);
+        for(auto& info:materials)if(info.at("key")==16)info["stiffness"]=whole.linkStiffness;
+        for(uint32_t i:{b.tissue,b.fat}) {
+            s.mat[i]=whole;
+            s.mat[i].linkStiffness*=Flesh::between;
+            s.mat[i].linkBreak*=Flesh::weaker;
+        }
     }
     // Standalone emitters add particles after loading. Their caller sets
     // the scene bounds and radius, even when there is no initial fill.
@@ -493,7 +786,7 @@ Scene importShot(const Json& job,Json& materials,Json& sources,bool allowEmitter
     for(const auto& src:sources)labels[src["id"].get<unsigned>()]=src["name"];
     // Each fill's own lattice has built-in clearance. Check cross-object
     // neighbors separately, including coincident particles in duplicate fills.
-    if(names.size()>s.colliders.size()+1) {
+    if(!known && names.size()>s.colliders.size()+s.grips.size()+1) {
         std::unordered_multimap<uint64_t,uint32_t> cells;
         auto key=[](int x,int y,int z){
             return uint64_t(x+11000000) + (uint64_t(y+11000000)<<25) + (uint64_t(z+11000000)<<50);

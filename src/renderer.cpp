@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "fatal.h"
+#include "surface.h"
 #include <cuda_runtime_api.h>
 
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -41,7 +42,8 @@ constexpr VkFormat kColor = VK_FORMAT_R16G16B16A16_SFLOAT, kNormal = VK_FORMAT_R
                    kDepth = VK_FORMAT_D32_SFLOAT, kAo = VK_FORMAT_R8_UNORM;
 
 struct FrameUbo {                          // matches shaders/frame.glsl
-    float viewProj[16], lightViewProj[16];
+    float viewProj[16];
+    struct { float view[16], fit[4], texel[4]; } light;
     float camPos[4], camRight[4], camUp[4], camFwd[4], toLight[4], boxMin[4], boxMax[4], viewSize[4], ball[4];
 };
 struct Image { VkImage image{}; VkDeviceMemory mem{}; VkImageView view{}; };
@@ -74,6 +76,8 @@ struct Renderer::Impl {
     std::vector<VkSemaphore> presentSem;   // one per swapchain image
     VkFormat outFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D out{}, in{};                // window size, internal size
+    Area area;
+    bool refit = true;                     // the images need the size of the area
     Image offscreen;
     bool vsync = true, dirty = true;
     float scale = 1.0f;
@@ -85,8 +89,10 @@ struct Renderer::Impl {
     VkPipelineLayout layout{};
     Buffer colliders;
     uint32_t colliderVertices = 0;
+    float colliderTop = 0;
     VkPipeline pCollider{}, pColliderShadow{};
     VkPipeline pGrain{}, pShadow{}, pFloor{}, pBox{}, pAo{}, pComposite{};
+    VkPipeline pSkin{}, pSkinShadow{};
 
     struct PerFrame {
         VkCommandPool cmdPool{};
@@ -99,7 +105,7 @@ struct Renderer::Impl {
         VkQueryPool query{};
         bool timed = false, scene = false, shadow = false;   // what it drew
     } fr[kFrames];
-    Buffer grains[kFrames];                // the picture shown and the next one
+    Buffer shared[Sim::kSharedBuffers];    // with CUDA, for the picture shown and the next one: grains, surfaces, small grains
     int slot = 0;
     uint32_t imageIndex = 0;
     VkSemaphore simSem{};
@@ -147,6 +153,15 @@ struct Renderer::Impl {
         if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) VK(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map));
         b.bytes = mr.size;
         return b;
+    }
+    HANDLE handleOf(const Buffer& b) {       // for CUDA, close it after the import
+        auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR");
+        VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+        gi.memory = b.mem;
+        gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        HANDLE h;
+        VK(get(dev, &gi, &h));
+        return h;
     }
     void destroy(Buffer& b) {
         if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
@@ -279,15 +294,15 @@ struct Renderer::Impl {
     }
 
     void makeGrains(uint32_t count) {
-        for (auto& b : grains) b = makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        for (int i = 0; i < kFrames; ++i)
+            shared[i] = makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
         for (auto& f : fr) f.bound = -1;
         lastRevision = 0;
     }
-    void bindGrains(PerFrame& f, int buffer) {   // only while the GPU isn't using this frame
-        if (f.bound == buffer) return;
-        f.bound = buffer;
-        VkDescriptorBufferInfo bi{grains[buffer].buf, 0, VK_WHOLE_SIZE};
+    void bindGrains(PerFrame& f, int slot) {     // only while the GPU isn't using this frame
+        if (f.bound == slot) return;
+        f.bound = slot;
+        VkDescriptorBufferInfo bi{shared[slot].buf, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = f.set;
         w.dstBinding = 1;
@@ -333,7 +348,7 @@ struct Renderer::Impl {
         pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         VK(vkCreateDescriptorPool(dev, &pi, nullptr, &pool));
-        VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8};
+        VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Area)};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &setLayout;
@@ -389,7 +404,7 @@ struct Renderer::Impl {
         bool depth = false;
         VkCompareOp op = VK_COMPARE_OP_GREATER;   // reversed depth: near = 1, far = 0
         bool depthWrite = true, blend = false;
-        bool mesh = false;
+        enum { None, Mesh, Skin } input = None;
         VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     };
     VkPipeline pipeline(const PipeDesc& p) {
@@ -402,12 +417,19 @@ struct Renderer::Impl {
             st[i].pName = "main";
         }
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkVertexInputBindingDescription binding{0,sizeof(Vec3),VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription position{0,0,VK_FORMAT_R32G32B32_SFLOAT,0};
-        if (p.mesh) {
-            vi.vertexBindingDescriptionCount = vi.vertexAttributeDescriptionCount = 1;
+        const VkVertexInputBindingDescription binding{0, p.input == PipeDesc::Skin ? (uint32_t)sizeof(SkinVertex) : (uint32_t)sizeof(Vec3),
+                                                      VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription attributes[5] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R16G16_SNORM, offsetof(SkinVertex, normal)},
+            {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SkinVertex, color)},
+            {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SkinVertex, rest)},
+            {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SkinVertex, paint)}};
+        if (p.input) {
+            vi.vertexBindingDescriptionCount = 1;
+            vi.vertexAttributeDescriptionCount = p.input == PipeDesc::Skin ? 5 : 1;
             vi.pVertexBindingDescriptions = &binding;
-            vi.pVertexAttributeDescriptions = &position;
+            vi.pVertexAttributeDescriptions = attributes;
         }
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = p.topo;
@@ -461,9 +483,13 @@ struct Renderer::Impl {
     void createPipelines() {
         pGrain = pipeline({.vs = "grain.vert.spv", .fs = "grain.frag.spv", .colors = {kColor, kNormal}, .depth = true});
         pCollider = pipeline({.vs = "collider.vert.spv", .fs = "collider.frag.spv", .colors = {kColor, kNormal},
-                              .depth = true, .mesh = true});
+                              .depth = true, .input = PipeDesc::Mesh});
         pColliderShadow = pipeline({.vs = "collider_shadow.vert.spv", .fs = "collider_shadow.frag.spv",
-                                    .colors = {}, .depth = true, .op = VK_COMPARE_OP_LESS, .mesh = true});
+                                    .colors = {}, .depth = true, .op = VK_COMPARE_OP_LESS, .input = PipeDesc::Mesh});
+        pSkin = pipeline({.vs = "skin.vert.spv", .fs = "skin.frag.spv", .colors = {kColor, kNormal}, .depth = true,
+                          .input = PipeDesc::Skin});
+        pSkinShadow = pipeline({.vs = "skin_shadow.vert.spv", .fs = "collider_shadow.frag.spv", .colors = {}, .depth = true,
+                                .op = VK_COMPARE_OP_LESS, .input = PipeDesc::Skin});
         pFloor = pipeline({.vs = "floor.vert.spv", .fs = "floor.frag.spv", .colors = {kColor, kNormal}, .depth = true});
         pBox = pipeline({.vs = "box.vert.spv", .fs = "box.frag.spv", .colors = {kColor, kNormal}, .depth = true,
                          .depthWrite = false, .blend = true, .topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST});
@@ -506,11 +532,11 @@ struct Renderer::Impl {
         for (auto s : presentSem) vkDestroySemaphore(dev, s, nullptr);
         swapView.clear();
         presentSem.clear();
-        for (Image* i : {&color, &normal, &depth, &ao, &offscreen}) destroy(*i);
+        destroy(offscreen);
     }
+    Area shown() const { return area.width > 0 && area.height > 0 ? area : Area{0, 0, (float)out.width, (float)out.height}; }
     bool resize() {
         vkDeviceWaitIdle(dev);
-        lastRevision = 0;                 // intermediate images are being replaced
         if (window) {
             VkSurfaceCapabilitiesKHR cap;
             VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &cap));
@@ -557,7 +583,20 @@ struct Renderer::Impl {
             offscreen = makeImage(out.width, out.height, outFormat,
                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         }
-        in = {std::max(1u, (uint32_t)(out.width * scale)), std::max(1u, (uint32_t)(out.height * scale))};
+        dirty = false;
+        return true;
+    }
+    // The images that the scene is drawn to, before it goes on the window
+    void fit() {
+        const Area a = shown();
+        const VkExtent2D size{std::max(1u, (uint32_t)(a.width * scale)), std::max(1u, (uint32_t)(a.height * scale))};
+        if (size.width == in.width && size.height == in.height) refit = false;
+        if (!refit) return;
+        refit = false;
+        vkDeviceWaitIdle(dev);
+        lastRevision = 0;                 // draw it all again
+        in = size;
+        for (Image* i : {&color, &normal, &depth, &ao}) destroy(*i);
         const VkImageUsageFlags ca = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         color = makeImage(in.width, in.height, kColor, ca);
         normal = makeImage(in.width, in.height, kNormal, ca);
@@ -566,7 +605,7 @@ struct Renderer::Impl {
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         for (auto& f : fr) {
             f.bound = 0;
-            VkDescriptorBufferInfo bi[2] = {{f.ubo.buf, 0, VK_WHOLE_SIZE}, {grains[0].buf, 0, VK_WHOLE_SIZE}};
+            VkDescriptorBufferInfo bi[2] = {{f.ubo.buf, 0, VK_WHOLE_SIZE}, {shared[0].buf, 0, VK_WHOLE_SIZE}};
             const VkImageLayout ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             VkDescriptorImageInfo im[5] = {{compare, shadow.view, ro}, {linear, color.view, ro},
                                            {linear, depth.view, ro}, {linear, normal.view, ro}, {linear, ao.view, ro}};
@@ -582,8 +621,6 @@ struct Renderer::Impl {
             }
             vkUpdateDescriptorSets(dev, 7, w, 0, nullptr);
         }
-        dirty = false;
-        return true;
     }
 
     // -------------------------------------------------------- frame
@@ -600,7 +637,7 @@ struct Renderer::Impl {
     }
     void updateView(const View& v) {
         FrameUbo u{};
-        const float nearZ = 0.02f, ty = std::tan(v.fovY * 0.5f), tx = ty * out.width / out.height;
+        const float nearZ = 0.02f, ty = std::tan(v.fovY * 0.5f), tx = ty * shown().width / shown().height;
         // Reversed infinite projection: clip = (x/tx, -y/ty, near, z)
         Vec3 rx = v.right * (1 / tx), ry = v.up * (-1 / ty);
         auto put = [](float* m, int row, Vec3 a, float w) { m[row] = a.x; m[4 + row] = a.y; m[8 + row] = a.z; m[12 + row] = w; };
@@ -609,37 +646,49 @@ struct Renderer::Impl {
         put(u.viewProj, 2, {0, 0, 0}, nearZ);
         put(u.viewProj, 3, v.fwd, -dot(v.fwd, v.eye));
 
-        // Orthographic light fitted around everything that can cast a shadow. Grains can roll very far
-        // though, so stop where the shadows of all others would get too coarse. They fade out there.
-        const float widest = 0.25f * v.rMax * kShadowSize;
+        // Light from far away, fitted around everything that can cast a shadow. Grains can roll and fly very far,
+        // so only the scene box is evenly sharp, with some room around it, and the rest is squeezed in. Every
+        // collider is in the box. It has to be, because shadowPlace() would bend its large triangles elsewhere.
+        const float roomy = 0.25f * v.rMax * kShadowSize;
         Vec3 L = normalize({0.45f, 0.85f, 0.35f}), lu = normalize(cross(L, {0, 0, 1})), lv = cross(lu, L);
         const Vec3 axes[3] = {lu, lv, L * -1.0f};
+        const Vec3 castMax = {v.castMax.x, std::max(v.castMax.y, colliderTop), v.castMax.z};
+        const Vec3 boxMax = {v.boxMax.x, std::min(castMax.y, v.boxMax.y), v.boxMax.z};
         for (int k = 0; k < 3; ++k) {
             auto span = [&](Vec3 a, Vec3 b, float& lo, float& hi) {
                 lo = 1e9f, hi = -1e9f;
                 for (int i = 0; i < 8; ++i) {
-                    Vec3 c = {i & 1 ? b.x : a.x, i & 2 ? v.castMax.y : v.castMin.y, i & 4 ? b.z : a.z};
+                    Vec3 c = {i & 1 ? b.x : a.x, i & 2 ? b.y : a.y, i & 4 ? b.z : a.z};
                     lo = std::min(lo, dot(c, axes[k]));
                     hi = std::max(hi, dot(c, axes[k]));
                 }
             };
             float lo, hi;
-            span(v.castMin, v.castMax, lo, hi);
-            float margin = 0.05f;
-            if (k < 2) {
-                float from, to;
-                span(v.boxMin, v.boxMax, from, to);
-                const float spare = std::max(0.0f, (widest - (to - from)) * 0.5f);
-                lo = std::max(lo, from - spare);
-                hi = std::min(hi, to + spare);
-                margin += 0.03f * (hi - lo);       // where shadowAt() fades
+            span(v.castMin, castMax, lo, hi);
+            lo -= 0.05f;
+            hi += 0.05f;
+            if (k == 2) {
+                put(u.light.view, 2, axes[2] * (1 / (hi - lo)), -lo / (hi - lo));
+                u.light.texel[2] = 1 / (hi - lo);
+                break;
             }
-            lo -= margin;
-            hi += margin;
-            if (k < 2) put(u.lightViewProj, k, axes[k] * (2 / (hi - lo)), -(hi + lo) / (hi - lo));
-            else put(u.lightViewProj, k, axes[k] * (1 / (hi - lo)), -lo / (hi - lo));
+            float from, to;
+            span(v.boxMin, boxMax, from, to);
+            const float spare = std::max(0.0f, (roomy - (to - from)) * 0.5f);
+            from = std::max(lo, from - spare);
+            to = std::min(hi, to + spare);
+            const float middle = 0.5f * (from + to), half = 0.5f * (to - from);
+            auto place = [&](float at) {           // matches shadowPlace()
+                const float s = (at - middle) / half, a = std::max(std::abs(s), 1.0f);
+                return s / a * (3 - 2 / std::sqrt(a));
+            };
+            const float first = place(lo), last = place(hi);
+            put(u.light.view, k, axes[k] * (1 / half), -middle / half);
+            u.light.fit[k] = 2 / (last - first);
+            u.light.fit[2 + k] = -(last + first) / (last - first);
+            u.light.texel[k] = half * (last - first) / kShadowSize;
         }
-        put(u.lightViewProj, 3, {0, 0, 0}, 1);
+        put(u.light.view, 3, {0, 0, 0}, 1);
 
         set4(u.camPos, v.eye, nearZ);
         set4(u.camRight, v.right, tx);
@@ -659,7 +708,7 @@ struct Renderer::Impl {
         // Shadows don't depend on the camera, so orbiting can reuse them.
         const bool moved = !lastRevision || lastRevision != v.particleRevision;
         redraw = moved || lastShowBox != v.showBox || memcmp(&lastView, &u, sizeof u);
-        redrawShadow = moved || memcmp(lastView.lightViewProj, u.lightViewProj, sizeof u.lightViewProj) ||
+        redrawShadow = moved || memcmp(&lastView.light, &u.light, sizeof u.light) ||
                        memcmp(lastView.ball, u.ball, sizeof u.ball);
         lastView = u;
         lastRevision = v.particleRevision;
@@ -719,6 +768,15 @@ struct Renderer::Impl {
             vkCmdBindVertexBuffers(c, 0, 1, &colliders.buf, &offset);
             vkCmdDraw(c, colliderVertices, 1, 0, 0);
         };
+        auto drawSkins = [&](VkPipeline pipeline) {
+            if (!v.skinIndices) return;
+            bind(pipeline);
+            VkDeviceSize offset = 0;
+            const VkBuffer b = shared[kSkinSlot + v.grains].buf;
+            vkCmdBindVertexBuffers(c, 0, 1, &b, &offset);
+            vkCmdBindIndexBuffer(c, b, v.skinVertices * sizeof(SkinVertex), VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(c, v.skinIndices, 1, 0, 0, 0);
+        };
         VkClearValue zero{};
         if (redrawShadow) {
             toAttach(shadow, true);
@@ -727,6 +785,7 @@ struct Renderer::Impl {
             auto sd = attach(shadow.view, CLEAR, far1);
             beginPass(c, {kShadowSize, kShadowSize}, {}, &sd);
             drawColliders(pColliderShadow);
+            drawSkins(pSkinShadow);
             bind(pShadow);
             vkCmdDraw(c, v.count * 3, 1, 0, 0);
             if (v.ballRadius > 0) vkCmdDraw(c, 3, 1, 0, 1);
@@ -745,6 +804,7 @@ struct Renderer::Impl {
             bind(pGrain);
             vkCmdDraw(c, v.count * 3, 1, 0, 0);
             if (v.ballRadius > 0) vkCmdDraw(c, 3, 1, 0, 1);
+            drawSkins(pSkin);
             drawColliders(pCollider);
             bind(pFloor);
             vkCmdDraw(c, 6, 1, 0, 0);
@@ -767,10 +827,16 @@ struct Renderer::Impl {
 
         VkImage target = window ? swapImg[imageIndex] : offscreen.image;
         barrier(c, target, COL, UND, ATT, sCol, 0, sCol, aCol);
-        beginPass(c, out, {attach(window ? swapView[imageIndex] : offscreen.view, VK_ATTACHMENT_LOAD_OP_DONT_CARE)}, nullptr);
+        VkClearValue around{};
+        around.color = {{0.08f, 0.08f, 0.082f, 1}};
+        beginPass(c, out, {attach(window ? swapView[imageIndex] : offscreen.view, CLEAR, around)}, nullptr);
         bind(pComposite);
-        float size[2] = {(float)out.width, (float)out.height};
-        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, size);
+        const Area a = shown();
+        auto inside = [](float at, uint32_t end) { return (int32_t)std::clamp(std::lround(at), 0l, (long)end); };
+        const VkOffset2D from{inside(a.x, out.width), inside(a.y, out.height)};
+        const VkRect2D part{from, {uint32_t(inside(a.x + a.width, out.width) - from.x), uint32_t(inside(a.y + a.height, out.height) - from.y)}};
+        vkCmdSetScissor(c, 0, 1, &part);
+        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof a, &a);
         vkCmdDraw(c, 3, 1, 0, 0);
         if (ui && uiReady) ImGui_ImplVulkan_RenderDrawData(ui, c);
         vkCmdEndRendering(c);
@@ -794,6 +860,7 @@ Renderer::~Renderer() {
     vkDeviceWaitIdle(m.dev);
     if (m.uiReady) ImGui_ImplVulkan_Shutdown();
     m.destroySized();
+    for (Image* i : {&m.color, &m.normal, &m.depth, &m.ao}) m.destroy(*i);
     m.destroy(m.shadow);
     if (m.swap) vkDestroySwapchainKHR(m.dev, m.swap, nullptr);
     for (auto& f : m.fr) {
@@ -804,8 +871,8 @@ Renderer::~Renderer() {
         vkDestroyQueryPool(m.dev, f.query, nullptr);
     }
     m.destroy(m.colliders);
-    for (auto& b : m.grains) m.destroy(b);
-    for (auto p : {m.pCollider, m.pColliderShadow, m.pGrain, m.pShadow, m.pFloor, m.pBox, m.pAo, m.pComposite}) vkDestroyPipeline(m.dev, p, nullptr);
+    for (auto& b : m.shared) m.destroy(b);
+    for (auto p : {m.pCollider, m.pColliderShadow, m.pSkin, m.pSkinShadow, m.pGrain, m.pShadow, m.pFloor, m.pBox, m.pAo, m.pComposite}) vkDestroyPipeline(m.dev, p, nullptr);
     vkDestroyPipelineLayout(m.dev, m.layout, nullptr);
     vkDestroyDescriptorPool(m.dev, m.pool, nullptr);
     vkDestroyDescriptorPool(m.dev, m.uiPool, nullptr);
@@ -823,7 +890,8 @@ const uint8_t* Renderer::deviceUuid() const { return d->uuid; }
 const char* Renderer::deviceName() const { return d->name.c_str(); }
 float Renderer::gpuMs() const { return d->ms; }
 void Renderer::setVsync(bool on) { if (on != d->vsync) { d->vsync = on; d->dirty = true; } }
-void Renderer::setScale(float s) { if (s != d->scale) { d->scale = s; d->dirty = true; } }
+void Renderer::setScale(float s) { if (s != d->scale) { d->scale = s; d->refit = true; } }
+void Renderer::setArea(const Area& a, bool settled) { d->area = a; d->refit |= settled; }
 
 uint32_t Renderer::grainLimit() const { return d->grainLimit; }
 void Renderer::finish() { VK(vkDeviceWaitIdle(d->dev)); }
@@ -834,20 +902,22 @@ void Renderer::setColliders(const std::vector<Vec3>& triangles) {
     d->destroy(d->colliders);
     d->lastRevision = 0;
     d->colliderVertices = 0;
+    d->colliderTop = 0;
     if (triangles.empty()) return;
     const size_t bytes = triangles.size() * sizeof(Vec3);
     d->colliders = d->makeBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
     memcpy(d->colliders.map, triangles.data(), bytes);
     d->colliderVertices = uint32_t(triangles.size());
+    for (const Vec3& p : triangles) d->colliderTop = std::max(d->colliderTop, p.y);
 }
 
 void Renderer::resizeGrains(Sim& sim, uint32_t count) {
     // Neither API may still be accessing either frame when replacing storage.
     sim.finish();
     finish();
-    sim.detachBuffers();
-    for (auto& b : d->grains) d->destroy(b);
+    for (int i = 0; i < kFrames; ++i) sim.detachBuffer(i);
+    for (int i = 0; i < kFrames; ++i) d->destroy(d->shared[i]);
     d->makeGrains(count);
     for (int i = 0; i < kFrames; ++i) {
         uint64_t bytes;
@@ -857,15 +927,38 @@ void Renderer::resizeGrains(Sim& sim, uint32_t count) {
     }
 }
 
+bool Renderer::reserve(Sim& sim, int slot, uint64_t bytes) {
+    Buffer& b = d->shared[slot];
+    if (bytes <= b.bytes) return true;
+    sim.finish();
+    finish();
+    sim.detachBuffer(slot);
+    d->destroy(b);
+    for (auto& f : d->fr) if (f.bound == slot) f.bound = -1;
+    try {
+        b = d->makeBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+    } catch (const std::runtime_error&) { return false; }
+    HANDLE h = d->handleOf(b);
+    sim.importBuffer(slot, h, b.bytes);
+    CloseHandle(h);
+    return true;
+}
+void Renderer::release(Sim& sim, int slot) {
+    if (!d->shared[slot].buf && !d->shared[slot + 1].buf) return;
+    sim.finish();
+    finish();
+    for (int i = slot; i < slot + kFrames; ++i) {
+        sim.detachBuffer(i);
+        d->destroy(d->shared[i]);
+        for (auto& f : d->fr) if (f.bound == i) f.bound = -1;
+    }
+}
+uint64_t Renderer::sharedBytes(int slot) const { return d->shared[slot].bytes + d->shared[slot + 1].bytes; }
+
 void* Renderer::grainBufferHandle(int buffer, uint64_t* bytes) {
-    auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(d->dev, "vkGetMemoryWin32HandleKHR");
-    VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-    gi.memory = d->grains[buffer].mem;
-    gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    HANDLE h;
-    VK(get(d->dev, &gi, &h));
-    *bytes = d->grains[buffer].bytes;
-    return h;
+    *bytes = d->shared[buffer].bytes;
+    return d->handleOf(d->shared[buffer]);
 }
 void* Renderer::semaphoreHandle() {
     auto get = (PFN_vkGetSemaphoreWin32HandleKHR)vkGetDeviceProcAddr(d->dev, "vkGetSemaphoreWin32HandleKHR");
@@ -897,7 +990,8 @@ int Renderer::beginFrame() {
 void Renderer::draw(const View& v, uint64_t simValue, ImDrawData* ui) {
     Impl& m = *d;
     auto& f = m.fr[m.slot];
-    m.bindGrains(f, v.grains);
+    m.fit();
+    m.bindGrains(f, v.split ? kSplitSlot + v.grains : v.grains);
     m.updateView(v);
     VK(vkResetFences(m.dev, 1, &f.fence));
     VK(vkResetCommandPool(m.dev, f.cmdPool, 0));

@@ -43,15 +43,14 @@ static void laws() {
     for(int i=0;i<1920;++i)e=law::compact(e,1,dt);
     check(e==law::cap,"Snow cap failed");
 
-    check(law::shearStress(0)==law::tauY && law::shearMove(0,.01f,.01f,dt,.25f)==0,
-          "Mud moved at zero shear");
-    float a=law::shearStress(2.5f),b=law::shearStress(25);
-    check(a>law::tauY && b>a && b/a<10,"Mud stress or shear thinning failed");
+    check(law::shearStress(0,400)==400,"Mud flowed below its yield stress");
+    // The mixture that was measured
+    float a=law::shearStress(2.5f,4.758f),b=law::shearStress(25,4.758f);
+    check(std::abs(a-(4.758f+4.588f*std::pow(2.5f,.396f)))<1e-4f && b>a && b/a<10,"Mud stress or shear thinning failed");
     printf("mud stress at 2.5 and 25 /s: %.4f %.4f Pa\n",a,b);
-    for(float slide:{1e-12f,1e-5f,.0005f}){
-        float drag=law::shearMove(slide,.01f,.008f,dt,.25f);
-        check(drag>0 && drag<=slide,"Mud shear reversed or vanished");
-    }
+    const float move=law::contactMove(.01f,.008f,dt,law::rho);
+    check(move>0 && std::abs(law::contactMove(.01f,.008f,dt,2*law::rho)/move-.5f)<1e-5f &&
+          std::abs(law::contactMove(.01f,.008f,2*dt,law::rho)/move-4)<1e-4f,"Mud stress does not scale with mass or time");
 
     float maxStress=0;
     for(float speed:{.01f,.1f}) {
@@ -131,7 +130,7 @@ static void gpu(unsigned key) {
             float slope=.1f*p.dt/gap;
             auto tangent=[&](Vec3 v) {return v.y-v.x*slope;};
             float a=tangent(samples[0].velocity),b=tangent(samples[1].velocity);
-            float expected=.5f*law::shearMove(.1f*p.dt,.01f,.01f,p.dt,.25f)/p.dt;
+            float expected=.5f*law::contactMove(.01f,.01f,p.dt,law::rho)*law::shearStress(.1f/.02f,p.mat[0].yield)/p.dt;
             float quantum=.01f/524288/p.dt;
             printf("mud tangent transfer %.7f m/s, target %.7f m/s\n",a,expected);
             check(a>0 && std::abs(a-expected)<quantum && std::abs(a+b-.1f)<2*quantum,

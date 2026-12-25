@@ -42,6 +42,19 @@ class EffectsTests(unittest.TestCase):
             generate(self.take, dest, kind=kind)
             self.assertEqual(set(Take(dest).read(1, True)["event"]), expected)
 
+    def test_droplets_of_torn_flesh_are_blood(self):
+        events = np.zeros(4, EVENT)
+        events["type"] = [2, 4, 2, 4]
+        events["material"] = [16, 13, 4, 16]
+        events["speed"] = 5
+        for part, expected in ((events, [("Droplets", {2}), ("Blood", {1})]), (events[:1], [("Blood", {1})])):
+            self.record(part)
+            dest = self.root / f"droplets-{len(part)}"
+            take = Take(dest) if generate(self.take, dest, kind="droplets") else None
+            drops = take.read(1, True)
+            self.assertEqual([(m["name"], set(drops["event"][drops["material"] == m["key"]])) for m in take.meta["materials"]],
+                             expected)
+
     def test_empty_effect_does_not_write(self):
         events = np.zeros(1, EVENT)
         events["type"], events["speed"] = 1, 1

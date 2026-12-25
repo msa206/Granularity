@@ -1,4 +1,5 @@
 """One mesh per stream. Only an installed add-on may run the frame handlers."""
+from contextlib import contextmanager
 import math
 from pathlib import Path
 import traceback
@@ -7,10 +8,16 @@ import bpy
 from bpy.app.handlers import persistent
 import numpy as np
 
-from .cache import Take
+from . import skins, split, upres
+from .cache import Take, coords
+
+WAIT = .25             # seconds without a change before a slider counts as at rest
 
 _readers = {}
+_waiting = set()       # scenes with a slider that moved
+_made = {}             # how many small grains each object got for a baked one the last time
 _rendering = False
+_held = None           # the scene whose bakes stay at their frame
 live_scene = None
 
 
@@ -23,6 +30,8 @@ def viewport_style(obj, style):
     """Instance one smooth sphere per point, downstream of the original display modifier."""
     if obj.get("sand_stream") != "grains" or not obj.is_editable:
         return
+    if split.modifier(obj):
+        style = "POINTS"                 # the small grains are round by themselves
     for mod in obj.modifiers:
         if mod.type == 'NODES' and mod.node_group and mod.node_group.get("granularity_spheres"):
             mod.show_viewport = style == "SPHERES"
@@ -99,22 +108,26 @@ def grain_nodes(obj, materials, viewport_only=False):
 
     geo = node("NodeGroupInput", -860, 520).outputs[0]
     radius = attr("radius", "FLOAT", 190)
-    points = node("GeometryNodeMeshToPoints", 80, 480)
-    link(geo, points.inputs["Mesh"])
-    link(radius, points.inputs["Radius"])
+
+    def as_points(x, y):
+        n = node("GeometryNodeMeshToPoints", x, y)
+        link(geo, n.inputs["Mesh"])
+        link(radius, n.inputs["Radius"])
+        return n
+
     if viewport_only:
-        link(points.outputs[0], node("NodeGroupOutput", 310, 480).inputs[0])
+        link(as_points(80, 480).outputs[0], node("NodeGroupOutput", 310, 480).inputs[0])
         obj.modifiers.new("Granularity · live points", "NODES").node_group = tree
         return
     switch = node("GeometryNodeSwitch", 405, 260)
     switch.input_type = "GEOMETRY"
     link(node("GeometryNodeIsViewport", 90, 200).outputs[0], switch.inputs["Switch"])
-    link(points.outputs[0], switch.inputs["True"])
     link(switch.outputs[0], node("NodeGroupOutput", 660, 260).inputs[0])
     obj.modifiers.new("Granularity · display", "NODES").node_group = tree
     if obj["sand_stream"] in ("dust","powder"):
         # The preview stays cheap. At render time the particles describe
         # overlapping clouds of density, each with its own time-varying radius.
+        link(as_points(80, 480).outputs[0], switch.inputs["True"])
         mat = bpy.data.materials.new("Granularity · plume")
         mat.use_nodes = True
         shader = mat.node_tree
@@ -149,7 +162,14 @@ def grain_nodes(obj, materials, viewport_only=False):
     ico = node("GeometryNodeMeshIcoSphere", -860, -320)
     ico.inputs["Subdivisions"].default_value = 1
     ico.inputs["Radius"].default_value = 1
+    ball = ico.outputs[0]
+    if obj["sand_stream"] == "droplets":
+        ico.inputs["Subdivisions"].default_value = 2
+        smooth = node("GeometryNodeSetShadeSmooth", -680, -320)
+        link(ball, smooth.inputs[0])
+        ball = smooth.outputs[0]
     join = node("GeometryNodeJoinGeometry", 140, 0)
+    preview = node("GeometryNodeJoinGeometry", 140, 480)
     for j, desc in enumerate(materials):
         y = -550 * j
         mat = bpy.data.materials.new("Sand · " + desc["name"])
@@ -157,16 +177,21 @@ def grain_nodes(obj, materials, viewport_only=False):
         mat.use_nodes = True
         bsdf = mat.node_tree.nodes.get("Principled BSDF")
         bsdf.inputs["Base Color"].default_value = mat.diffuse_color
-        bsdf.inputs["Roughness"].default_value = 0.75
+        bsdf.inputs["Roughness"].default_value = desc.get("roughness", 0.75)
         obj.data.materials.append(mat)
         material = node("GeometryNodeSetMaterial", -490, y - 255)
         material.inputs["Material"].default_value = mat
-        link(ico.outputs[0], material.inputs[0])
+        link(ball, material.inputs[0])
         inst = node("GeometryNodeInstanceOnPoints", -210, y)
         link(geo, inst.inputs["Points"])
         link(radius, inst.inputs["Scale"])
         link(next(s for s in orientation.outputs if s.enabled),inst.inputs["Rotation"])
         link(material.outputs[0], inst.inputs["Instance"])
+        points = as_points(-490, y + 480)
+        colored = node("GeometryNodeSetMaterial", -300, y + 480)
+        colored.inputs["Material"].default_value = mat
+        link(points.outputs[0], colored.inputs[0])
+        shown = colored.outputs[0]
         if len(materials) > 1:
             test = node("FunctionNodeCompare", -485, y)
             test.data_type = "INT"
@@ -176,17 +201,15 @@ def grain_nodes(obj, materials, viewport_only=False):
             link(key, left)
             right.default_value = desc["key"]
             link(test.outputs[0], inst.inputs["Selection"])
+            link(test.outputs[0], points.inputs["Selection"])
+            # Points that are joined can only have one material
+            apart = node("GeometryNodeGeometryToInstance", -110, y + 480)
+            link(shown, apart.inputs[0])
+            shown = apart.outputs[0]
+        link(shown, preview.inputs[0])
         link(inst.outputs["Instances"], join.inputs[0])
+    link(preview.outputs[0], switch.inputs["True"])
     link(join.outputs[0], switch.inputs["False"])
-
-
-def coords(values, scale):
-    # The solver is Y up. Apply the inverse world transform in bulk.
-    out = np.empty((len(values), 3), dtype=np.float32)
-    out[:, 0], out[:, 1], out[:, 2] = values[:, 0], -values[:, 2], values[:, 1]
-    if scale != 1:
-        out /= scale
-    return out.ravel()
 
 
 def upload(mesh, a, scale):
@@ -196,16 +219,17 @@ def upload(mesh, a, scale):
         if size:
             mesh.vertices.add(size)
     if size:
-        mesh.vertices.foreach_set("co", coords(a["position"], scale))
-
         def put(name, kind, field, values):
             attr = mesh.attributes.get(name) or mesh.attributes.new(name, kind, "POINT")
             attr.data.foreach_set(field, np.ascontiguousarray(values).ravel())
 
+        # Much faster than the coordinates of vertices and other kinds of whole numbers, which Blender reads one by one
+        put("position", "FLOAT_VECTOR", "vector", coords(a["position"], scale))
+
         for src, dest in (("id", "id"), ("material", "sand_material"), ("object", "sand_object"),
                           ("type", "sand_type"), ("event", "sand_event")):
             if src in a.dtype.names:
-                put(dest, "INT", "value", a[src].view(np.int32))
+                put(dest, "INT", "value", a[src].astype(np.uint32).view(np.intc))
         put("radius", "FLOAT", "value", a["radius"] / scale)
         put("velocity", "FLOAT_VECTOR", "vector", coords(a["velocity"], scale))
         for src in ("birth", "lifetime"):
@@ -215,6 +239,11 @@ def upload(mesh, a, scale):
 
 
 def update(scene, obj, force_full=False):
+    if obj["sand_stream"] == "surface":
+        skins.update(scene, obj)
+        return
+    if split.fixed(obj):
+        return
     if obj.mode != "OBJECT":
         raise RuntimeError(f"Leave Edit Mode on {obj.name} before playback")
     path = bpy.path.abspath(obj["sand_manifest"])
@@ -235,11 +264,31 @@ def update(scene, obj, force_full=False):
     frame = scene.frame_current + scene.frame_subframe
     if obj.get("sand_preview"):
         frame = min(frame, max(t.samples))
-    a = t.sample(frame)
-    fraction = obj.get("sand_display", 1.0)
-    if fraction < 1.0 and not (force_full or _rendering):
-        a = a[(a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)]
-    upload(obj.data, a, scene.unit_settings.scale_length)
+    loose = skins.uncovered(obj, t)
+    a = np.empty(0, t.dtype) if loose == [] else t.sample(frame)
+    fraction = 1.0 if force_full else obj.get("sand_display", 1.0)
+    unit = scene.unit_settings.scale_length
+    each, fewer, quick, room, small = split.number(obj, t), 1, False, {}, split.modifier(obj)
+    if each > 1:
+        fewer = split.visible(t, each, fraction)
+        # Surfaces take up some of the room, so all grains count
+        hidden = [o["id"] for o in t.meta["objects"] if o["id"] not in loose] if loose else []
+        quick = split.quick(obj, t, frame, a, each, fewer, hidden, unit, _rendering)
+        if not quick:
+            room = split.room(t, frame, a) if fewer > 1 or _rendering else split.nowhere(len(a))
+    shown = np.ones(len(a), bool)
+    if loose:
+        shown = np.isin(a["object"], np.array(loose, np.uint32))
+    if fraction < 1.0 and each == 1 and not _rendering:
+        shown &= (a["id"] * np.uint32(2654435761)) < int(fraction * 2**32)
+    upload(obj.data, a if shown.all() else a[shown], unit)
+    if each > 1 and not quick:
+        split.update(obj, t, each, fewer, {name: values[shown] for name, values in room.items()}, unit)
+    elif small and each == 1:
+        split.end(obj)
+    if bool(small) != (each > 1):
+        viewport_style(obj, scene.sand_sim.viewport)
+    _made[obj.session_uid] = each
     if "sand_error" in obj:
         del obj["sand_error"]
 
@@ -258,6 +307,8 @@ def attach(scene, path, stream=None, fraction=1.0, clock=True, preview=False):
     if preview:
         obj["sand_preview"] = True
     obj["sand_display"] = fraction
+    if stream == "grains":
+        obj["sand_split"] = scene.sand_sim.split
     obj["sand_fingerprint"] = t.meta["fingerprint"]
     try:
         grain_nodes(obj, t.meta["materials"])
@@ -277,30 +328,109 @@ def attach(scene, path, stream=None, fraction=1.0, clock=True, preview=False):
     return obj
 
 
+def streams(scene):
+    # Importers can give the properties of a mesh to an empty
+    return [obj for obj in scene.objects if "sand_manifest" in obj and obj.type == "MESH" and
+            not (obj.hide_render and obj.hide_viewport)]
+
+
+def followed(scene):
+    """Whether something in the simulation depends on a bake, such as a collider with a modifier that uses one."""
+    users = bpy.data.user_map()
+    left = [obj for obj in scene.objects if "sand_manifest" in obj]
+    found = set(left)
+    while left:
+        for user in users.get(left.pop(), ()):
+            if user not in found and isinstance(user, (bpy.types.Object, bpy.types.Collection, bpy.types.NodeTree)):
+                found.add(user)
+                left.append(user)
+    return any(isinstance(item, bpy.types.Object) and item.sand_role != "none" for item in found)
+
+
+@contextmanager
+def held(scene):
+    """Go through the timeline without loading the bakes of each frame. If it ends at another one, call change."""
+    global _held
+    before, _held = _held, None if followed(scene) else scene
+    try:
+        yield
+    finally:
+        _held = before
+
+
 @persistent
 def change(scene, *args):
-    if scene == live_scene:
+    if scene in (live_scene, _held):
         return
-    for obj in scene.objects:
-        if "sand_manifest" not in obj:
-            continue
-        if obj.hide_render and obj.hide_viewport:
-            continue
+    _waiting.discard(scene.session_uid)
+    for obj in streams(scene):
         try:
             update(scene, obj)
         except Exception as exc:
-            if obj.mode == "OBJECT":
+            if obj.get("sand_stream") == "surface":
+                if obj.mode == "OBJECT":
+                    skins.blank(obj)
+            elif obj.mode == "OBJECT":
                 obj.data.clear_geometry()
                 obj.data.update()
             obj["sand_error"] = str(exc)
             traceback.print_exc()
 
 
+def soon(scene):
+    """Change a scene as soon as its slider rests. Millions of small grains take too long to make at each step."""
+    _waiting.add(scene.session_uid)
+    schedule()
+
+
+def schedule():
+    if bpy.app.background:               # timers don't run there
+        catch_up()
+        return
+    cancel()
+    bpy.app.timers.register(catch_up, first_interval=WAIT)
+
+
+def cancel():
+    if bpy.app.timers.is_registered(catch_up):
+        bpy.app.timers.unregister(catch_up)
+
+
+def catch_up():
+    if _rendering:
+        return WAIT
+    for scene in list(bpy.data.scenes):
+        if scene.session_uid in _waiting or outdated(scene):
+            change(scene)
+    _waiting.clear()
+
+
+def outdated(scene):
+    """Whether it shows another number of small grains than it should."""
+    for obj in streams(scene):
+        take = loaded(obj["sand_manifest"]) if obj["sand_stream"] == "grains" else None
+        # After an undo, Blender can still show the last ones although the object is right again
+        if take and not (_made.get(obj.session_uid) == split.number(obj, take) and split.current(obj, take)):
+            return True
+    return False
+
+
+@persistent
+def undone(*args):
+    """Blender saves an undo step when a slider is let go, which can be before the small grains are made."""
+    if any(map(outdated, bpy.data.scenes)):
+        schedule()
+
+
 @persistent
 def load(*args):
     global _rendering
     _rendering = False
+    _waiting.clear()
+    _made.clear()
     _readers.clear()
+    skins.clear()
+    split.clear()
     if bpy.context.scene:
         change(bpy.context.scene)
 
@@ -318,20 +448,35 @@ def end(scene, *args):
     _rendering = False
 
 
+@persistent
+def stopped(scene, *args):
+    if any(split.modifier(obj) for obj in scene.objects):
+        change(scene)                    # there are fewer small grains while the animation plays
+
+
 def handlers():
     h = bpy.app.handlers
     return [(h.frame_change_pre, change), (h.load_post, load), (h.render_init, begin),
-            (h.render_complete, end), (h.render_cancel, end)]
+            (h.render_complete, end), (h.render_cancel, end), (h.animation_playback_post, stopped),
+            (h.undo_post, undone), (h.redo_post, undone)]
 
 
 def register():
     for group, fn in handlers():
         if fn not in group:
             group.append(fn)
+    bpy.app.timers.register(upres.rest, first_interval=30, persistent=True)
 
 
 def unregister():
     for group, fn in handlers():
         if fn in group:
             group.remove(fn)
+    cancel()
+    if bpy.app.timers.is_registered(upres.rest):
+        bpy.app.timers.unregister(upres.rest)
+    _waiting.clear()
+    _made.clear()
     _readers.clear()
+    skins.clear()
+    split.clear()

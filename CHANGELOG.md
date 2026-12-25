@@ -1,3 +1,51 @@
+# Granularity 0.3.0
+
+Optional smooth surfaces instead of balls, Upres for millions more grains at little cost, flesh that rips, mud that flows like mud and a new layout for the simulator.
+
+**`.gran` projects from 0.2.2 open in this version. Projects saved in this version won't open in 0.2.2.**
+
+Surfaces
+
+- Set **Show** to **Surfaces** to see mud, jelly, cloth, brick and other solids as smooth meshes, in the simulator and in Blender.
+- Brick, concrete and glass break into sharp pieces. Brick and concrete are rough inside.
+- In Blender, objects keep their own materials and textures. Those without one get a ready-made material with one color to change.
+- **Export to Blender**, Alembic and USD take the surfaces along while they are shown. Animations from the simulator keep them in a `.usdc` file beside the `.blend`.
+
+Flesh
+
+- New **Flesh ripping** scene. Clamps tear a slab of meat apart, one bundle of fibers after the other.
+- New **Flesh** material and **Add Grips** button in Blender. Grips are animated meshes that hold, pull or twist any solid or cloth.
+- The **Droplets** effect makes blood where flesh tears.
+
+Mud
+
+- New **Mud** scene. Mud now slumps, spreads and comes to rest according to its **Thickness**.
+
+Simulator
+
+- New layout with panels around the 3D view. Pick something in the **Scene** list on the left and its settings show up in **Properties** on the right.
+- The mouse tools, **Color by** and **Show** are in a toolbar above the scene, and the timeline is at the bottom.
+- New **Timeline**. Granularity keeps the frames it simulates, so you can drag back to an earlier moment, step through it frame by frame, watch it in slow motion or repeat it. **Bake** simulates a whole shot first, so heavy scenes play back smoothly.
+- Move, resize or close the panels to suit your screen. Granularity remembers them, and **View → Reset layout** brings them back.
+- The status bar shows your graphics card, the grains and any warnings. Click a warning to dismiss it. Timings and memory are under **View → Performance**.
+- Opening another project no longer asks to save when you haven't changed anything.
+- **File → New** starts over.
+- Dry sand runs about 1.4 times as fast in scenes with a million grains.
+- Scenes too heavy for real time slow down only as much as your PC needs.
+- Double-click a slider to type an exact value.
+- New **Upres** slider under **View**. It shows many small grains for each simulated one. The physics don't take longer, so it's a cheap way to get millions more grains on screen. **Export to Blender** takes them along.
+- Blocks of sand start with a flat top.
+- Fixed grains drifting out of a falling block in scenes with millions of grains.
+- Fixed shadows ending in a straight line across sand that spreads far. They now reach every grain, however far it goes.
+- New app icon, made of sand simulated in Granularity.
+
+Blender
+
+- New **Upres** slider. It shows, renders and exports many small grains for each baked one, so a quick bake looks like a huge one. Works on finished bakes. Your graphics card makes them for each frame, so the .blend stays small.
+- Dry sand bakes about 10% faster.
+- Fixed undo dropping a bake that is still running.
+- Fixed grains shown as **Points** being white instead of the color of their material, also after **Export to Blender**.
+
 # Granularity 0.2.2
 
 More realistic sand, smooth playback of huge scenes and a new control panel.

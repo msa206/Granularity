@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 bl_info = {
-    "name": "Granularity", "author": "Granularity", "version": (0, 2, 2),
+    "name": "Granularity", "author": "Granularity", "version": (0, 3, 0),
     "blender": (4, 5, 0), "location": "View3D > Sidebar > Granularity",
     "description": "Bake, seek and shade local particle takes", "category": "Physics"
 }
@@ -12,8 +12,8 @@ def _refresh_loaded_modules():
     import importlib
     import sys
 
-    for name in ("version", "cache", "effects", "playback", "sceneio",
-                 "shutter", "post", "installation", "live", "ui"):
+    for name in ("version", "cache", "effects", "surface", "looks", "sceneio", "skins", "cells", "installation", "upres", "split",
+                 "playback", "shutter", "post", "live", "ui"):
         module = sys.modules.get(f"{__name__}.{name}")
         if module is not None:
             importlib.reload(module)

@@ -1,11 +1,5 @@
 // Collision queries for rigid, prescribed surfaces. Samples are in local
 // meters. Pose 0 is the initial instant, pose n+1 ends substep n.
-HD float3 xyz(Vec3 x) { return f3(x.x,x.y,x.z); }
-HD float3 rotate(Vec4 q, float3 x, bool inverse=false) {
-    const float3 axis = f3(q.x,q.y,q.z);
-    const float3 t = cross3(axis,x)*2.f;
-    return x + t*(inverse ? -q.w : q.w) + cross3(axis,t);
-}
 // Rotation vector from one orientation to the next, for the small angle of one substep.
 HD float3 turned(Vec4 from, Vec4 to) {
     const float3 a = f3(from.x,from.y,from.z), b = f3(to.x,to.y,to.z);
@@ -106,27 +100,6 @@ __global__ void kSweep(P p, const float4* pos, uint8_t* wake, uint8_t* calm) {
         if (__float_as_uint(x.w)&kAsleep) wake[i]=1;
         calm[i]=0;
     }
-}
-
-// Trilinear interpolation with the analytic gradient of the interpolant.
-DEV bool query(const GridG& g, float3 local, float radius, float& depth, float3& normal) {
-    const float3 u=(local-xyz(g.origin))*(1.f/g.voxel);
-    if (u.x<0 || u.y<0 || u.z<0 || u.x>=g.nx-1 || u.y>=g.ny-1 || u.z>=g.nz-1) return false;
-    int x=int(u.x),y=int(u.y),z=int(u.z),row=g.nx,plane=row*g.ny;
-    float a=u.x-x,b=u.y-y,c=u.z-z;
-    auto s=g.field+x+y*row+z*plane;
-    float l00=lerpf(s[0],s[1],a), l10=lerpf(s[row],s[row+1],a);
-    float l01=lerpf(s[plane],s[plane+1],a), l11=lerpf(s[plane+row],s[plane+row+1],a);
-    float z0=lerpf(l00,l10,b), z1=lerpf(l01,l11,b);
-    depth=radius-lerpf(z0,z1,c);
-    if (depth<=0) return false;
-    float dx=lerpf(lerpf(s[1]-s[0],s[row+1]-s[row],b),
-                   lerpf(s[plane+1]-s[plane],s[plane+row+1]-s[plane+row],b),c);
-    normal=f3(dx,lerpf(l10-l00,l11-l01,c),z1-z0);
-    const float n2=dot(normal,normal);
-    if(n2<1e-18f) return false;
-    normal=normal*rsqrtf(n2);
-    return true;
 }
 
 DEV float3 animatedVertex(const GridG& g,uint32_t i,float frame) {
