@@ -1,6 +1,8 @@
-# Granularity (next version)
+# Granularity 0.3.0
 
-Optional smooth surfaces instead of balls, upres for millions more grains at little cost, flesh that rips, mud that flows like mud and a new layout for the simulator.
+Optional smooth surfaces instead of balls, Upres for millions more grains at little cost, flesh that rips, mud that flows like mud and a new layout for the simulator.
+
+**`.gran` projects from 0.2.2 open in this version. Projects saved in this version won't open in 0.2.2.**
 
 Surfaces
 
@@ -31,7 +33,7 @@ Simulator
 - Dry sand runs about 1.4 times as fast in scenes with a million grains.
 - Scenes too heavy for real time slow down only as much as your PC needs.
 - Double-click a slider to type an exact value.
-- New **Upres** slider under **View**. It shows many small grains for each simulated one. The physics take no longer, so it's a cheap way to get millions more grains on screen. **Export to Blender** takes them along.
+- New **Upres** slider under **View**. It shows many small grains for each simulated one. The physics don't take longer, so it's a cheap way to get millions more grains on screen. **Export to Blender** takes them along.
 - Blocks of sand start with a flat top.
 - Fixed grains drifting out of a falling block in scenes with millions of grains.
 - Fixed shadows ending in a straight line across sand that spreads far. They now reach every grain, however far it goes.

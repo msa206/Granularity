@@ -19,7 +19,7 @@ Set **Preset** to **Flesh ripping** to watch clamps tear a slab of meat apart. *
 
 To see mud, jelly, cloth, brick or flesh as smooth surfaces instead of grains, click **Surfaces** above the 3D view. The physics stay the same.
 
-For millions more grains at little cost, select **View** in the Scene panel and raise **Upres**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and take no longer, so raise **Grains** instead if you need finer detail in how the sand moves.
+For millions more grains at little cost, select **View** in the Scene panel and raise **Upres**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and don't take longer, so raise **Grains** instead if you need finer detail in how the sand moves.
 
 Scenes too heavy for real time play in slow motion so the sand moves smoothly. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
 

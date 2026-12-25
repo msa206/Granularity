@@ -2211,7 +2211,7 @@ struct App : ProjectSettings {
             if (ui::rowChoice("Color by", &c, "Material\0Speed\0Pressure\0Awake or resting\0")) color = (ColorMode)c;
             if (wrappable()) { ui::row("Show"); showSwitch(); }
             ui::row("Upres", &split, 1, Split::kMost, split > 1 ? "%dx" : "off",
-                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and take no longer.", kLog);
+                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and don't take longer.", kLog);
             if (!editing && picture.fine) ui::rowText("Shown as", withCommas(picture.count) + " grains");
             ui::row("Crevice shading", &ao, 0.0f, 2.0f, "%.2f");
             if (custom && !editing && !run.streams.empty()) ui::row("Show emitters", &editor.guides);
