@@ -236,6 +236,7 @@ struct StatsG {                            // maxY is above the initial lower bo
     float maxY, sumSpeed, maxSpeed, sumOverlap, maxOverlap;
     float reach[4];                        // from the middle of the scene toward -x, +x, -z, +z
     uint32_t contacts, sticky, bad, broken, awake, matching;
+    uint32_t span;                         // largest index gap across the lists of a sorted frame. Copied from contactSpan
 };
 
 #define IDX (blockIdx.x * blockDim.x + threadIdx.x)
@@ -1511,6 +1512,7 @@ struct Sim::Impl {
     bool compacted = false;                // active[] is valid for this window
     bool grabbed = false, rebuildNow = true, wakeAll = true, idle = false;
     float knownMaxY = 0, lastDt = 0, lastGdt2 = 0;
+    bool spanned = false;                  // contacts have reached across the end of the table since the last reset
     float initialDt = 0;                   // substep the saved initial moves are measured in
     std::vector<unsigned char> lastSettings;
 
@@ -1732,6 +1734,8 @@ struct Sim::Impl {
         CK(cudaGraphLaunch(pass, stream));
     }
 
+    // Grains per tile of kContacts
+    int tileSize(const P& p) const { return (sandOnly && p.mat[0].stick == 0 ? 320 : 384) * 1024; }
     P params(const SimParams& s) const {
         P p{};
         p.fx = {grids.p,identity.p,events.p,eventCount.p,(uint32_t)events.n,(uint32_t)grids.n,
@@ -1807,6 +1811,19 @@ struct Sim::Impl {
             // power-of-two table for regularly spaced source meshes.
             width = depth = uint32_t(1.30f * cbrtf(float(buckets))) | 1u;
             height = std::min(height, buckets / (width * depth));
+        }
+        // Grains on both sides of the table's end in Z are listed far apart, which makes every
+        // tile wait for the last one. Trade rows for enough depth to keep the scene inside, but
+        // never more than half of them for a few stray grains. Fewer rows cost time as well, so
+        // do this only once contacts have spanned the end, and while more than one tile is awake.
+        // A side nobody has reached says nothing. Last frame's reach only affects speed.
+        if (p.tiled && spanned && last.awake > uint32_t(tileSize(p)) && !(initialBuckets && buckets == initialBuckets)) {
+            const float middle = (boxMin.z + boxMax.z) * .5f;
+            const float half = std::max({0.0f, last.minZ < 0 ? middle - last.minZ : 0.0f,
+                                               last.maxZ > 0 ? last.maxZ - middle : 0.0f});
+            const uint64_t slices = 2 * (uint64_t(ceilf(half / cs)) + 3);
+            const uint64_t rows = buckets / (width * slices);
+            if (rows < height) height = std::max(uint32_t(rows), std::max(4u, height / 2));
         }
         // At least four cells between rows and four rows between
         // layers keep all 27 stencil buckets distinct, even at wrap.
@@ -2127,6 +2144,7 @@ struct Sim::Impl {
             last.badParticles = g.bad;
             last.awake = g.awake;
             matching = g.matching;
+            if (g.span > n / 2) spanned = true;    // gaps are short, or nearly as long as the scene
             knownMaxY = last.maxY;
             if (!g.awake && ringSerial[r] > disturbedAt) idle = true;   // all asleep: nothing to do
         }
@@ -2429,6 +2447,7 @@ void Sim::reset() {
     m.n = (uint32_t)m.initialPos.n;
     m.cur = 0;
     m.last = m.initialStats;
+    m.spanned = false;
     m.knownMaxY = m.last.maxY;
     m.sandOnly = m.initialSandOnly;
     m.anySpin = m.initialAnySpin;
@@ -2557,6 +2576,7 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         (p.fx.count || p.fx.events || p.fx.distinctSources) ?
         (drySand ? kContacts<true,true> : kContacts<false,true>) :
         (drySand ? kContacts<true> : kContacts<false>);
+    bool batched = false;                  // more than one tile, so a long gap makes them wait for each other
     for (int k = 0; k < substeps; ) {
         p.ball = from + p.ballMove * (float)(k + 1);
         p.seed = m.substepCount;
@@ -2576,7 +2596,8 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         // Exception indices are appended in warp order, not spatial order.
         // Finish each Jacobi pass across the entire queue before the next.
         const int tile = m.list.host ? int(m.partOf(contacts, Impl::batch)) :
-            steps == 1 ? (int)m.partOf(contacts, m.n) : m.flying ? (int)m.n : (drySand ? 320 : 384) * 1024;
+            steps == 1 ? (int)m.partOf(contacts, m.n) : m.flying ? (int)m.n : m.tileSize(p);
+        batched |= steps > 1 && tile < (int)m.n;
         const uint32_t* workList = m.flying ? m.active.p : m.activeList();
         for (int base = 0; base < (int)m.n; base += tile) {
             const int end = std::min(base + tile, (int)m.n);
@@ -2622,6 +2643,10 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     m.slice.launched(&m.statsDev, m.n, m.stream);
     if(m.reproducible) kOrderedSpeed<<<1,32,0,m.stream>>>(partial,blocks*8,m.statsDev.p);
     CK(cudaMemcpyAsync(&m.statsHost[r], m.statsDev.p, sizeof(StatsG), cudaMemcpyDeviceToHost, m.stream));
+    // Memory is in table order only if this frame has sorted it. New grains wait at the end until then.
+    // With a single tile, or one substep at a time, a long gap costs nothing.
+    if (batched && m.substepCount - m.sortedAt == (uint32_t)substeps)
+        CK(cudaMemcpyAsync(&m.statsHost[r].span, m.contactSpan.p, sizeof(uint32_t), cudaMemcpyDeviceToHost, m.stream));
     CK(cudaEventRecord(m.evEnd[r], m.stream));
     m.mark(nullptr);
     m.ringSub[r] = substeps;
