@@ -32,7 +32,7 @@ public:
     static constexpr int kSkinSlot = kFrames, kSplitSlot = 2 * kFrames;   // of the first one for surfaces, and for small grains
 
     // window == nullptr renders offscreen at the given size.
-    Renderer(GLFWwindow* window, uint32_t maxGrains, int width, int height);
+    Renderer(GLFWwindow* window, int width, int height);
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
@@ -40,6 +40,7 @@ public:
     const uint8_t* deviceUuid() const;
     const char* deviceName() const;
     uint32_t grainLimit() const;
+    void prepareShadows(uint32_t size);    // at startup or when switching memory modes between frames
     void setColliders(const std::vector<Vec3>& triangles);
     void resizeGrains(Sim& sim, uint32_t count);
     // Makes room in the buffer of a slot that isn't on screen. False if there's no memory left
@@ -47,7 +48,6 @@ public:
     void release(Sim& sim, int slot);      // both of that kind
     uint64_t sharedBytes(int slot) const;
     void finish();
-    void* grainBufferHandle(int buffer, uint64_t* bytes);   // Win32 handles for CUDA
     void* semaphoreHandle();
 
     void setVsync(bool on);

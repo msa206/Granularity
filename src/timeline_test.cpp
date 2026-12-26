@@ -228,11 +228,16 @@ static int checkMemory() {
     Sim sim;
     Timeline timeline(sim);
     sim.load(scene);
-    timeline.start(10'000'000);
+    timeline.start(1ull << 30);
     timeline.show(0);                          // waits for it
     timeline.hide();
     const uint64_t one = timeline.memory();
-    for (int k = 0; k < 60; ++k) sim.step(params, scene.substeps);
+    for (int k = 0; k < 24; ++k) sim.step(params, scene.substeps);
+    timeline.show(1e9);
+    timeline.setLimit(10'000'000);
+    REQUIRE(timeline.first() == 0 && timeline.newest() == 24 && sim.showsPast());
+    timeline.hide();
+    for (int k = 24; k < 60; ++k) sim.step(params, scene.substeps);
     timeline.show(1e9);                        // waits for the last one
     REQUIRE(timeline.memory() <= 11'000'000 && timeline.first() > 30 && timeline.newest() == 60);
     REQUIRE(timeline.activity().size() == 61);

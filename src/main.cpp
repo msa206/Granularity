@@ -37,6 +37,7 @@
 #include <future>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -110,13 +111,17 @@ struct App : ProjectSettings {
     Vec3 holdAt{};                         // where the mouse points on that plane
     Preset loadedPreset = Preset::Count;
     int loadedGrains = 0, pendingGrains = 0;
+    uint32_t loadedCapacity = 0;           // capacity of the preset before any extra room for drawing
     char grainText[32] = {};               // the Grains box, while someone types in it
     bool typingGrains = false;
     bool loadedFasterSand = false;
     Renderer* renderer = nullptr;
     GLFWwindow* window = nullptr;
     std::string title;
-    uint32_t renderCapacity = kMaxParticles;
+    ViewerMemory memory;
+    bool automaticLowMemory = false;
+    std::optional<bool> lowMemorySetting;  // absent means check this PC again on the next launch
+    uint32_t renderCapacity = 0;           // allocate with the first scene
     bool mapped = false, canMap = false;
     std::string warning;
     ViewerPlan pendingPlan;
@@ -276,14 +281,12 @@ struct App : ProjectSettings {
             throw std::runtime_error("Cannot check free memory. Restart Granularity and try again.");
         uint64_t oldGpu, oldHost;
         sim.memoryUsage(oldGpu, oldHost);
-        auto reserve = [](uint64_t bytes, uint64_t margin) { return bytes > margin ? bytes - margin : 0; };
         uint64_t ours = oldGpu + skin.memory() + fine.memory();
         for (int slot : {0, Renderer::kSkinSlot, Renderer::kSplitSlot}) ours += renderer->sharedBytes(slot);
-        const uint64_t gpu = reserve(std::min<uint64_t>(total, free + ours), std::max<uint64_t>(512ull << 20, total / 12));
         return {
-            std::min(gpu, reserve(unusedGpuMemory() + ours, 768ull << 20)),
-            reserve(std::min(ram.ullAvailPhys, ram.ullAvailPageFile), std::max<uint64_t>(2ull << 30, ram.ullTotalPhys / 6)),
-            oldHost + timeline.memory(), renderer->grainLimit(), canMap};
+            memory.gpuBudget(total, free + ours, unusedGpuMemory() + ours),
+            memory.ramBudget(ram.ullTotalPhys, std::min(ram.ullAvailPhys, ram.ullAvailPageFile)),
+            oldHost + timeline.memory(), renderer->grainLimit(), canMap, memory};
     }
 
     ViewerPlan plan(int requested) { return planScene(preset, requested, budget()); }
@@ -564,6 +567,7 @@ struct App : ProjectSettings {
             if (saved.editing) file->complete();
         });
         if (saved.editing) {
+            if (!renderCapacity) allocate(1, false);   // empty editor still needs a bound buffer
             editParticles();
             run={};
             loadedPreset=Preset::Count;
@@ -611,6 +615,7 @@ struct App : ProjectSettings {
     // Back to the scene and settings the app starts with
     void newProject() {
         ProjectSettings fresh;
+        fresh.grains = memory.grains();
         const auto allocation=planScene(fresh.preset,fresh.grains,budget());
         if (allocation.problem) throw std::runtime_error(allocation.problem);
         if (params.grabbing) sim.grabEnd();
@@ -684,14 +689,14 @@ struct App : ProjectSettings {
     }
 
     void allocate(uint32_t capacity, bool useRam) {
-        capacity = std::max(kMaxParticles, capacity);
+        capacity = memory.renderCapacity(capacity);
         sim.finish();
         endTimeline();
         skin.release();
         renderer->release(sim, Renderer::kSkinSlot);
         fine.setScene(0, {}, 0);
         joinGrains();
-        if (capacity != renderCapacity || mapped || useRam) sim.releaseScene();
+        if ((renderCapacity && capacity != renderCapacity) || mapped || useRam) sim.releaseScene();
         if (capacity != renderCapacity) {
             renderCapacity = 0;
             renderer->resizeGrains(sim, capacity);
@@ -719,7 +724,7 @@ struct App : ProjectSettings {
     void clearScene() {
         sim.releaseScene();
         loadedPreset = Preset::Count;
-        allocate(kMaxParticles, false);
+        allocate(1, false);
         editParticles();
         projectPath.clear();
     }
@@ -736,7 +741,7 @@ struct App : ProjectSettings {
             // Imported shots need two identity buffers, the reset IDs and
             // collision fields in addition to the usual grain storage.
             const auto cells = gridBuckets(limit, limit <= kMaxParticles ? limit * kCloudCellsPerGrain : 0);
-            const uint64_t hot = 168ull * limit + 4ull * (cells+1) + 32ull * std::max(kMaxParticles, limit);
+            const uint64_t hot = 168ull * limit + 4ull * (cells+1) + 32ull * memory.renderCapacity(limit);
             const uint64_t start = 28ull * limit, cold = 5ull * sizeof(uint32_t) * kMaxNear * limit + start;
             auto moved = [&](uint64_t gpu) {       // to system RAM, as in planScene()
                 return gpu + cold <= available.gpu ? 0 : gpu + cold - start <= available.gpu && available.canMap ? start : cold;
@@ -795,7 +800,7 @@ struct App : ProjectSettings {
             std::vector<Vec3>().swap(next.colliderFaces);
             run = std::move(next);
             loadedPreset = Preset::Count;
-            grains = 250000;
+            grains = memory.grains();
             editing = false;
             warning.clear();
             pourOwed = 0;
@@ -832,6 +837,31 @@ struct App : ProjectSettings {
         return p;
     }
 
+    uint64_t timelineLimit() const {
+        MEMORYSTATUSEX ram{sizeof ram};
+        if (!GlobalMemoryStatusEx(&ram)) return 0;
+        // Frames we already have count towards the new limit.
+        return memory.timelineLimit(std::min(ram.ullAvailPhys, ram.ullAvailPageFile) + timeline.memory());
+    }
+
+    void toggleLowMemory() {
+        const ViewerMemory next{!memory.low};
+        try {
+            renderer->prepareShadows(next.shadowSize());
+        } catch (const MemoryError& e) {
+            warning = e.what();
+            return;
+        }
+        memory = next;
+        if (timeline.on()) timeline.setLimit(timelineLimit());
+        // The current drawing buffers still hold the live scene. Size the next set in allocate().
+        if (memory.low == automaticLowMemory) lowMemorySetting.reset();
+        else lowMemorySetting = memory.low;
+        ImGui::MarkIniSettingsDirty();
+        projectStatus = memory.low ? "Low memory mode on" : "Low memory mode off";
+        statusUntil = ImGui::GetTime() + 3;
+    }
+
     void startTimeline() {
         player = {};
         simulated = 0;
@@ -839,12 +869,12 @@ struct App : ProjectSettings {
         timeline.stop();
         if (!keepFrames || editing) return;
         const uint64_t most = uint64_t(sim.count()) + sim.room();
-        MEMORYSTATUSEX ram{sizeof ram};
-        GlobalMemoryStatusEx(&ram);
         try {
             const uint64_t skins = skinFits && wrappable() ? 450ull * sim.count() : 0;
             if (Timeline::deviceBytes(most) + Timeline::shownBytes(most) + skins > roomOnGpu()) throw std::runtime_error("Not enough graphics memory");
-            timeline.start(std::min<uint64_t>(16ull << 30, std::min(ram.ullAvailPhys, ram.ullAvailPageFile) / 2));
+            const uint64_t limit = timelineLimit();
+            if (!limit) throw MemoryError("Not enough system memory");
+            timeline.start(limit);
         } catch (const std::exception&) {      // plays without it
             timeline.stop();
             noFrames = "Not enough free memory to keep the frames of this scene.";
@@ -1095,12 +1125,13 @@ struct App : ProjectSettings {
         pendingGrains = 0;
         warning.clear();
         grains = std::max(grains, kMinGrains);
-        if (preset == loadedPreset && grains == loadedGrains && fasterSand == loadedFasterSand && layers == wholeLayers) {
+        if (preset == loadedPreset && grains == loadedGrains && fasterSand == loadedFasterSand && layers == wholeLayers &&
+            renderCapacity == memory.renderCapacity(loadedCapacity)) {
             sim.reset();
         } else {
             const ViewerPlan allocation = plan(grains);
             if (allocation.problem) {
-                if (!window || !loadedGrains) throw std::runtime_error(allocation.problem);
+                if (!window || !loadedGrains) throw MemoryError(allocation.problem);
                 warning = allocation.problem;
                 grains = loadedGrains;
                 preset = loadedPreset;
@@ -1144,6 +1175,7 @@ struct App : ProjectSettings {
             for (auto& l : scene.links) linkMask |= 1u << l.material;
             loadedPreset = preset;
             loadedGrains = grains;
+            loadedCapacity = allocation.storage.capacity;
             loadedFasterSand = fasterSand;
             wholeLayers = layers;
             // Only scene metadata is needed by the panel and camera now.
@@ -1532,6 +1564,14 @@ struct App : ProjectSettings {
                 return next();
             case 1:                        // paused: a step can finish, but no other one starts
                 if (f < 20) { tourMark = newest; tourWas = at; return true; }
+                if (f == 20 || f == 30) {
+                    const bool low = memory.low;
+                    const auto count = sim.count(), starts = sim.starts();
+                    const float scale = renderScale;
+                    toggleLowMemory();
+                    need(memory.low != low && sim.count() == count && sim.starts() == starts && renderScale == scale,
+                         "switching memory modes changed the scene");
+                }
                 if (f < 40) { need(newest == tourMark && at == tourWas, "moved while paused"); return true; }
                 stepBack();
                 return next();
@@ -1753,11 +1793,14 @@ struct App : ProjectSettings {
             if (sscanf_s(line, "Timeline=%d", &on) == 1) a.showTimeline = on != 0;
             if (sscanf_s(line, "Playback=%d", &on) == 1) a.resetLayout = true;   // from before there was a timeline
             if (sscanf_s(line, "Performance=%d", &on) == 1) a.showPerformance = on != 0;
+            if (sscanf_s(line, "LowMemory=%d", &on) == 1 && (on == 0 || on == 1)) a.lowMemorySetting = on != 0;
         };
         h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* self, ImGuiTextBuffer* out) {
             const App& a = *static_cast<App*>(self->UserData);
-            out->appendf("[%s][View]\nScene=%d\nProperties=%d\nTimeline=%d\nPerformance=%d\nScale=%ld\n\n", self->TypeName,
+            out->appendf("[%s][View]\nScene=%d\nProperties=%d\nTimeline=%d\nPerformance=%d\nScale=%ld\n", self->TypeName,
                          a.showScene, a.showProperties, a.showTimeline, a.showPerformance, std::lround(100 * a.layoutScale));
+            if (a.lowMemorySetting) out->appendf("LowMemory=%d\n", *a.lowMemorySetting);
+            out->append("\n");
         };
         ImGui::AddSettingsHandler(&h);
     }
@@ -1794,6 +1837,9 @@ struct App : ProjectSettings {
             changed |= ImGui::MenuItem("Timeline", nullptr, &showTimeline);
             changed |= ImGui::MenuItem("Performance", nullptr, &showPerformance);
             if (changed) ImGui::MarkIniSettingsDirty();
+            ImGui::Separator();
+            if (ImGui::MenuItem("Low memory mode", nullptr, memory.low)) toggleLowMemory();
+            ui::tip("Use smaller shadows and keep fewer frames in memory. New projects start with 50,000 grains. The current grain count and render scale stay the same.");
             ImGui::Separator();
             if (ImGui::MenuItem("Reset layout")) resetLayout = true;
             ImGui::EndMenu();
@@ -2084,6 +2130,9 @@ struct App : ProjectSettings {
                 if (!ui::beginRows("more")) return;
             }
         }
+        ui::row("Upres", &split, 1, Split::kMost, split > 1 ? "%dx" : "off",
+                "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and don't take longer.", kLog);
+        if (!editing && picture.fine) ui::rowText("Shown as", withCommas(picture.count) + " grains");
         if (!editing && usesDrySand()) {
             int choice = fasterSand;
             static constexpr const char* names[] = {"Realistic", "Faster"};
@@ -2210,9 +2259,6 @@ struct App : ProjectSettings {
             int c = (int)color;
             if (ui::rowChoice("Color by", &c, "Material\0Speed\0Pressure\0Awake or resting\0")) color = (ColorMode)c;
             if (wrappable()) { ui::row("Show"); showSwitch(); }
-            ui::row("Upres", &split, 1, Split::kMost, split > 1 ? "%dx" : "off",
-                    "Shows each grain as this many small ones, so it looks like far more grains. The physics stay the same and don't take longer.", kLog);
-            if (!editing && picture.fine) ui::rowText("Shown as", withCommas(picture.count) + " grains");
             ui::row("Crevice shading", &ao, 0.0f, 2.0f, "%.2f");
             if (custom && !editing && !run.streams.empty()) ui::row("Show emitters", &editor.guides);
             ui::endRows();
@@ -2433,6 +2479,7 @@ struct App : ProjectSettings {
             auto size = [&](uint64_t bytes) { snprintf(text, sizeof text, "%.2f GB", bytes / 1e9); return std::string(text); };
             ui::rowText("Physics", ms(window ? physicsMs : s.gpuMs), "Time per frame that the graphics card simulates");
             ui::rowText("Drawing", ms(drawMs), "Time per frame that the graphics card draws");
+            if (memory.low) ui::rowText("Low memory", "On", "Smaller shadows and a shorter timeline. You can still change Grains and Render scale.");
             if (sim.linkCount()) ui::rowText("Links", withCommas(sim.linkCount()) + ", " + withCommas(s.brokenLinks) + " broken", "They hold the grains of solids together");
             ui::rowText("Stuck contacts", withCommas(s.stickyLinks), "Grains that stick to each other");
             ui::rowText("GPU memory", size(device), "Of this simulation");
@@ -2558,6 +2605,7 @@ int wmain(int argc, wchar_t** argv) try {
     // --stress 6 goes back and forth on the timeline and checks where it ends up.
     // --frame n shows this frame from the past after --seconds (with --shot).
     // --timeline 0 keeps no past frames.
+    // --low-memory 1 uses the smaller defaults even on a machine with plenty of memory.
     // --type text types into the grain box (with --shot).
     // --panel 0 leaves everything but the 3D view out of the picture (with --shot).
     // --surfaces 1 shows surfaces instead of grains where a material has one.
@@ -2572,6 +2620,7 @@ int wmain(int argc, wchar_t** argv) try {
     int width = 1920, height = 1080, preset = 0, grains = 250000, colorMode = 0, demo = 0, stress = 0, split = 1;
     float yaw = 0.6f, pitch = 0.42f, zoom = 1.0f, scale = 1.0f, uiScale = 1.0f;
     bool panel = true, surfaces = false, keepFrames = true;
+    bool lowMemory = false, grainsSet = false, scaleSet = false;
     double frame = -1;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = utf8(argv[i]), value = utf8(argv[i+1]);
@@ -2590,12 +2639,13 @@ int wmain(int argc, wchar_t** argv) try {
         else if (k == "--title") title = v;
         else if (k == "--seconds") seconds = (float)atof(v);
         else if (k == "--preset") preset = std::clamp(atoi(v), 0, (int)Preset::Count - 1);
-        else if (k == "--grains") grains = atoi(v);
+        else if (k == "--grains") { grains = atoi(v); grainsSet = true; }
         else if (k == "--size") sscanf(v, "%dx%d", &width, &height);
         else if (k == "--yaw") yaw = (float)atof(v);
         else if (k == "--pitch") pitch = (float)atof(v);
         else if (k == "--zoom") zoom = (float)atof(v);
-        else if (k == "--scale") scale = (float)atof(v);
+        else if (k == "--scale") { scale = (float)atof(v); scaleSet = true; }
+        else if (k == "--low-memory") lowMemory = atoi(v) != 0;
         else if (k == "--ui-scale") uiScale = std::clamp((float)atof(v), 0.5f, 4.0f);
         else if (k == "--type") typed = v;
         else if (k == "--panel") panel = atoi(v) != 0;
@@ -2612,10 +2662,13 @@ int wmain(int argc, wchar_t** argv) try {
     setFatalQuiet(!shot.empty() || stress);
     logUnhandledExceptions();
     Hardware hw;
-    hw.require(1024ull << 20);
+    hw.require(512ull << 20);              // plus the driver reserve, before the viewer checks the actual scene
+    MEMORYSTATUSEX ram{sizeof ram};
+    if (!GlobalMemoryStatusEx(&ram)) throw std::runtime_error("Cannot check free memory. Restart Granularity and try again.");
+    auto memory = ViewerMemory::detect(hw.total, std::min<uint64_t>(hw.available, unusedGpuMemory()),
+                                       ram.ullTotalPhys, std::min(ram.ullAvailPhys, ram.ullAvailPageFile));
     if (!LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
         fatal("Windows is missing the Vulkan graphics runtime. Reinstall the NVIDIA driver and restart.");
-    if (argc == 1 && hw.available < (3ull << 30)) grains = 50000;
     GLFWwindow* window = nullptr;
     if (shot.empty()) {
         if (!glfwInit()) fatal("Cannot start the display. Check the graphics driver and try a local Windows session.");
@@ -2647,15 +2700,9 @@ int wmain(int argc, wchar_t** argv) try {
     if (window) ImGui_ImplGlfw_InitForVulkan(window, true);
 
     {
-        Renderer ren(window, kMaxParticles, width, height);
+        Renderer ren(window, width, height);
         if (!Sim::selectDevice(ren.deviceUuid())) fatal("Cannot share graphics memory with %s. Update the NVIDIA driver.", ren.deviceName());
         auto app = std::make_unique<App>();
-        for (int i = 0; i < Renderer::kFrames; ++i) {
-            uint64_t bytes;
-            void* h = ren.grainBufferHandle(i, &bytes);
-            app->sim.importBuffer(i, h, bytes);
-            CloseHandle(h);
-        }
         HANDLE sem = ren.semaphoreHandle();
         app->sim.importSemaphore(sem);
         CloseHandle(sem);
@@ -2664,19 +2711,38 @@ int wmain(int argc, wchar_t** argv) try {
         app->title = title;
         app->canMap = hw.gpu.canMapHostMemory;
         app->preset = (Preset)preset;
-        app->grains = grains;
+        app->automaticLowMemory = memory.low;
         app->color = (ColorMode)colorMode;
         app->surfaces = surfaces;
         app->split = split;
         app->keepFrames = keepFrames;
-        app->renderScale = scale;
+        if (scaleSet) app->renderScale = scale;
         app->rememberSwitches();
+        // Read the preference before allocating the first scene. A command-line request is temporary.
+        if (io.IniFilename) ImGui::LoadIniSettingsFromDisk(io.IniFilename);
+        app->memory.low = lowMemory || app->lowMemorySetting.value_or(memory.low);
         if (!openFile.empty()) {
+            ren.prepareShadows(app->memory.shadowSize());
             app->openProject(openFile);
         } else if (imports.empty()) {
-            app->restart(false);
+            auto load = [&](int count) {
+                if (app->renderCapacity) { // a previous attempt ran out of memory partway through loading
+                    app->sim.releaseScene();
+                    ren.release(app->sim, 0);
+                    app->renderCapacity = 0;
+                }
+                ren.prepareShadows(app->memory.shadowSize());
+                app->grains = count;
+                app->restart(false);
+            };
+            if (!grainsSet && app->preset == Preset::SandDrop) {
+                const bool startedLow = app->memory.low;
+                app->memory.startDefault(load);
+                if (!startedLow && app->memory.low) app->lowMemorySetting.reset();
+            } else load(grainsSet ? grains : app->memory.grains());
             app->substeps = app->scene.substeps;
         } else {
+            ren.prepareShadows(app->memory.shadowSize());
             for (auto& [file,role] : imports) {
                 if (file.empty() && role==ParticleRole::Emitter) app->editor.addNozzle();
                 else if (!app->editor.addMesh(file,app->warning)) fatal("%s",app->warning.c_str());
@@ -2773,7 +2839,8 @@ int wmain(int argc, wchar_t** argv) try {
                     if (liveFrames == 65) {
                         uint64_t device, host;
                         app->sim.memoryUsage(device, host);
-                        if (host || app->loadedGrains != 50000 || app->renderCapacity != kMaxParticles)
+                        if (host || app->loadedGrains != 50000 ||
+                            app->renderCapacity != app->memory.renderCapacity(app->sim.count() + app->sim.room()))
                             fatal("Could not release the large scene.");
                         glfwSetWindowShouldClose(window, 1);
                     }
@@ -2785,7 +2852,7 @@ int wmain(int argc, wchar_t** argv) try {
             }
         } else {
             // Same work per frame as the window, minus presenting, so the fps printed is real.
-            ren.setScale(scale);
+            ren.setScale(scaleSet ? scale : app->renderScale);
             app->params.dt = 1.0f / 60.0f / app->substeps;
             ImGui::GetIO().DisplaySize = {(float)width, (float)height};
             const int frames = std::max(1, (int)(seconds * 60));

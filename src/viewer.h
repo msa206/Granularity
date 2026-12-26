@@ -1,8 +1,50 @@
 #pragma once
+#include "fatal.h"
 #include "scene.h"
 #include "surface.h"
 #include <algorithm>
 #include <cmath>
+#include <new>
+
+// Choose the initial mode before reserving display memory. A busy machine can
+// benefit from the same defaults as a laptop with a small GPU or little RAM.
+struct ViewerMemory {
+    bool low = false;
+
+    static ViewerMemory detect(uint64_t gpu, uint64_t freeGpu, uint64_t ram, uint64_t freeRam) {
+        return {gpu <= (4ull << 30) || ram <= (8ull << 30) || freeGpu < (3ull << 30) || freeRam < (3ull << 30)};
+    }
+    int grains() const { return low ? 50000 : 250000; }
+    uint32_t shadowSize() const { return low ? 2048 : 4096; }
+    uint32_t renderCapacity(uint32_t capacity) const {
+        return low ? capacity : std::max(capacity, kMaxParticles);
+    }
+    static uint64_t afterReserve(uint64_t available, uint64_t reserve) {
+        return available > reserve ? available - reserve : 0;
+    }
+    uint64_t gpuBudget(uint64_t total, uint64_t available, uint64_t unused) const {
+        return std::min(afterReserve(std::min(total, available), low ? 256ull << 20 : std::max<uint64_t>(512ull << 20, total / 12)),
+                        afterReserve(unused, (low ? 384ull : 768ull) << 20));
+    }
+    uint64_t ramBudget(uint64_t total, uint64_t available) const {
+        return afterReserve(available, low ? 1ull << 30 : std::max<uint64_t>(2ull << 30, total / 6));
+    }
+    uint64_t timelineLimit(uint64_t available) const {
+        if (!low) return std::min<uint64_t>(16ull << 30, available / 2);
+        return std::min({uint64_t(512) << 20, available / 4, afterReserve(available, 1ull << 30)});
+    }
+
+    // Only a fresh Sand drop can be made smaller. Never change a requested scene or saved project.
+    template<class Load>
+    void startDefault(Load load) {
+        for (int count = grains();; count = count > 50000 ? 50000 : 10000) {
+            try { load(count); return; }
+            catch (const MemoryError&) { if (count == 10000) throw; }
+            catch (const std::bad_alloc&) { if (count == 10000) throw; }
+            low = true;
+        }
+    }
+};
 
 // Free memory after reserving space for the display, driver and Windows.
 // The previous scene can be released after the new source geometry is built.
@@ -10,6 +52,7 @@ struct ViewerBudget {
     uint64_t gpu, ram, reclaimableRam;
     uint32_t renderLimit;
     bool canMap;
+    ViewerMemory memory{};
 };
 
 struct ViewerPlan {
@@ -41,7 +84,7 @@ inline ViewerPlan planScene(Preset preset, uint32_t grains, ViewerBudget budget,
     // Materials with a law of their own number their grains, and so do solids for their surfaces
     const bool ids = preset == Preset::Mud || preset == Preset::Flesh || preset == Preset::JellyInSand || preset == Preset::ClothCatch;
     const uint64_t hot = (wall ? 120ull : ids ? 168ull : 152ull) * cap + (ids ? 8ull * n : 0) + 4ull * (cells + 1) + explicitBytes + plan.wallBytes
-                       + 32ull * std::max(cap, kMaxParticles);
+                       + 32ull * budget.memory.renderCapacity(cap);
     // Grab offsets are accessed only while dragging selected particles.
     // A wall needs neither spin nor the memory of rolling until sand is poured on it.
     const uint64_t start = 28ull * n + explicitBytes;   // only read by a reset, so the first to go to system RAM

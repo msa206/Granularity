@@ -2895,16 +2895,29 @@ void Sim::detachBuffer(int i) {
     d->rendered[i] = 0;
 }
 void* Sim::sharedBuffer(int slot) const { return d->extPtr[slot]; }
-void Sim::importBuffer(int slot, void* handle, uint64_t bytes) {
+bool Sim::importBuffer(int slot, void* handle, uint64_t bytes) {
     cudaExternalMemoryHandleDesc h{};
     h.type = cudaExternalMemoryHandleTypeOpaqueWin32;
     h.handle.win32.handle = handle;
     h.size = bytes;
     h.flags = cudaExternalMemoryDedicated;
-    CK(cudaImportExternalMemory(&d->extMem[slot], &h));
+    cudaExternalMemory_t memory{};
+    auto result = cudaImportExternalMemory(&memory, &h);
     cudaExternalMemoryBufferDesc b{};
     b.size = bytes;
-    CK(cudaExternalMemoryGetMappedBuffer((void**)&d->extPtr[slot], d->extMem[slot], &b));
+    void* data = nullptr;
+    if (result == cudaSuccess) {
+        result = cudaExternalMemoryGetMappedBuffer(&data, memory, &b);
+        if (result != cudaSuccess) {
+            cudaGetLastError();
+            CK(cudaDestroyExternalMemory(memory));
+        }
+    }
+    if (result == cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
+    CK(result);
+    d->extMem[slot] = memory;
+    d->extPtr[slot] = (float4*)data;
+    return true;
 }
 void Sim::importSemaphore(void* handle) {
     cudaExternalSemaphoreHandleDesc h{};

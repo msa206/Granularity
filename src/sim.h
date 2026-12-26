@@ -354,7 +354,7 @@ public:
 
     // Vulkan interop
     static constexpr int kSharedBuffers = 6;
-    void importBuffer(int slot, void* win32Handle, uint64_t bytes);
+    bool importBuffer(int slot, void* win32Handle, uint64_t bytes); // false if the buffer couldn't fit
     void detachBuffer(int slot);
     void* sharedBuffer(int slot) const;                  // where CUDA writes to it
     void importSemaphore(void* win32Handle);

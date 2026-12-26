@@ -88,14 +88,14 @@ struct Buf {
                 cudaHostGetDevicePointer(&p, host, 0) != cudaSuccess) {
                 cudaGetLastError();
                 release();
-                throw std::runtime_error("Windows could not reserve enough shared memory. Try fewer grains.");
+                throw MemoryError("Windows could not reserve enough shared memory. Try fewer grains.");
             }
         } else {
             auto result = cudaMalloc(&p, count * sizeof(T));
             if (result == cudaErrorMemoryAllocation) {
                 cudaGetLastError();
                 p = nullptr;
-                throw std::runtime_error("Graphics memory ran out. Close other apps or try fewer grains.");
+                throw MemoryError("Graphics memory ran out. Close other apps or try fewer grains.");
             }
             CK(result);
         }

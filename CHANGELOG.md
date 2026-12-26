@@ -1,3 +1,22 @@
+# Granularity 0.3.1
+
+The Windows app can now start with a smaller scene on PCs that run low on memory. If Granularity ran out of memory as soon as you opened it, try this version.
+
+## Low memory mode
+
+- Granularity turns this on automatically if you have 4 GB or less of graphics memory, 8 GB or less of RAM, or less than 3 GB free in either.
+- New projects start with 50,000 grains. If the default Sand drop still runs out of memory at startup, Granularity tries again with 10,000.
+- Switch modes under **View → Low memory mode** without restarting the simulation. Granularity remembers your choice on this PC.
+- Shadows use less graphics memory, and the timeline uses up to 512 MB of RAM. Older frames may disappear sooner as you simulate.
+
+Both modes start at **1.0× render scale**. Your existing `.gran` projects keep their grain counts and render scale.
+
+If the app still won't open, try running `Granularity.exe --low-memory 1 --grains 10000 --timeline 0` from Command Prompt in the extracted folder.
+
+## Where to find Upres
+
+Select the scene name in the **Scene** panel. **Upres** is now in **Properties**, below **Grains** for built-in scenes or **Particle limit** for custom scenes. **Shown as** tells you how many grains are drawn. The simulation physics are unchanged.
+
 # Granularity 0.3.0
 
 Optional smooth surfaces instead of balls, Upres for millions more grains at little cost, flesh that rips, mud that flows like mud and a new layout for the simulator.

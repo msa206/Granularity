@@ -275,7 +275,7 @@ void bake(BlenderExport& task,const fs::path& root,Sim& live,ProjectSettings& p,
     if (skins) {
         data["surfaces"]=skins->finish();
         check(GlobalMemoryStatusEx(&memory) && 6*skins->largest()+(1ull<<30)<memory.ullAvailPhys,split ?
-              "This scene may not fit in Blender. Close other apps, or lower Upres in the View settings." :
+              "This scene may not fit in Blender. Close other apps, or lower Upres in the scene properties." :
               "These surfaces may not fit in Blender. Export fewer grains, or set Show to Grains in the View settings.");
     }
     for (uint32_t i=0;i<kMaxMaterials;++i) if ((used>>i)&1) data["slots"].push_back(i);

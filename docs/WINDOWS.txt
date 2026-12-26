@@ -29,5 +29,13 @@ Render
   Choose File > Export to Blender, then a still or an animation.
   For animations, keep the .blend, .pc2 and .usdc files together.
 
-If the app won't open, update your NVIDIA driver and restart Windows.
+Choose View > Low memory mode to switch it on or off. It turns on
+automatically when RAM or graphics memory is limited. It uses smaller
+shadows and keeps fewer past frames. New projects start with 50,000
+grains. Your current grain count and render scale stay the same.
+To force it on for one launch, open Command Prompt in this folder and run
+  Granularity.exe --low-memory 1
+
+If the app won't open, close other graphics apps, update your NVIDIA
+driver and restart Windows.
 Crash log    %LOCALAPPDATA%\Granularity\crash.log
