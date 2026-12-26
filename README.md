@@ -10,7 +10,7 @@
   <a href="https://github.com/msa206/Granularity/releases/download/v0.3.0/Granularity-Blender.zip">Blender add-on</a> &nbsp;·&nbsp;
   <a href="https://github.com/msa206/Granularity/releases/download/v0.3.0/Granularity-Examples.zip">Example projects</a> &nbsp;·&nbsp;
   <a href="docs/START.md">Guide</a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/f7RcT9KAbQ"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord" align="absmiddle"></a>
+  <a href="https://discord.gg/QgPYdscAg8"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord" align="absmiddle"></a>
 </p>
 
 **Granularity** is a free, open-source particle simulator for Windows with NVIDIA GPU acceleration. Pour sand over a model, catch it in cloth or smash through a wall.
@@ -83,7 +83,7 @@ Open **Ready to play → Pour.blend** and press **Space** to play the baked demo
 
 ## Help and feedback
 
-[Artist guide](docs/START.md) · [Troubleshooting](docs/START.md#troubleshooting) · [Report a bug](https://github.com/msa206/Granularity/issues/new) · [Discussions](https://github.com/msa206/Granularity/discussions) · [Discord](https://discord.gg/f7RcT9KAbQ) · [Contribute](CONTRIBUTING.md)
+[Artist guide](docs/START.md) · [Troubleshooting](docs/START.md#troubleshooting) · [Report a bug](https://github.com/msa206/Granularity/issues/new) · [Discussions](https://github.com/msa206/Granularity/discussions) · [Discord](https://discord.gg/QgPYdscAg8) · [Contribute](CONTRIBUTING.md)
 
 ## License
 
