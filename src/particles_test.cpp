@@ -81,6 +81,8 @@ struct ProjectFixture {
 static void fileTests() {
     ProjectFixture temp;
     ProjectSettings original;
+    CHECK(original.renderScale==1.f);
+    original.renderScale=.75f;
     original.custom=original.editing=true;
     original.editor.setup.objects={platform(),ParticleObject{}};
     original.editor.selected=1;
@@ -109,6 +111,7 @@ static void fileTests() {
         in.complete();
     }
     CHECK(read.editing && read.editor.selected==1 && read.custom);
+    CHECK(read.renderScale==original.renderScale);
     CHECK(read.editor.setup.objects[0].mesh->faces==original.editor.setup.objects[0].mesh->faces);
     CHECK(read.editor.setup.objects[0].mesh->flat);
     CHECK(read.editor.setup.objects[1].rotation[2]==32 && read.editor.setup.objects[1].duration==.3f);

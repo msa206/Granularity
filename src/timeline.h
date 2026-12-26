@@ -28,6 +28,8 @@ public:
     // or Windows runs low on memory. After that each new one takes the place of the oldest. Throws
     // std::runtime_error if there isn't enough memory for any.
     void start(uint64_t most);
+    // Let new frames age out old ones under the new limit, without resetting playback.
+    void setLimit(uint64_t limit) { std::lock_guard hold(lock); most = limit; }
     void stop();                           // and forgets all of them
     bool on() const { return recording; }
     // Graphics memory for so many grains: while frames are kept, and to show one of them
@@ -66,7 +68,6 @@ private:
     std::atomic<bool> failed = false;      // no more memory. The frames so far stay
     int captured = -1;
     uint32_t known = 0;                    // grains whose look has been recorded
-    uint64_t most = 0;
     std::atomic<uint64_t> bytes = 0;
     Slot slots[kSlots], shown[2];
     int slot = 0;
@@ -75,6 +76,7 @@ private:
     std::vector<Activity> seen;
 
     mutable std::mutex lock;               // for all below
+    uint64_t most = 0;
     std::condition_variable changed;
     std::thread worker;
     bool quit = false, keeping = false;

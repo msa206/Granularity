@@ -244,9 +244,9 @@ void SkinExport::add(const std::vector<Sim::RenderPoint>& grains, const std::vec
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::runtime_error&) {
-            throw std::runtime_error("Not enough graphics memory for the small grains. Close other graphics apps, or lower Upres in the View settings.");
+            throw std::runtime_error("Not enough graphics memory for the small grains. Close other graphics apps, or lower Upres in the scene properties.");
         }
-        if (sim.count() && fine.each() < 2) throw std::runtime_error("There are too many grains for upres. Turn Upres off in the View settings.");
+        if (sim.count() && fine.each() < 2) throw std::runtime_error("There are too many grains for upres. Turn Upres off in the scene properties.");
     }
     const uint64_t size = uint64_t(out.tellp());
     out.close();

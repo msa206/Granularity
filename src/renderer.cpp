@@ -37,7 +37,6 @@ static void vkCheck(VkResult r, const char* what, int line) {
 static void fail(const char* msg) { fatal("%s", msg); }
 
 namespace {
-constexpr uint32_t kShadowSize = 4096;
 constexpr VkFormat kColor = VK_FORMAT_R16G16B16A16_SFLOAT, kNormal = VK_FORMAT_R8G8B8A8_SNORM,
                    kDepth = VK_FORMAT_D32_SFLOAT, kAo = VK_FORMAT_R8_UNORM;
 
@@ -83,6 +82,7 @@ struct Renderer::Impl {
     float scale = 1.0f;
 
     Image color, normal, depth, ao, shadow;
+    uint32_t shadowSize = 0;
     VkSampler linear{}, compare{};
     VkDescriptorSetLayout setLayout{};
     VkDescriptorPool pool{}, uiPool{};
@@ -133,7 +133,10 @@ struct Renderer::Impl {
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, exported ? &ext : nullptr};
         ci.size = bytes;
         ci.usage = usage;
-        VK(vkCreateBuffer(dev, &ci, nullptr, &b.buf));
+        const VkResult created = vkCreateBuffer(dev, &ci, nullptr, &b.buf);
+        if (exported && (created == VK_ERROR_OUT_OF_DEVICE_MEMORY || created == VK_ERROR_OUT_OF_HOST_MEMORY))
+            throw MemoryError("Windows could not create a graphics buffer. Close other apps or try fewer grains.");
+        VK(created);
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(dev, b.buf, &mr);
         VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
@@ -146,7 +149,7 @@ struct Renderer::Impl {
         const VkResult result = vkAllocateMemory(dev, &ai, nullptr, &b.mem);
         if (exported && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
             vkDestroyBuffer(dev, b.buf, nullptr);
-            throw std::runtime_error("Windows could not reserve graphics memory. Close other apps or try fewer grains.");
+            throw MemoryError("Windows could not reserve graphics memory. Close other apps or try fewer grains.");
         }
         VK(result);
         VK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
@@ -154,19 +157,27 @@ struct Renderer::Impl {
         b.bytes = mr.size;
         return b;
     }
-    HANDLE handleOf(const Buffer& b) {       // for CUDA, close it after the import
+    bool share(Sim& sim, int slot) {
+        const auto& b = shared[slot];
         auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR");
         VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
         gi.memory = b.mem;
         gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
         HANDLE h;
         VK(get(dev, &gi, &h));
-        return h;
+        const bool ok = sim.importBuffer(slot, h, b.bytes);
+        CloseHandle(h);
+        return ok;
     }
     void destroy(Buffer& b) {
         if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
         if (b.mem) vkFreeMemory(dev, b.mem, nullptr);
         b = {};
+    }
+    static void checkImage(VkResult result) {
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)
+            throw MemoryError("Not enough memory for the display. Close other apps and try again.");
+        VK(result);
     }
     VkImageView makeView(VkImage img, VkFormat fmt) {
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -175,7 +186,7 @@ struct Renderer::Impl {
         vi.format = fmt;
         vi.subresourceRange = {VkImageAspectFlags(fmt == kDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
         VkImageView v;
-        VK(vkCreateImageView(dev, &vi, nullptr, &v));
+        checkImage(vkCreateImageView(dev, &vi, nullptr, &v));
         return v;
     }
     Image makeImage(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) {
@@ -187,15 +198,22 @@ struct Renderer::Impl {
         ci.mipLevels = ci.arrayLayers = 1;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.usage = usage;
-        VK(vkCreateImage(dev, &ci, nullptr, &im.image));
+        checkImage(vkCreateImage(dev, &ci, nullptr, &im.image));
         VkMemoryRequirements mr;
         vkGetImageMemoryRequirements(dev, im.image, &mr);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = mr.size;
         ai.memoryTypeIndex = memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK(vkAllocateMemory(dev, &ai, nullptr, &im.mem));
-        VK(vkBindImageMemory(dev, im.image, im.mem, 0));
-        im.view = makeView(im.image, fmt);
+        try {
+            VkDeviceMemory memory;
+            checkImage(vkAllocateMemory(dev, &ai, nullptr, &memory));
+            im.mem = memory;
+            checkImage(vkBindImageMemory(dev, im.image, im.mem, 0));
+            im.view = makeView(im.image, fmt);
+        } catch (...) {
+            destroy(im);
+            throw;
+        }
         return im;
     }
     void destroy(Image& i) {
@@ -293,12 +311,6 @@ struct Renderer::Impl {
         vkGetDeviceQueue(dev, family, 0, &queue);
     }
 
-    void makeGrains(uint32_t count) {
-        for (int i = 0; i < kFrames; ++i)
-            shared[i] = makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        for (auto& f : fr) f.bound = -1;
-        lastRevision = 0;
-    }
     void bindGrains(PerFrame& f, int slot) {     // only while the GPU isn't using this frame
         if (f.bound == slot) return;
         f.bound = slot;
@@ -311,7 +323,7 @@ struct Renderer::Impl {
         w.pBufferInfo = &bi;
         vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
     }
-    void createShared(uint32_t maxGrains) {
+    void createShared() {
         VkExportSemaphoreCreateInfo ex{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         ex.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
         VkSemaphoreTypeCreateInfo ty{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, &ex};
@@ -326,8 +338,6 @@ struct Renderer::Impl {
         sa.compareEnable = VK_TRUE;
         sa.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
         VK(vkCreateSampler(dev, &sa, nullptr, &compare));
-        shadow = makeImage(kShadowSize, kShadowSize, kDepth,
-                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 
         VkDescriptorSetLayoutBinding b[7]{};
         for (uint32_t i = 0; i < 7; ++i) {
@@ -380,7 +390,6 @@ struct Renderer::Impl {
             da.pSetLayouts = &setLayout;
             VK(vkAllocateDescriptorSets(dev, &da, &f.set));
         }
-        makeGrains(maxGrains);
     }
     static VkDescriptorType descriptorType(uint32_t binding) {
         return binding == 0   ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
@@ -603,6 +612,9 @@ struct Renderer::Impl {
         ao = makeImage(in.width, in.height, kAo, ca);
         depth = makeImage(in.width, in.height, kDepth,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        bindTargets();
+    }
+    void bindTargets() {
         for (auto& f : fr) {
             f.bound = 0;
             VkDescriptorBufferInfo bi[2] = {{f.ubo.buf, 0, VK_WHOLE_SIZE}, {shared[0].buf, 0, VK_WHOLE_SIZE}};
@@ -649,7 +661,7 @@ struct Renderer::Impl {
         // Light from far away, fitted around everything that can cast a shadow. Grains can roll and fly very far,
         // so only the scene box is evenly sharp, with some room around it, and the rest is squeezed in. Every
         // collider is in the box. It has to be, because shadowPlace() would bend its large triangles elsewhere.
-        const float roomy = 0.25f * v.rMax * kShadowSize;
+        const float roomy = 0.25f * v.rMax * shadowSize;
         Vec3 L = normalize({0.45f, 0.85f, 0.35f}), lu = normalize(cross(L, {0, 0, 1})), lv = cross(lu, L);
         const Vec3 axes[3] = {lu, lv, L * -1.0f};
         const Vec3 castMax = {v.castMax.x, std::max(v.castMax.y, colliderTop), v.castMax.z};
@@ -686,7 +698,7 @@ struct Renderer::Impl {
             put(u.light.view, k, axes[k] * (1 / half), -middle / half);
             u.light.fit[k] = 2 / (last - first);
             u.light.fit[2 + k] = -(last + first) / (last - first);
-            u.light.texel[k] = half * (last - first) / kShadowSize;
+            u.light.texel[k] = half * (last - first) / shadowSize;
         }
         put(u.light.view, 3, {0, 0, 0}, 1);
 
@@ -783,7 +795,7 @@ struct Renderer::Impl {
             VkClearValue far1{};
             far1.depthStencil.depth = 1;
             auto sd = attach(shadow.view, CLEAR, far1);
-            beginPass(c, {kShadowSize, kShadowSize}, {}, &sd);
+            beginPass(c, {shadowSize, shadowSize}, {}, &sd);
             drawColliders(pColliderShadow);
             drawSkins(pSkinShadow);
             bind(pShadow);
@@ -846,12 +858,12 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(GLFWwindow* window, uint32_t maxGrains, int width, int height) : d(new Impl) {
+Renderer::Renderer(GLFWwindow* window, int width, int height) : d(new Impl) {
     d->window = window;
     d->offW = width;
     d->offH = height;
     d->createDevice();
-    d->createShared(maxGrains);
+    d->createShared();
     d->createPipelines();
     d->initUi();
 }
@@ -894,6 +906,22 @@ void Renderer::setScale(float s) { if (s != d->scale) { d->scale = s; d->refit =
 void Renderer::setArea(const Area& a, bool settled) { d->area = a; d->refit |= settled; }
 
 uint32_t Renderer::grainLimit() const { return d->grainLimit; }
+void Renderer::prepareShadows(uint32_t size) {
+    if (d->shadow.image && d->shadowSize == size) return;
+    // A startup retry needs the space back first. During playback keep the working
+    // map until its replacement is ready, in case the larger one doesn't fit.
+    const bool live = d->color.view != VK_NULL_HANDLE;
+    if (!live) d->destroy(d->shadow);
+    Image next = d->makeImage(size, size, kDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (live) {
+        finish();
+        d->destroy(d->shadow);
+    }
+    d->shadow = next;
+    d->shadowSize = size;
+    if (live) d->bindTargets();
+    d->lastRevision = 0;
+}
 void Renderer::finish() { VK(vkDeviceWaitIdle(d->dev)); }
 
 void Renderer::setColliders(const std::vector<Vec3>& triangles) {
@@ -913,17 +941,16 @@ void Renderer::setColliders(const std::vector<Vec3>& triangles) {
 }
 
 void Renderer::resizeGrains(Sim& sim, uint32_t count) {
-    // Neither API may still be accessing either frame when replacing storage.
-    sim.finish();
-    finish();
-    for (int i = 0; i < kFrames; ++i) sim.detachBuffer(i);
-    for (int i = 0; i < kFrames; ++i) d->destroy(d->shared[i]);
-    d->makeGrains(count);
-    for (int i = 0; i < kFrames; ++i) {
-        uint64_t bytes;
-        HANDLE h = grainBufferHandle(i, &bytes);
-        sim.importBuffer(i, h, bytes);
-        CloseHandle(h);
+    release(sim, 0);
+    d->lastRevision = 0;
+    try {
+        for (int i = 0; i < kFrames; ++i) {
+            d->shared[i] = d->makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            if (!d->share(sim, i)) throw MemoryError("Not enough graphics memory to draw this many grains.");
+        }
+    } catch (...) {
+        release(sim, 0);
+        throw;
     }
 }
 
@@ -939,10 +966,9 @@ bool Renderer::reserve(Sim& sim, int slot, uint64_t bytes) {
         b = d->makeBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
     } catch (const std::runtime_error&) { return false; }
-    HANDLE h = d->handleOf(b);
-    sim.importBuffer(slot, h, b.bytes);
-    CloseHandle(h);
-    return true;
+    if (d->share(sim, slot)) return true;
+    d->destroy(b);
+    return false;
 }
 void Renderer::release(Sim& sim, int slot) {
     if (!d->shared[slot].buf && !d->shared[slot + 1].buf) return;
@@ -956,10 +982,6 @@ void Renderer::release(Sim& sim, int slot) {
 }
 uint64_t Renderer::sharedBytes(int slot) const { return d->shared[slot].bytes + d->shared[slot + 1].bytes; }
 
-void* Renderer::grainBufferHandle(int buffer, uint64_t* bytes) {
-    *bytes = d->shared[buffer].bytes;
-    return d->handleOf(d->shared[buffer]);
-}
 void* Renderer::semaphoreHandle() {
     auto get = (PFN_vkGetSemaphoreWin32HandleKHR)vkGetDeviceProcAddr(d->dev, "vkGetSemaphoreWin32HandleKHR");
     VkSemaphoreGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};

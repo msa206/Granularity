@@ -106,7 +106,59 @@ static int evenPlayback() {
     return 0;
 }
 
+static int lowMemory() {
+    constexpr uint64_t gb = 1ull << 30, mb = 1ull << 20;
+    auto laptop = ViewerMemory::detect(4*gb, 3*gb, 8*gb, 1536*mb);
+    auto desktop = ViewerMemory::detect(12*gb, 9*gb, 32*gb, 20*gb);
+    REQUIRE(laptop.low && laptop.grains() == 50000 && laptop.shadowSize() == 2048);
+    REQUIRE(!desktop.low && desktop.grains() == 250000 && desktop.shadowSize() == 4096);
+    REQUIRE(ViewerMemory::detect(4*gb, 3*gb, 32*gb, 20*gb).low);
+    REQUIRE(ViewerMemory::detect(12*gb, 9*gb, 8*gb, 4*gb).low);
+    REQUIRE(ViewerMemory::detect(12*gb, 2*gb, 32*gb, 20*gb).low);
+    REQUIRE(ViewerMemory::detect(12*gb, 9*gb, 32*gb, 2*gb).low);
+
+    // With 1.5 GiB left to Windows, the old reserve ruled out every scene.
+    ViewerBudget pc{laptop.gpuBudget(4*gb, 3*gb, 2*gb), laptop.ramBudget(8*gb, 1536*mb),
+                    0, kMaxIndexedParticles, true, laptop};
+    REQUIRE(pc.ram == 512*mb && pc.gpu == 2*gb - 384*mb);
+    REQUIRE(!desktop.ramBudget(8*gb, 1536*mb) && !laptop.ramBudget(8*gb, gb));
+    REQUIRE(!laptop.gpuBudget(4*gb, 256*mb, gb) && !laptop.gpuBudget(4*gb, gb, 128*mb));
+    REQUIRE(!laptop.timelineLimit(gb) && laptop.timelineLimit(gb + 64*mb) == 64*mb);
+    REQUIRE(laptop.timelineLimit(1536*mb) == 384*mb && laptop.timelineLimit(6*gb) == 512*mb);
+    REQUIRE(desktop.timelineLimit(6*gb) == 3*gb && desktop.timelineLimit(64*gb) == 16*gb);
+    const auto small = planScene(Preset::SandDrop, laptop.grains(), pc);
+    REQUIRE(!small.problem && !small.storage.mapped && !small.storage.startInRam);
+    REQUIRE(laptop.renderCapacity(small.storage.capacity) == 350000);
+    pc.memory = desktop;
+    const auto big = planScene(Preset::SandDrop, laptop.grains(), pc);
+    REQUIRE(small.storage.capacity == big.storage.capacity);
+    REQUIRE(big.gpu - small.gpu == 32ull * (kMaxParticles - small.storage.capacity));
+
+    // Simulate a failed allocation followed by a tighter budget on the second try.
+    std::vector<int> attempts;
+    desktop.startDefault([&](int count) {
+        attempts.push_back(count);
+        if (attempts.size() == 1) throw std::bad_alloc();
+        pc.memory = desktop;
+        pc.ram = 2*mb;
+        if (planScene(Preset::SandDrop, count, pc).problem) throw MemoryError("Too little RAM");
+    });
+    REQUIRE(desktop.low && attempts == std::vector<int>({250000, 50000, 10000}));
+    attempts.clear();
+    try {
+        laptop.startDefault([&](int count) { attempts.push_back(count); throw MemoryError("No room"); });
+        REQUIRE(false);
+    } catch (const MemoryError&) { REQUIRE(attempts == std::vector<int>({50000, 10000})); }
+    attempts.clear();
+    try {
+        laptop.startDefault([&](int count) { attempts.push_back(count); throw std::runtime_error("Other failure"); });
+        REQUIRE(false);
+    } catch (const std::runtime_error&) { REQUIRE(attempts.size() == 1); }
+    return 0;
+}
+
 static int budgetAndPlayback() {
+    REQUIRE(!lowMemory());
     for (auto n : {5000u, 250000u, 1000000u}) REQUIRE(!checkWallEncoding(n));
     for (int i = 0; i < int(Preset::Count); ++i) {
         for (unsigned grains : {5000u, 250000u}) {

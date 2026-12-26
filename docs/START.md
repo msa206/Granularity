@@ -19,9 +19,19 @@ Set **Preset** to **Flesh ripping** to watch clamps tear a slab of meat apart. *
 
 To see mud, jelly, cloth, brick or flesh as smooth surfaces instead of grains, click **Surfaces** above the 3D view. The physics stay the same.
 
-For millions more grains at little cost, select **View** in the Scene panel and raise **Upres**. It shows each grain as many small ones, up to 1,000 for each and 20 million in total. The physics stay the same and don't take longer, so raise **Grains** instead if you need finer detail in how the sand moves.
+For millions more grains at little cost, select the scene name in the **Scene** panel and raise **Upres** in **Properties**. It's just below **Grains** in built-in scenes or **Particle limit** in custom scenes.
+
+Upres can draw up to 1,000 small grains per simulated grain, with a limit of 20 million in total. Grains deep inside a pile stay whole. **Shown as** tells you how many grains Granularity draws. The physics stay the same, so raise **Grains** if you need finer detail in how the sand moves.
 
 Scenes too heavy for real time play in slow motion so the sand moves smoothly. Close other graphics apps before loading tens of millions of grains. If a scene doesn't fit in graphics memory, it uses system RAM and plays much slower.
+
+### Run on a computer with less memory
+
+Use **View → Low memory mode** in the top menu to switch it on or off. The checkmark shows when it's on. By default, Granularity turns it on with 4 GB or less of graphics memory, 8 GB or less of RAM, or less than 3 GB free in either. Granularity remembers an override on this PC. Switching back to the detected setting restores automatic selection.
+
+Turning it on reduces shadow resolution right away and limits the timeline to a quarter of available RAM, up to 512 MB. Older frames may disappear sooner as you simulate. Switching modes keeps your current scene, playhead, grain count and render scale.
+
+For the full savings, choose **File → New** after saving your work. New projects in Low memory mode start with 50,000 grains and smaller drawing buffers. If the starting scene still won't fit at launch, Granularity tries 10,000 grains. Both modes start at 1.0× render scale. For smoother playback, try lowering **View → Drawing → Render scale** to 0.75×. To force Low memory mode for one launch, run `Granularity.exe --low-memory 1` from the extracted folder.
 
 ### Go back in time
 
@@ -127,6 +137,7 @@ Extract the [examples](../README.md#example-gallery). Open **Ready to play → P
 | Problem | Fix |
 | --- | --- |
 | GPU or Vulkan error | Update your NVIDIA driver and restart Windows. |
+| Out of memory on startup | Close other apps and start Granularity by itself. To try a small scene without recording the timeline, run `Granularity.exe --low-memory 1 --grains 10000 --timeline 0` from Command Prompt in the extracted folder. |
 | Out of GPU memory | Lower **Grains** in Granularity or **Target particles** in Blender. |
 | Worker missing or outdated | Clear **Advanced worker override** in the add-on preferences. Run **Test Installation** from the gear menu. |
 | Missing bake | Select the baked particles. In **Cache → Open a saved bake**, choose the matching `manifest.json` and click **Relink Cache**. |
