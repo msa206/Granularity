@@ -10,7 +10,7 @@
 #include "wrap.h"
 #include "nlohmann/json.hpp"
 #include <bcrypt.h>
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -734,6 +734,14 @@ int wmain(int argc,wchar_t** argv) try {
                 result.update({{"gpu",hw.gpu.name},{"sm",hw.gpu.major*10+hw.gpu.minor},
                                {"free",hw.available},{"total",hw.total},{"driver",hw.driver},
                                {"problem",hw.problem}});
+#ifdef SAND_AMD
+                result["sm"]=0;            // only NVIDIA GPUs have this
+                result["chip"]=hw.gpu.gcnArchName;
+                result["integrated"]=hw.gpu.integrated!=0;
+                int device=0;
+                cudaGetDevice(&device);
+                result["device"]=device;   // for HIP_VISIBLE_DEVICES, so that the tests use the same one
+#endif
             }
             std::cout<<result.dump()<<std::endl;
             return 0;

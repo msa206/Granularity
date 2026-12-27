@@ -1,3 +1,9 @@
+# Granularity 0.3.5
+
+Granularity 0.3.5 introduces full support for AMD graphics cards. It adds this support for the standalone Windows app as well as the Blender add-on.
+
+The AMD version works with a Radeon RX 5000 or newer. If your PC has a Radeon card and a Ryzen processor with graphics, update your AMD driver first. The ones from January to March 2026 can crash.
+
 # Granularity 0.3.1
 
 The Windows app can now start with a smaller scene on PCs that run low on memory. If Granularity ran out of memory as soon as you opened it, try this version.

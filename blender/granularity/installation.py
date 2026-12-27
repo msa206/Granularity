@@ -59,7 +59,7 @@ def error(log):
         except (AttributeError, ValueError):
             if line.strip():
                 return line.strip()
-    return "Worker stopped unexpectedly. Check the NVIDIA driver or reinstall the add-on."
+    return "Worker stopped unexpectedly. Check the graphics driver or reinstall the add-on."
 
 
 def inspect_result(raw):

@@ -30,13 +30,21 @@
 #include "grids.cuh"
 #include "constitutive.h"
 #include "tasks.cuh"
+#define NOMINMAX
+#ifdef SAND_AMD
+#include <hipcub/device/device_scan.hpp>
+#include <hipcub/device/device_select.hpp>
+#include <rocprim/iterator/counting_iterator.hpp>
+namespace cub = hipcub;
+namespace thrust = rocprim;                // both have a counting_iterator
+#else
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
-#define NOMINMAX
-#include <windows.h>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
 #include <thrust/iterator/counting_iterator.h>
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -319,11 +327,9 @@ DEV void solveLink(const P& p, uint32_t id, LinkG* __restrict__ links,
 }
 
 // Each row is in just one color pass. A lane exclusively owns its break bit.
-__global__ void kWallBonds(P p, uint32_t rows, BondBlock* __restrict__ blocks,
-                           const float* __restrict__ lengths, const uint32_t* __restrict__ index,
-                           const float4* __restrict__ pos, uint64_t* __restrict__ move, uint32_t* broken) {
-    const uint32_t row = IDX >> 5, lane = IDX & 31;
-    if (row >= rows) return;
+DEV void solveBond(const P& p, uint32_t row, uint32_t lane, BondBlock* __restrict__ blocks,
+                   const float* __restrict__ lengths, const uint32_t* __restrict__ index,
+                   const float4* __restrict__ pos, uint64_t* __restrict__ move, uint32_t* broken) {
     BondBlock& block = blocks[row];
     const uint16_t code = block.code[lane];
     if (!code || (code & BondBlock::snapped)) return;
@@ -331,6 +337,11 @@ __global__ void kWallBonds(P p, uint32_t rows, BondBlock* __restrict__ blocks,
     const uint32_t a = index[(block.a & BondBlock::indexMask) + offset], b = index[block.b + offset];
     const float rest = lengths[material * 128 + (code >> 8)];
     applyLink<true>(p, 0, {a,b,rest,uint16_t(material),0}, nullptr, &block.code[lane], pos, move, broken);
+}
+__global__ void kWallBonds(P p, uint32_t rows, BondBlock* __restrict__ blocks,
+                           const float* __restrict__ lengths, const uint32_t* __restrict__ index,
+                           const float4* __restrict__ pos, uint64_t* __restrict__ move, uint32_t* broken) {
+    if ((IDX >> 5) < rows) solveBond(p, IDX >> 5, IDX & 31, blocks, lengths, index, pos, move, broken);
 }
 
 __global__ void kHealWall(uint32_t rows, BondBlock* blocks) {
@@ -348,8 +359,45 @@ __global__ void kLinks(P p, uint32_t first, uint32_t n, LinkG* __restrict__ link
     if (IDX < n) solveLink(p, first + IDX, links, pos, move, broken);
 }
 
-constexpr int kLinkBlock = 128;
 struct LinkGroups { uint32_t count, start[65]; };   // scene builder uses a 64-bit color mask
+#ifdef SAND_AMD
+// All colors in one launch. On Windows, HIP has neither a grid that can meet at a barrier nor launches cheap enough
+// for one per color. So blocks take parts from a counter, color by color, and wait with each until all parts of
+// the earlier colors are finished. It can't deadlock, for the same reason as kTasks.
+constexpr int kLinkPart = 256;             // links
+struct LinkParts {
+    uint32_t *next, *done;                 // parts taken and finished so far. Never cleared, so here are
+    uint32_t taken, finished;              // their values before this launch
+    LinkGroups colors;                     // links, or blocks of a wall
+    uint32_t before[65];                   // parts in earlier colors
+};
+template <bool packed>
+__global__ void __launch_bounds__(kLinkPart) kLinkParts(P p, LinkParts r, LinkG* __restrict__ links,
+                             BondBlock* __restrict__ blocks, const float* __restrict__ lengths, const uint32_t* __restrict__ index,
+                             const float4* __restrict__ pos, uint64_t* __restrict__ move, uint32_t* broken) {
+    __shared__ uint32_t next;
+    for (uint32_t g = 0, ready = 0;;) {
+        if (!threadIdx.x) next = atomicAdd(r.next, 1u);
+        __syncthreads();
+        const uint32_t part = next - r.taken;
+        while (g < r.colors.count && part >= r.before[g + 1]) ++g;
+        if (g == r.colors.count) return;
+        if (ready != g) await(1, [&](int) { return int(peek(r.done) - r.finished - r.before[g]) >= 0; });
+        ready = g;
+        const uint32_t end = r.colors.start[g + 1], at = part - r.before[g];
+        if constexpr (packed) {
+            const uint32_t row = r.colors.start[g] + at * (kLinkPart / 32) + threadIdx.x / 32;
+            if (row < end) solveBond(p, row, threadIdx.x & 31, blocks, lengths, index, pos, move, broken);
+        } else {
+            const uint32_t id = r.colors.start[g] + at * kLinkPart + threadIdx.x;
+            if (id < end) solveLink(p, id, links, pos, move, broken);
+        }
+        publish();
+        if (!threadIdx.x) atomicAdd(r.done, 1u);
+    }
+}
+#else
+constexpr int kLinkBlock = 128;
 __global__ void kLinkedObject(P p, LinkGroups groups, LinkG* __restrict__ links,
                              const float4* __restrict__ pos, uint64_t* __restrict__ move, uint32_t* broken) {
     auto grid = cooperative_groups::this_grid();
@@ -359,6 +407,7 @@ __global__ void kLinkedObject(P p, LinkGroups groups, LinkG* __restrict__ links,
         if (id < groups.start[g + 1]) solveLink(p, id, links, pos, move, broken);
     }
 }
+#endif
 
 // ---------------------------------------------------------------- 2. contacts
 // A grain on its way through one substep. Without `spins` it slides but never rolls.
@@ -908,7 +957,7 @@ __global__ void kFlight(P p, Flight f, const float4* __restrict__ pos, const uin
     // the forward-looking approach test. A hit rules out both directions.
     const bool isolated = tile != UINT32_MAX &&
         f.anchor[i].w > 2.0f * __uint_as_float(f.bounds[tile]) + 0.0015f * p.rRef;
-    const uint32_t retry = __ballot_sync(__activemask(), !isolated);
+    const uint32_t retry = (uint32_t)__ballot_sync(__activemask(), !isolated);
     float4 pi = pos[i];
     uint64_t mv = move[i];
     if (!isolated) {
@@ -922,7 +971,7 @@ __global__ void kFlight(P p, Flight f, const float4* __restrict__ pos, const uin
         const uint32_t lane = threadIdx.x & 31, leader = __ffs(retry) - 1;
         uint32_t base = 0;
         if (lane == leader) base = atomicAdd(f.count, __popc(retry));
-        base = __shfl_sync(retry, base, leader);
+        base = __shfl_sync(Lanes(retry), base, leader);
         f.queue[base + __popc(retry & ((1u << lane) - 1u))] = i;
         return;
     }
@@ -1151,15 +1200,15 @@ __global__ void __launch_bounds__(256, 4) kBuild(P p, const uint64_t* __restrict
     if (p.tiled && !exceptions) {
         // active[] is sorted, so removing sleepers cannot increase the
         // distance between two active grains. Round up to a whole warp.
-#if __CUDA_ARCH__ < 800
+#if __CUDA_ARCH__ < 800 && !defined SAND_AMD
         // Turing has no native warp reduction. The active lanes can be non-contiguous.
         auto group = cooperative_groups::coalesced_threads();
         const uint32_t distance = cooperative_groups::reduce(group, farthest, cooperative_groups::greater<uint32_t>());
         if (group.thread_rank() == 0)
 #else
-        const uint32_t lanes = __activemask();
+        const Lanes lanes = __activemask();
         const uint32_t distance = __reduce_max_sync(lanes, farthest);
-        if ((threadIdx.x & 31) == __ffs(lanes) - 1)
+        if ((threadIdx.x & 31) == __ffs((uint32_t)lanes) - 1)
 #endif
             atomicMax(span, (distance + 31) & ~31u);
     }
@@ -1338,25 +1387,25 @@ __global__ void kStats(P p, const float4* __restrict__ pos, const uint64_t* __re
     // Reduce within each warp before updating the shared counters. This lets
     // us use the whole GPU to scan large scenes without a storm of atomics.
     for (int offset = 16; offset; offset /= 2) {
-        a.maxY = fmaxf(a.maxY, __shfl_down_sync(0xffffffff, a.maxY, offset));
-        for (float& r : a.reach) r = fmaxf(r, __shfl_down_sync(0xffffffff, r, offset));
-        a.maxSpeed = fmaxf(a.maxSpeed, __shfl_down_sync(0xffffffff, a.maxSpeed, offset));
-        a.maxOverlap = fmaxf(a.maxOverlap, __shfl_down_sync(0xffffffff, a.maxOverlap, offset));
-        a.sumSpeed += __shfl_down_sync(0xffffffff, a.sumSpeed, offset);
-        a.sumOverlap += __shfl_down_sync(0xffffffff, a.sumOverlap, offset);
-        a.contacts += __shfl_down_sync(0xffffffff, a.contacts, offset);
-        a.sticky += __shfl_down_sync(0xffffffff, a.sticky, offset);
-        a.bad += __shfl_down_sync(0xffffffff, a.bad, offset);
-#if __CUDA_ARCH__ < 800
-        a.matching += __shfl_down_sync(0xffffffff, a.matching, offset);
-        a.awake += __shfl_down_sync(0xffffffff, a.awake, offset);
+        a.maxY = fmaxf(a.maxY, __shfl_down_sync(kAllLanes, a.maxY, offset));
+        for (float& r : a.reach) r = fmaxf(r, __shfl_down_sync(kAllLanes, r, offset));
+        a.maxSpeed = fmaxf(a.maxSpeed, __shfl_down_sync(kAllLanes, a.maxSpeed, offset));
+        a.maxOverlap = fmaxf(a.maxOverlap, __shfl_down_sync(kAllLanes, a.maxOverlap, offset));
+        a.sumSpeed += __shfl_down_sync(kAllLanes, a.sumSpeed, offset);
+        a.sumOverlap += __shfl_down_sync(kAllLanes, a.sumOverlap, offset);
+        a.contacts += __shfl_down_sync(kAllLanes, a.contacts, offset);
+        a.sticky += __shfl_down_sync(kAllLanes, a.sticky, offset);
+        a.bad += __shfl_down_sync(kAllLanes, a.bad, offset);
+#if __CUDA_ARCH__ < 800 && !defined SAND_AMD
+        a.matching += __shfl_down_sync(kAllLanes, a.matching, offset);
+        a.awake += __shfl_down_sync(kAllLanes, a.awake, offset);
 #endif
     }
-#if __CUDA_ARCH__ < 800
+#if __CUDA_ARCH__ < 800 && !defined SAND_AMD
     const uint32_t matching = a.matching, awake = a.awake;
 #else
-    const uint32_t matching = __reduce_add_sync(0xffffffffu, a.matching);
-    const uint32_t awake = __reduce_add_sync(0xffffffffu, a.awake);
+    const uint32_t matching = __reduce_add_sync(kAllLanes, a.matching);
+    const uint32_t awake = __reduce_add_sync(kAllLanes, a.awake);
 #endif
     if (threadIdx.x % 32) return;
     atomicAdd(&out->awake, awake);
@@ -1377,7 +1426,7 @@ __global__ void kStats(P p, const float4* __restrict__ pos, const uint64_t* __re
 __global__ void kOrderedSpeed(const float* partial, int count, StatsG* out) {
     float sum=0;
     for(int k=threadIdx.x;k<count;k+=32)sum+=partial[k];
-    for(int j=16;j>0;j/=2)sum+=__shfl_down_sync(0xffffffff,sum,j);
+    for(int j=16;j>0;j/=2)sum+=__shfl_down_sync(kAllLanes,sum,j);
     if(threadIdx.x==0)out->sumSpeed=sum;
 }
 
@@ -1450,14 +1499,85 @@ constexpr float kShortestWindow = 0.001f, kCoherentWindow = 0.004f, kLongestWind
 constexpr float kSleepSpeed = 0.015f, kSleepAfter = 0.25f;           // m/s, seconds
 constexpr float kCalmUnit = 0.002f;        // seconds per count in calm[]
 
+#ifdef SAND_AMD
+// An event that knows when the GPU got there. HIP 6, the newest that RX 5000 and 6000 have on Windows, only knows when
+// the CPU noticed. So a kernel writes down the GPU's clock. That also tells whether the GPU is done without asking HIP,
+// which would keep all later work waiting until it is.
+struct Stamp {
+    cudaEvent_t event = nullptr;
+    uint64_t *clock = nullptr, *onGpu = nullptr;       // the same number, 0 until then
+    explicit operator bool() const { return event; }
+    double ms() const {
+        static const int rate = [] {
+            int device = 0, kHz = 0;
+            cudaGetDevice(&device);
+            if (cudaDeviceGetAttribute(&kHz, hipDeviceAttributeWallClockRate, device) == cudaSuccess && kHz > 0) return kHz;
+            cudaGetLastError();
+            return 100000;                 // that of all these chips so far
+        }();
+        return double(*clock) / rate;
+    }
+    // Memory for clocks that nobody uses. Timing the stages of a step takes hundreds, and HIP needs long to make each
+    static std::vector<Stamp>& spare() {
+        static std::vector<Stamp> s;
+        return s;
+    }
+};
+__global__ void kClock(uint64_t* clock) {
+    __hip_atomic_store(clock, (uint64_t)wall_clock64(), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+static void tick(const Stamp& m, cudaStream_t stream) {
+    *m.clock = 0;
+    kClock<<<1, 1, 0, stream>>>(m.onGpu);
+    CK(cudaGetLastError());
+}
+static cudaError_t cudaEventCreate(Stamp* m) {
+    auto& spare = Stamp::spare();
+    if (spare.empty()) {
+        constexpr int many = 512;
+        uint64_t *clocks, *onGpu;
+        CK(cudaHostAlloc(&clocks, many * sizeof(uint64_t), cudaHostAllocDefault));
+        CK(cudaHostGetDevicePointer(&onGpu, clocks, 0));
+        for (int i = 0; i < many; ++i) spare.push_back({nullptr, clocks + i, onGpu + i});
+    }
+    *m = spare.back();
+    spare.pop_back();
+    return cudaEventCreateWithFlags(&m->event, cudaEventDisableTiming);
+}
+static void cudaEventDestroy(const Stamp& m) {
+    cudaEventDestroy(m.event);
+    Stamp::spare().push_back({nullptr, m.clock, m.onGpu});
+}
+static cudaError_t cudaEventRecord(const Stamp& m, cudaStream_t stream) {
+    tick(m, stream);
+    return cudaEventRecord(m.event, stream);
+}
+static cudaError_t cudaEventSynchronize(const Stamp& m) { return cudaEventSynchronize(m.event); }
+static cudaError_t cudaEventQuery(const Stamp& m) {
+    return *(volatile uint64_t*)m.clock ? cudaEventSynchronize(m.event) : hipErrorNotReady;
+}
+static cudaError_t cudaEventElapsedTime(float* ms, const Stamp& from, const Stamp& to) {
+    *ms = float(to.ms() - from.ms());
+    return cudaSuccess;
+}
+#else
+using Stamp = cudaEvent_t;
+static void tick(Stamp m, cudaStream_t stream) { CK(cudaEventRecord(m, stream)); }
+#endif
+
 // Lets a step take several displayed frames. It runs on a fiber, which goes back to the caller
 // between two GPU batches once this frame's share of the time is used up. Batches are sized from
 // how long earlier ones took, and only one or two wait behind the one that is running. So the GPU
 // is free again when the share ends, however heavy the scene or whatever else it is doing.
 struct Slice {
     static constexpr float batchMs = 1.0f;
+#ifdef SAND_AMD
+    static constexpr size_t kStack = 8 << 20;            // HIP compiles for the GPU and calls the driver on it
+#else
+    static constexpr size_t kStack = 1 << 20;
+#endif
     struct Dropped {};                     // unwinds a step nobody needs anymore
-    struct Batch { cudaEvent_t began, done; const void* kernels[8]; int size; float expected; bool resumed; };
+    struct Batch { Stamp began, done; const void* kernels[8]; int size; float expected; bool resumed; };
 
     void *caller = nullptr, *fiber = nullptr;
     std::function<void()> job;
@@ -1469,6 +1589,10 @@ struct Slice {
     Batch batch[4]{};
     uint64_t count = 0;
     std::map<const void*, float> cost;     // ns per row
+#ifdef SAND_AMD
+    cudaEvent_t handOver = nullptr;
+    uint64_t waiting = 0;                  // rows
+#endif
 
     static double now() {
         LARGE_INTEGER t, f;
@@ -1480,6 +1604,15 @@ struct Slice {
     uint32_t rows(const void* kernel) { return (uint32_t)std::clamp(batchMs * 1e6f / costOf(kernel), 65536.0f, 1e9f) & ~255u; }
 
     void launched(const void* kernel, uint32_t rows, cudaStream_t stream) {
+#ifdef SAND_AMD
+        // HIP hands Windows up to 256 launches at once, which then have to be done within 2 s. An event makes
+        // it hand over what there is so far
+        if ((!on || until == DBL_MAX) && (waiting += rows) >= 1u << 27) {
+            if (!handOver) CK(cudaEventCreate(&handOver));
+            CK(cudaEventRecord(handOver, stream));
+            waiting = 0;
+        }
+#endif
         if (!on || until == DBL_MAX) return;
         auto ago = [&](int k) -> Batch& { return batch[(count - k) % std::size(batch)]; };
         Batch& b = ago(0);
@@ -1534,7 +1667,7 @@ struct Slice {
         caller = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
         if (!fiber) {
             for (auto& b : batch) for (auto* e : {&b.began, &b.done}) CK(cudaEventCreate(e));
-            fiber = CreateFiberEx(1 << 16, 1 << 20, 0, main, this);
+            fiber = CreateFiberEx(1 << 16, kStack, 0, main, this);
         }
         if (!caller || !fiber) fatal("Windows could not start the simulation. Restart Granularity and try again.");
         CK(cudaEventRecord(batch[count % std::size(batch)].began, stream));
@@ -1556,6 +1689,9 @@ struct Slice {
     }
     void release(cudaStream_t stream) {
         abandon(stream);
+#ifdef SAND_AMD
+        if (handOver) cudaEventDestroy(std::exchange(handOver, nullptr));
+#endif
         if (!fiber) return;
         DeleteFiber(fiber);
         for (auto& b : batch) for (auto e : {b.began, b.done}) cudaEventDestroy(e);
@@ -1566,11 +1702,17 @@ struct Slice {
 struct Sim::Impl {
     cudaStream_t stream = nullptr;
     Slice slice;
-    cudaGraphExec_t linkPass[2] = {};     // one for each position/displacement buffer
     uint32_t n = 0, cap = 0, nLinks = 0, linkedMaterials = 0;
     std::vector<uint32_t> groups;
+#ifdef SAND_AMD
+    LinkParts linkParts{};
+    Buf<uint32_t> linkCounts;
+    uint32_t linkBlocks = 0;
+#else
+    cudaGraphExec_t linkPass[2] = {};     // one for each position/displacement buffer
     LinkGroups colors{};
     uint32_t coopBlocks = 0;
+#endif
     float rMax = 0.01f;
     Vec3 boxMin{}, boxMax{};
     bool ground = false;
@@ -1693,11 +1835,14 @@ struct Sim::Impl {
         f(used); f(used2); f(known); f(known2); f(active); f(activeCount); f(phase); f(order); f(inv); f(cell); f(slot); f(cellStart); f(tmpU);
         f(broken); f(brokenBits); f(pressure); f(tmpF); f(calm); f(wake); f(flag); f(tmpB); f(scratch); f(links); f(statsDev); f(contactSpan); f(tasks.counts);
         f(initialPos); f(initialMove); f(initialPhase); f(initialLinks); f(packed);
+#ifdef SAND_AMD
+        f(linkCounts);
+#endif
         eachPast(f);
     }
 
     StatsG* statsHost = nullptr;           // pinned ring
-    cudaEvent_t evBegin[kRing], evEnd[kRing];
+    Stamp evBegin[kRing], evEnd[kRing];
     int ringSub[kRing] = {};
     uint32_t ringSerial[kRing] = {};
     float ringMs[kRing] = {};              // time spent on a step that was interrupted for drawing
@@ -1708,7 +1853,13 @@ struct Sim::Impl {
 
     cudaExternalMemory_t extMem[kSharedBuffers] = {};
     float4* extPtr[kSharedBuffers] = {};
+#if GPU_SEMAPHORES
     cudaExternalSemaphore_t extSem = nullptr;
+#else
+    cudaEvent_t signals[8] = {};           // used in turn, see signal()
+    uint64_t reached = 0;
+    struct { void* to = nullptr; uint64_t bytes = 0; bool changed = false; } mirror[kSharedBuffers];
+#endif
     uint64_t revision = 1, rendered[kSharedBuffers] = {};
     uint32_t starts = 0;
     ColorMode lastMode = ColorMode::Material;
@@ -1719,15 +1870,15 @@ struct Sim::Impl {
 
     // Optional timing of each stage, used by sand-bench
     bool profiling = false;
-    struct Span { const char* name; cudaEvent_t a, b; };
+    struct Span { const char* name; Stamp a, b; };
     std::vector<Span> spans;
     void mark(const char* name) {          // ends the open span and starts the next
         if (!profiling) return;
-        cudaEvent_t e;
+        Stamp e;
         CK(cudaEventCreate(&e));
-        CK(cudaEventRecord(e, stream));
+        tick(e, stream);
         if (!spans.empty()) spans.back().b = e;
-        spans.push_back({name, e, nullptr});
+        spans.push_back({name, e, {}});
     }
 
     template <class... KA, class... A>
@@ -1757,7 +1908,12 @@ struct Sim::Impl {
         const int i = cur, o = 1 - i;
         const SandTask task{p, contactSpan.p, workList, activeCount.p, substepCount, last, {pos[i].p, pos[o].p}, {move[i].p, move[o].p},
                             {spin[i].p, spin[o].p}, list.p, used.p, hist.p, roll.p, known.p, pressure.p};
-        tasks.run(task, steps, 160 * 1024 / SandTask::patch, stream);
+#ifdef SAND_AMD
+        const int tile = tuning().taskTile * 1024;
+#else
+        const int tile = 160 * 1024;
+#endif
+        tasks.run(task, steps, tile / SandTask::patch, stream);
     }
 
     // Rows to launch at once
@@ -1786,6 +1942,61 @@ struct Sim::Impl {
         }
     }
 
+    // Each color depends on the previous one
+    void launchColors(const P& p) {
+        for (size_t g=0; g+1<groups.size(); ++g) {
+            uint32_t a=groups[g], c=groups[g+1]-a;
+            if (wall.p) split(kWallBonds, c * 32, [&](uint32_t first, uint32_t count) {
+                run(kWallBonds, count, p, count / 32, wall.p + a + first / 32, wallLengths.p, wallIndices.p,
+                    pos[cur].p, move[cur].p, broken.p);
+            });
+            else split(kLinks, c, [&](uint32_t first, uint32_t count) {
+                run(kLinks,count,p,a+first,count,links.p,pos[cur].p,move[cur].p,broken.p);
+            });
+        }
+    }
+
+#ifdef SAND_AMD
+    void clearLinkPasses() {}
+
+    void prepareLinks(const std::vector<uint32_t>& bounds) {
+        groups = bounds;
+        linkBlocks = 0;
+        LinkParts& r = linkParts;
+        if (!nLinks || groups.size() < 2 || groups.size() > std::size(r.colors.start)) return;
+        r = {};
+        r.colors.count = (uint32_t)groups.size() - 1;
+        std::copy(groups.begin(), groups.end(), r.colors.start);
+        const uint32_t size = wall.p ? kLinkPart / 32 : kLinkPart;
+        uint32_t largest = 0;
+        for (uint32_t g = 0; g < r.colors.count; ++g) {
+            const uint32_t parts = (groups[g + 1] - groups[g] + size - 1) / size;
+            r.before[g + 1] = r.before[g] + parts;
+            largest = std::max(largest, parts);
+        }
+        // The two counters in different cache lines
+        linkCounts.alloc(64);
+        CK(cudaMemset(linkCounts.p, 0, linkCounts.n * sizeof(uint32_t)));
+        r.next = linkCounts.p;
+        r.done = linkCounts.p + 32;
+        linkBlocks = std::min(largest, uint32_t(tasks.cores * tuning().linkBlocks));
+    }
+
+    void solveLinks(const P& p) {
+        if (!nLinks) return;
+        if (!linkBlocks || (slice.on && nLinks > 2000000)) {   // a launch can't be interrupted
+            launchColors(p);
+            return;
+        }
+        LinkParts& r = linkParts;
+        const auto kernel = wall.p ? kLinkParts<true> : kLinkParts<false>;
+        kernel<<<linkBlocks, kLinkPart, 0, stream>>>(p, r, links.p, wall.p, wallLengths.p, wallIndices.p, pos[cur].p, move[cur].p, broken.p);
+        CK(cudaGetLastError());
+        // Every block also takes one that isn't there, and stops
+        r.taken += r.before[r.colors.count] + linkBlocks;
+        r.finished += r.before[r.colors.count];
+    }
+#else
     void clearLinkPasses() {
         for (auto& pass : linkPass) {
             if (pass) CK(cudaGraphExecDestroy(pass));
@@ -1830,32 +2041,20 @@ struct Sim::Impl {
             CK(cudaLaunchKernelEx(&config, kLinkedObject, p, colors, links.p, pos[cur].p, move[cur].p, broken.p));
             return;
         }
-        // Each color depends on the previous one. Replay the same ordered
-        // launches on the GPU, avoiding hundreds of host submissions per frame.
+        // Replay the same ordered launches on the GPU, avoiding hundreds of
+        // host submissions per frame.
         // kLinks reads only the displacement units and material link/mass
         // settings. The buffers keep their addresses even when grains reorder.
         // Recorded breaks need the current substep and remapped ID pointer.
-        auto launchGroups = [&] {
-            for (size_t g=0; g+1<groups.size(); ++g) {
-                uint32_t a=groups[g], c=groups[g+1]-a;
-                if (wall.p) split(kWallBonds, c * 32, [&](uint32_t first, uint32_t count) {
-                    run(kWallBonds, count, p, count / 32, wall.p + a + first / 32, wallLengths.p, wallIndices.p,
-                        pos[cur].p, move[cur].p, broken.p);
-                });
-                else split(kLinks, c, [&](uint32_t first, uint32_t count) {
-                    run(kLinks,count,p,a+first,count,links.p,pos[cur].p,move[cur].p,broken.p);
-                });
-            }
-        };
         if (p.fx.events || (slice.on && nLinks > 2000000)) {   // a recorded pass can't be interrupted
-            launchGroups();
+            launchColors(p);
             return;
         }
         auto& pass = linkPass[cur];
         if (!pass) {
             const bool sliced = std::exchange(slice.on, false);
             CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            launchGroups();
+            launchColors(p);
             slice.on = sliced;
             cudaGraph_t graph;
             CK(cudaStreamEndCapture(stream, &graph));
@@ -1864,9 +2063,15 @@ struct Sim::Impl {
         }
         CK(cudaGraphLaunch(pass, stream));
     }
+#endif
 
     // Grains per tile of kContacts
-    int tileSize(const P& p) const { return (sandOnly && p.mat[0].stick == 0 ? 320 : 384) * 1024; }
+    int tileSize(const P& p) const {
+#ifdef SAND_AMD
+        if (tuning().tile) return tuning().tile * 1024;
+#endif
+        return (sandOnly && p.mat[0].stick == 0 ? 320 : 384) * 1024;
+    }
     P params(const SimParams& s) const {
         P p{};
         p.fx = {grids.p,identity.p,events.p,eventCount.p,(uint32_t)events.n,(uint32_t)grids.n,
@@ -1900,7 +2105,11 @@ struct Sim::Impl {
         p.calmLimit = s.sleeping && fabsf(s.gravity) >= 0.1f && !linkMemory.p && !compaction.p ? (uint32_t)(kSleepAfter / kCalmUnit) : 1000u;
         p.n = n;
         p.cap = cap;
+#ifdef SAND_AMD
+        p.tiled = n >= uint32_t(tuning().tasksFrom) * 1000 && !nLinks;
+#else
         p.tiled = n >= 400000 && !nLinks;
+#endif
         float reach = kSearchMargin;
         for (int i = 0; i < kMaxMaterials; ++i) {
             const Material& m = s.mat[i];
@@ -2336,6 +2545,7 @@ struct Sim::Impl {
     }
 };
 
+#ifndef SAND_AMD                           // there the renderer looks for the GPU that is already selected
 bool Sim::selectDevice(const uint8_t uuid[16]) {
     int c = 0;
     if (cudaGetDeviceCount(&c) != cudaSuccess) return false;
@@ -2346,6 +2556,7 @@ bool Sim::selectDevice(const uint8_t uuid[16]) {
     }
     return false;
 }
+#endif
 
 Sim::Sim() : d(new Impl) {
     CK(cudaStreamCreate(&d->stream));
@@ -2361,7 +2572,11 @@ Sim::~Sim() {
     d->slice.release(d->stream);
     finish();
     d->clearLinkPasses();
+#if GPU_SEMAPHORES
     if (d->extSem) cudaDestroyExternalSemaphore(d->extSem);
+#else
+    for (auto e : d->signals) if (e) cudaEventDestroy(e);
+#endif
     for (int i = 0; i < (int)std::size(d->extPtr); ++i) detachBuffer(i);
     for (int i = 0; i < kRing; ++i) { cudaEventDestroy(d->evBegin[i]); cudaEventDestroy(d->evEnd[i]); }
     cudaFreeHost(d->statsHost);
@@ -2717,7 +2932,10 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
         // about 2 ms. Elsewhere Windows still resets a GPU that is busy for 2 s, which leaves slow ones
         // plenty of time for this many. Where it isn't enough for 3 substeps, tiles are better.
         const int fit = int((m.slice.on ? 2ull * m.slice.rows((const void*)contacts) : 1ull << 26) / m.n);
-        const bool tasks = batch && contacts == kContacts<true> && !m.flying && !p.ballRadius && !holding && fit >= 3;
+        bool tasks = batch && contacts == kContacts<true> && !m.flying && !p.ballRadius && !holding && fit >= 3;
+#ifdef SAND_AMD
+        tasks &= tuning().tasks;
+#endif
         const int steps = !batch ? 1 : std::min(left, tasks ? fit : 6);
         // Exception indices are appended in warp order, not spatial order.
         // Finish each Jacobi pass across the entire queue before the next.
@@ -2772,8 +2990,10 @@ void Sim::step(const SimParams& sp, int substeps, const Observer& observer) {
     }
     kStats<<<blocks, 256, 0, m.stream>>>(p, m.pos[m.cur].p, m.move[m.cur].p, m.pressure.p, m.known.p, m.broken.p, m.statsDev.p,
                                         partial);
+    CK(cudaGetLastError());
     m.slice.launched(&m.statsDev, m.n, m.stream);
     if(m.reproducible) kOrderedSpeed<<<1,32,0,m.stream>>>(partial,blocks*8,m.statsDev.p);
+    CK(cudaGetLastError());
     CK(cudaMemcpyAsync(&m.statsHost[r], m.statsDev.p, sizeof(StatsG), cudaMemcpyDeviceToHost, m.stream));
     // Memory is in table order only if this frame has sorted it. New grains wait at the end until then.
     // With a single tile, or one substep at a time, a long gap costs nothing.
@@ -2893,8 +3113,16 @@ void Sim::detachBuffer(int i) {
     d->extPtr[i] = nullptr;
     d->extMem[i] = nullptr;
     d->rendered[i] = 0;
+#if !GPU_SEMAPHORES
+    d->mirror[i] = {};
+#endif
 }
-void* Sim::sharedBuffer(int slot) const { return d->extPtr[slot]; }
+void* Sim::sharedBuffer(int slot) const {
+#if !GPU_SEMAPHORES
+    d->mirror[slot].changed = true;
+#endif
+    return d->extPtr[slot];
+}
 bool Sim::importBuffer(int slot, void* handle, uint64_t bytes) {
     cudaExternalMemoryHandleDesc h{};
     h.type = cudaExternalMemoryHandleTypeOpaqueWin32;
@@ -2913,18 +3141,29 @@ bool Sim::importBuffer(int slot, void* handle, uint64_t bytes) {
             CK(cudaDestroyExternalMemory(memory));
         }
     }
+    if (!GPU_SEMAPHORES && result != cudaSuccess) { cudaGetLastError(); return false; }      // see mirrorBuffer()
     if (result == cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
     CK(result);
     d->extMem[slot] = memory;
     d->extPtr[slot] = (float4*)data;
     return true;
 }
+#if GPU_SEMAPHORES
 void Sim::importSemaphore(void* handle) {
     cudaExternalSemaphoreHandleDesc h{};
     h.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreWin32;
     h.handle.win32.handle = handle;
     CK(cudaImportExternalSemaphore(&d->extSem, &h));
 }
+#else
+bool Sim::mirrorBuffer(int slot, void* memory, uint64_t bytes) {
+    const auto result = cudaMalloc(&d->extPtr[slot], bytes);
+    if (result == cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
+    CK(result);
+    d->mirror[slot] = {memory, bytes};
+    return true;
+}
+#endif
 uint64_t Sim::revision() const { return d->past.on ? d->past.revision : d->revision; }
 uint64_t Sim::revision(const SimParams& sp, ColorMode mode, uint32_t hidden) {
     Impl& m = *d;
@@ -2956,7 +3195,7 @@ uint64_t Sim::writeRender(int buffer, const SimParams& sp, ColorMode mode, uint3
     Impl& m = *d;
     const uint64_t now = revision(sp, mode, hidden);
     if (m.rendered[buffer] == now) return now;
-    m.render(sp, mode, false, hidden, m.extPtr[buffer]);
+    m.render(sp, mode, false, hidden, (float4*)sharedBuffer(buffer));
     return m.rendered[buffer] = now;
 }
 void Sim::writeColors(void* to, const SimParams& sp, ColorMode mode, uint32_t hidden) {
@@ -2988,6 +3227,24 @@ double Sim::busyTime() const {
     const Slice& s = d->slice;
     return s.on ? s.spent + Slice::now() - s.entered : Slice::now();
 }
+#if !GPU_SEMAPHORES
+// Each value gets an event, which also makes HIP hand the work to the GPU now. One that has been used again since
+// is for a later value, so waiting for it is right as well.
+void Sim::signal(uint64_t value) {
+    Impl& m = *d;
+    for (int i = 0; i < kSharedBuffers; ++i)
+        if (auto& to = m.mirror[i]; std::exchange(to.changed, false) && to.to)
+            CK(cudaMemcpyAsync(to.to, m.extPtr[i], to.bytes, cudaMemcpyDeviceToHost, m.stream));
+    cudaEvent_t& e = m.signals[value % std::size(m.signals)];
+    if (!e) CK(cudaEventCreate(&e));
+    CK(cudaEventRecord(e, m.stream));
+}
+void Sim::await(uint64_t value) {
+    if (value <= d->reached) return;
+    CK(cudaEventSynchronize(d->signals[value % std::size(d->signals)]));
+    d->reached = value;
+}
+#else
 void Sim::signal(uint64_t value) {
     cudaExternalSemaphoreSignalParams s{};
     s.params.fence.value = value;
@@ -2995,6 +3252,7 @@ void Sim::signal(uint64_t value) {
     cudaStreamQuery(d->stream);            // makes Windows submit the batched work now
     cudaGetLastError();
 }
+#endif
 
 // Count actual contact flags after timing the solve. Bonds can also break
 // under gravity, so a rising break count alone is not proof of impact.

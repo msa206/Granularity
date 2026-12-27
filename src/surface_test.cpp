@@ -2,7 +2,10 @@
 #include "surface.h"
 #include "fatal.h"
 #include "scene.h"
-#include <cuda_runtime.h>
+#include "gpu_api.h"
+#ifndef SAND_AMD
+#include <cuda_runtime.h>                  // cudaMalloc() for any type
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>

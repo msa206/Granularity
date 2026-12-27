@@ -7,7 +7,7 @@ import site
 import subprocess
 from zipfile import ZipFile
 
-from release import PACKAGES, blender, isolated, run
+from release import AMD_PACKAGES, PACKAGES, blender, isolated, run
 
 
 def digest(folder):
@@ -15,12 +15,28 @@ def digest(folder):
             for f in folder.rglob("*") if f.is_file() and f.suffix in {".ssp", ".blend", ".json"}}
 
 
-def validate(build, output, versions):
-    base = build / "validation 砂"
+def validate(build, output, versions, amd=False):
+    base = build / ("validation AMD 砂" if amd else "validation 砂")
     env = isolated(base)
-    windows, addon, examples = [output / path for path in PACKAGES]
+    windows, addon = [output / path for path in (AMD_PACKAGES if amd else PACKAGES[:2])]
+    examples = output / PACKAGES[2]
     with ZipFile(windows) as zipfile:
         zipfile.extractall(base / "fresh")
+    with ZipFile(addon) as zipfile:
+        zipfile.extractall(base / "extracted")
+    worker = base / "extracted/granularity/bin/sand-bake.exe"
+    def probe(settings):
+        return json.loads(subprocess.check_output([worker, "--probe"], env=settings, cwd=base, timeout=30))
+    def refused(exe, settings, *problems):
+        """Both programs explain that they need another graphics card."""
+        problem = probe(settings)["problem"]
+        assert problem.startswith(problems), problem
+        failed = subprocess.run([exe, "--shot", base / "unexpected.png"], env=settings, cwd=base,
+                                capture_output=True, timeout=30)
+        assert failed.returncode != 0 and problem.encode() in failed.stderr, failed.stderr
+    if amd and probe(env)["problem"]:
+        refused(base / "fresh/Granularity.exe", env, "No AMD GPU found", "The AMD driver is missing")
+        return {"gpu": None}
     with ZipFile(examples) as zipfile:
         zipfile.extractall(base / "gallery")
     for name in ("fresh", "Möved 砂"):
@@ -32,16 +48,8 @@ def validate(build, output, versions):
             cwd=base, env=env, timeout=60)
         assert image.read_bytes().startswith(b"\x89PNG")
     # Hide the card in a child process, without changing any driver or user settings.
-    hidden = dict(env, CUDA_VISIBLE_DEVICES="-1")
-    failed = subprocess.run([exe, "--shot", base / "unexpected.png"], env=hidden, cwd=base,
-                            capture_output=True, timeout=30)
-    assert failed.returncode != 0 and b"No NVIDIA GPU" in failed.stderr
-    with ZipFile(addon) as zipfile:
-        zipfile.extractall(base / "extracted")
-    worker = base / "extracted/granularity/bin/sand-bake.exe"
-    def probe(settings):
-        return json.loads(subprocess.check_output([worker, "--probe"], env=settings, cwd=base, timeout=30))
-    assert "No NVIDIA GPU" in probe(hidden)["problem"]
+    refused(exe, {**env, "HIP_VISIBLE_DEVICES" if amd else "CUDA_VISIBLE_DEVICES": "-1"},
+            "No AMD GPU found" if amd else "No NVIDIA GPU found")
     gpu = probe(env)
     assert not gpu["problem"]
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests/vfx", "-p", "test_cache.py",

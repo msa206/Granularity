@@ -1,7 +1,7 @@
 #include "renderer.h"
 #include "fatal.h"
 #include "surface.h"
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 
 #define VK_USE_PLATFORM_WIN32_KHR
 #define NOMINMAX
@@ -32,7 +32,7 @@ static void vkCheck(VkResult r, const char* what, int line) {
     if (r >= 0) return;
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)
         fatal("Not enough graphics or system memory. Close other apps and reduce the grain count.");
-    fatal("Windows could not draw the simulation. Update your NVIDIA driver and restart.\nVulkan error %d at renderer.cpp:%d\n%s", (int)r, line, what);
+    fatal("Windows could not draw the simulation. Update your " GPU_VENDOR " driver and restart.\nVulkan error %d at renderer.cpp:%d\n%s", (int)r, line, what);
 }
 static void fail(const char* msg) { fatal("%s", msg); }
 
@@ -108,7 +108,9 @@ struct Renderer::Impl {
     Buffer shared[Sim::kSharedBuffers];    // with CUDA, for the picture shown and the next one: grains, surfaces, small grains
     int slot = 0;
     uint32_t imageIndex = 0;
+#if GPU_SEMAPHORES
     VkSemaphore simSem{};
+#endif
     float ms = 0;
     Cost cost;
     bool uiReady = false;
@@ -127,6 +129,7 @@ struct Renderer::Impl {
         return 0;
     }
     Buffer makeBuffer(uint64_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, bool exported) {
+        const bool grains = usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;      // the app can go on with fewer of them
         Buffer b;
         VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
         ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -134,7 +137,7 @@ struct Renderer::Impl {
         ci.size = bytes;
         ci.usage = usage;
         const VkResult created = vkCreateBuffer(dev, &ci, nullptr, &b.buf);
-        if (exported && (created == VK_ERROR_OUT_OF_DEVICE_MEMORY || created == VK_ERROR_OUT_OF_HOST_MEMORY))
+        if (grains && (created == VK_ERROR_OUT_OF_DEVICE_MEMORY || created == VK_ERROR_OUT_OF_HOST_MEMORY))
             throw MemoryError("Windows could not create a graphics buffer. Close other apps or try fewer grains.");
         VK(created);
         VkMemoryRequirements mr;
@@ -147,7 +150,7 @@ struct Renderer::Impl {
         ai.allocationSize = mr.size;
         ai.memoryTypeIndex = memType(mr.memoryTypeBits, props);
         const VkResult result = vkAllocateMemory(dev, &ai, nullptr, &b.mem);
-        if (exported && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+        if (grains && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
             vkDestroyBuffer(dev, b.buf, nullptr);
             throw MemoryError("Windows could not reserve graphics memory. Close other apps or try fewer grains.");
         }
@@ -157,18 +160,69 @@ struct Renderer::Impl {
         b.bytes = mr.size;
         return b;
     }
-    bool share(Sim& sim, int slot) {
-        const auto& b = shared[slot];
-        auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR");
-        VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-        gi.memory = b.mem;
-        gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        HANDLE h;
-        VK(get(dev, &gi, &h));
-        const bool ok = sim.importBuffer(slot, h, b.bytes);
-        CloseHandle(h);
-        return ok;
+    bool exportable(VkBufferUsageFlags usage) const {
+        VkPhysicalDeviceExternalBufferInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+        info.usage = usage;
+        info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkExternalBufferProperties can{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+        vkGetPhysicalDeviceExternalBufferProperties(phys, &info, &can);
+        return can.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     }
+    // Makes a buffer that the solver writes to. False if it couldn't fit
+    bool share(Sim& sim, int slot, uint64_t bytes, VkBufferUsageFlags usage) {
+        Buffer& b = shared[slot];
+        const char* choice = GPU_SEMAPHORES ? nullptr : getenv("SAND_SHARE");
+        if ((!choice || atoi(choice)) && (GPU_SEMAPHORES || exportable(usage))) {
+            b = makeBuffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR");
+            VkMemoryGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+            gi.memory = b.mem;
+            gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+            HANDLE h = nullptr;
+            const VkResult given = get(dev, &gi, &h);
+            if (GPU_SEMAPHORES) VK(given);
+            if (given == VK_SUCCESS) {
+                const bool ok = sim.importBuffer(slot, h, b.bytes);
+                CloseHandle(h);
+                if (ok) return true;
+            }
+            destroy(b);
+        }
+#if !GPU_SEMAPHORES
+        // HIP doesn't say why, so this may be a driver that can't share it. Then every picture goes through system memory
+        b = makeBuffer(bytes, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
+        if (sim.mirrorBuffer(slot, b.map, b.bytes)) return true;
+        destroy(b);
+#endif
+        return false;
+    }
+#if !GPU_SEMAPHORES
+    // Takes over what the solver has written, so that the caches of the GPU don't hold an earlier picture
+    void acquire(VkCommandBuffer c, const View& v) {
+        const int from[2] = {v.split ? kSplitSlot + v.grains : v.grains, kSkinSlot + v.grains};
+        VkBufferMemoryBarrier2 b[2]{};
+        uint32_t n = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (!shared[from[i]].buf || (i && !v.skinIndices)) continue;
+            b[n].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            b[n].dstStageMask = i ? VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+            b[n].dstAccessMask = i ? VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT : VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            b[n].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            b[n].dstQueueFamilyIndex = family;
+            if (shared[from[i]].map) {         // a copy in system memory never belonged to the solver
+                b[n].srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                b[n].srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+                b[n].srcQueueFamilyIndex = b[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            }
+            b[n].buffer = shared[from[i]].buf;
+            b[n++].size = VK_WHOLE_SIZE;
+        }
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.bufferMemoryBarrierCount = n;
+        di.pBufferMemoryBarriers = b;
+        vkCmdPipelineBarrier2(c, &di);
+    }
+#endif
     void destroy(Buffer& b) {
         if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
         if (b.mem) vkFreeMemory(dev, b.mem, nullptr);
@@ -250,6 +304,10 @@ struct Renderer::Impl {
         ii.ppEnabledExtensionNames = ext.data();
         ii.enabledLayerCount = (uint32_t)layers.size();
         ii.ppEnabledLayerNames = layers.data();
+#ifdef SAND_AMD
+        // On a PC with two GPUs, a layer of AMD's driver may only show the other one
+        SetEnvironmentVariableA("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1");
+#endif
         VK(vkCreateInstance(&ii, nullptr, &inst));
         if (window) VK(glfwCreateWindowSurface(inst, window, nullptr, &surface));
 
@@ -260,13 +318,27 @@ struct Renderer::Impl {
         int selected = 0;
         cudaDeviceProp gpu{};
         if (cudaGetDevice(&selected) != cudaSuccess || cudaGetDeviceProperties(&gpu, selected) != cudaSuccess)
-            fail("Cannot connect to the NVIDIA GPU. Update its driver.");
-        for (auto p : devs) {              // CUDA needs the NVIDIA one
+            fail("Cannot connect to the " GPU_VENDOR " GPU. Update its driver.");
+#ifdef SAND_AMD
+        bool listed = false;
+        std::string others;
+#endif
+        for (auto p : devs) {              // the one that simulates
             VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
             VkPhysicalDeviceProperties2 pr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
             vkGetPhysicalDeviceProperties2(p, &pr);
+#ifdef SAND_AMD
+            // HIP has another UUID for it, so this goes by the number that Windows gave it
+            if (!id.deviceLUIDValid || memcmp(gpu.luid, id.deviceLUID, sizeof gpu.luid)) {
+                others += (others.empty() ? "" : ", ") + std::string(pr.properties.deviceName);
+                continue;
+            }
+            listed = true;
+            if (pr.properties.apiVersion < VK_API_VERSION_1_3) continue;
+#else
             if (pr.properties.vendorID != 0x10DE || pr.properties.apiVersion < VK_API_VERSION_1_3) continue;
             if (memcmp(gpu.uuid.bytes, id.deviceUUID, 16)) continue;
+#endif
             phys = p;
             memcpy(uuid, id.deviceUUID, 16);
             name = pr.properties.deviceName;
@@ -274,7 +346,10 @@ struct Renderer::Impl {
             grainLimit = std::min(kMaxIndexedParticles, pr.properties.limits.maxStorageBufferRange / 16u);
             break;
         }
-        if (!phys) fail("The NVIDIA GPU needs Vulkan 1.3. Update its driver and restart Windows.");
+#ifdef SAND_AMD
+        if (!listed) fatal("Vulkan cannot find the GPU of the simulation, %s. Reinstall its driver and restart Windows.\nVulkan only has: %s", gpu.name, others.empty() ? "none" : others.c_str());
+#endif
+        if (!phys) fail("The " GPU_VENDOR " GPU needs Vulkan 1.3. Update its driver and restart Windows.");
         vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
 
         vkGetPhysicalDeviceQueueFamilyProperties(phys, &n, nullptr);
@@ -286,7 +361,7 @@ struct Renderer::Impl {
             if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &ok);
             if (ok && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { family = i; found = true; }
         }
-        if (!found) fail("The NVIDIA GPU cannot draw to this window");
+        if (!found) fail("The " GPU_VENDOR " GPU cannot draw to this window");
 
         float prio = 1;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -299,8 +374,8 @@ struct Renderer::Impl {
         v12.timelineSemaphore = v12.hostQueryReset = VK_TRUE;
         VkPhysicalDeviceFeatures2 feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
         feat.features.independentBlend = VK_TRUE;
-        std::vector<const char*> de = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-                                       VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME};
+        std::vector<const char*> de = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME};
+        if (GPU_SEMAPHORES) de.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
         if (window) de.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feat};
         di.queueCreateInfoCount = 1;
@@ -324,12 +399,14 @@ struct Renderer::Impl {
         vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
     }
     void createShared() {
+#if GPU_SEMAPHORES
         VkExportSemaphoreCreateInfo ex{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         ex.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
         VkSemaphoreTypeCreateInfo ty{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, &ex};
         ty.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ty};
         VK(vkCreateSemaphore(dev, &si, nullptr, &simSem));
+#endif
 
         VkSamplerCreateInfo sa{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sa.magFilter = sa.minFilter = VK_FILTER_LINEAR;
@@ -538,10 +615,14 @@ struct Renderer::Impl {
     // -------------------------------------------------------- size-dependent
     void destroySized() {
         for (auto v : swapView) vkDestroyImageView(dev, v, nullptr);
-        for (auto s : presentSem) vkDestroySemaphore(dev, s, nullptr);
         swapView.clear();
-        presentSem.clear();
         destroy(offscreen);
+    }
+    // The semaphores go after it, because an idle device doesn't mean that the last picture is on the window yet
+    void destroySwap(VkSwapchainKHR old) {
+        if (old) vkDestroySwapchainKHR(dev, old, nullptr);
+        for (auto s : presentSem) vkDestroySemaphore(dev, s, nullptr);
+        presentSem.clear();
     }
     Area shown() const { return area.width > 0 && area.height > 0 ? area : Area{0, 0, (float)out.width, (float)out.height}; }
     bool resize() {
@@ -575,7 +656,7 @@ struct Renderer::Impl {
             ci.oldSwapchain = swap;
             VkSwapchainKHR old = swap;
             VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
-            if (old) vkDestroySwapchainKHR(dev, old, nullptr);
+            destroySwap(old);
             VK(vkGetSwapchainImagesKHR(dev, swap, &n, nullptr));
             swapImg.resize(n);
             VK(vkGetSwapchainImagesKHR(dev, swap, &n, swapImg.data()));
@@ -772,6 +853,9 @@ struct Renderer::Impl {
         };
         auto bind = [&](VkPipeline p) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p); };
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &fr[slot].set, 0, nullptr);
+#if !GPU_SEMAPHORES
+        if (redraw || redrawShadow) acquire(c, v);
+#endif
 
         auto drawColliders = [&](VkPipeline pipeline) {
             if (!colliderVertices) return;
@@ -874,7 +958,7 @@ Renderer::~Renderer() {
     m.destroySized();
     for (Image* i : {&m.color, &m.normal, &m.depth, &m.ao}) m.destroy(*i);
     m.destroy(m.shadow);
-    if (m.swap) vkDestroySwapchainKHR(m.dev, m.swap, nullptr);
+    m.destroySwap(m.swap);
     for (auto& f : m.fr) {
         m.destroy(f.ubo);
         vkDestroyCommandPool(m.dev, f.cmdPool, nullptr);
@@ -891,7 +975,9 @@ Renderer::~Renderer() {
     vkDestroyDescriptorSetLayout(m.dev, m.setLayout, nullptr);
     vkDestroySampler(m.dev, m.linear, nullptr);
     vkDestroySampler(m.dev, m.compare, nullptr);
+#if GPU_SEMAPHORES
     vkDestroySemaphore(m.dev, m.simSem, nullptr);
+#endif
     vkDestroyDevice(m.dev, nullptr);
     if (m.surface) vkDestroySurfaceKHR(m.inst, m.surface, nullptr);
     vkDestroyInstance(m.inst, nullptr);
@@ -923,6 +1009,13 @@ void Renderer::prepareShadows(uint32_t size) {
     d->lastRevision = 0;
 }
 void Renderer::finish() { VK(vkDeviceWaitIdle(d->dev)); }
+void Renderer::closeWindow() {
+    if (!d->window) return;
+    finish();
+    d->destroySized();
+    d->destroySwap(d->swap);
+    d->swap = VK_NULL_HANDLE;
+}
 
 void Renderer::setColliders(const std::vector<Vec3>& triangles) {
     if (triangles.empty() && !d->colliderVertices) return;
@@ -944,10 +1037,9 @@ void Renderer::resizeGrains(Sim& sim, uint32_t count) {
     release(sim, 0);
     d->lastRevision = 0;
     try {
-        for (int i = 0; i < kFrames; ++i) {
-            d->shared[i] = d->makeBuffer(uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-            if (!d->share(sim, i)) throw MemoryError("Not enough graphics memory to draw this many grains.");
-        }
+        for (int i = 0; i < kFrames; ++i)
+            if (!d->share(sim, i, uint64_t(count) * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+                throw MemoryError("Not enough graphics memory to draw this many grains.");
     } catch (...) {
         release(sim, 0);
         throw;
@@ -963,12 +1055,8 @@ bool Renderer::reserve(Sim& sim, int slot, uint64_t bytes) {
     d->destroy(b);
     for (auto& f : d->fr) if (f.bound == slot) f.bound = -1;
     try {
-        b = d->makeBuffer(bytes + bytes / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        return d->share(sim, slot, bytes + bytes / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     } catch (const std::runtime_error&) { return false; }
-    if (d->share(sim, slot)) return true;
-    d->destroy(b);
-    return false;
 }
 void Renderer::release(Sim& sim, int slot) {
     if (!d->shared[slot].buf && !d->shared[slot + 1].buf) return;
@@ -982,6 +1070,9 @@ void Renderer::release(Sim& sim, int slot) {
 }
 uint64_t Renderer::sharedBytes(int slot) const { return d->shared[slot].bytes + d->shared[slot + 1].bytes; }
 
+bool Renderer::copies() const { return std::any_of(d->shared, std::end(d->shared), [](const Buffer& b) { return b.map; }); }
+
+#if GPU_SEMAPHORES
 void* Renderer::semaphoreHandle() {
     auto get = (PFN_vkGetSemaphoreWin32HandleKHR)vkGetDeviceProcAddr(d->dev, "vkGetSemaphoreWin32HandleKHR");
     VkSemaphoreGetWin32HandleInfoKHR gi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
@@ -991,6 +1082,7 @@ void* Renderer::semaphoreHandle() {
     VK(get(d->dev, &gi, &h));
     return h;
 }
+#endif
 
 void Renderer::waitDrawn() { d->wait(d->fr[(d->slot + kFrames - 1) % kFrames]); }
 Renderer::Cost Renderer::cost() const { return d->cost; }
@@ -1031,16 +1123,18 @@ void Renderer::draw(const View& v, uint64_t simValue, ImDrawData* ui) {
 
     VkSemaphoreSubmitInfo wait[2]{}, sig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     for (auto& w : wait) w.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+#if GPU_SEMAPHORES
     wait[0].semaphore = m.simSem;
     wait[0].value = simValue;
     wait[0].stageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+#endif
     wait[1].semaphore = f.acquired;
     wait[1].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkCommandBufferSubmitInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     ci.commandBuffer = f.cmd;
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.waitSemaphoreInfoCount = m.window ? 2 : 1;
-    si.pWaitSemaphoreInfos = wait;
+    si.waitSemaphoreInfoCount = GPU_SEMAPHORES + (m.window ? 1 : 0);
+    si.pWaitSemaphoreInfos = wait + 1 - GPU_SEMAPHORES;
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &ci;
     if (m.window) {

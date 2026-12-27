@@ -308,8 +308,8 @@ bool rigid(const std::string& role) {return role=="collider" || role=="grip";}
 // collider. Without either they last as long as the shot.
 float landingSpeed(const Json& job) {
     const float g=std::abs(job.value("solver",Json::object()).value("gravity",9.81f));
-    const double frames=double(job["end"].get<int>()-job["start"].get<int>())+job["preroll"].get<int>();
-    const float time=float(frames*job["fps"][1].get<double>()/job["fps"][0].get<double>());
+    const double frames=double(job.at("end").get<int>()-job.at("start").get<int>())+job.at("preroll").get<int>();
+    const float time=float(frames*job.at("fps").at(1).get<double>()/job.at("fps").at(0).get<double>());
     float low=job.value("floor",FLT_MAX), launch=0, fall=0, pull=0;
     if(!job.contains("floor")) for(auto& o:job.at("geometry")) if(o.at("role")=="collider") {
         for(auto& k:o.at("poses")) {

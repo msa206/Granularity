@@ -22,6 +22,9 @@
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
 #include <commdlg.h>
+#ifdef SAND_AMD
+#include <dxgi1_4.h>
+#endif
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
@@ -81,6 +84,30 @@ constexpr ImGuiSliderFlags kLog = ImGuiSliderFlags_Logarithmic;
 
 // Graphics memory that no app is using. CUDA on Windows leaves out what other apps take. If a scene
 // needs more than this, Windows keeps moving memory out of the GPU and back, which freezes playback.
+#ifdef SAND_AMD
+static uint64_t unusedGpuMemory() {
+    static IDXGIAdapter3* const adapter = [] {   // the one that simulates
+        IDXGIAdapter3* found = nullptr;
+        int device = 0;
+        cudaDeviceProp gpu{};
+        IDXGIFactory1* factory = nullptr;
+        if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&gpu, device) != cudaSuccess ||
+            FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return found;
+        IDXGIAdapter1* at = nullptr;
+        for (UINT i = 0; !found && SUCCEEDED(factory->EnumAdapters1(i, &at)); ++i) {
+            DXGI_ADAPTER_DESC1 about{};
+            if (SUCCEEDED(at->GetDesc1(&about)) && !memcmp(&about.AdapterLuid, gpu.luid, sizeof about.AdapterLuid))
+                at->QueryInterface(IID_PPV_ARGS(&found));
+            at->Release();
+        }
+        factory->Release();
+        return found;
+    }();
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) || !memory.Budget) return UINT64_MAX / 2;
+    return memory.Budget > memory.CurrentUsage ? memory.Budget - memory.CurrentUsage : 0;
+}
+#else
 static uint64_t unusedGpuMemory() {
     struct Memory { unsigned long long total, free, used; };
     static const HMODULE library = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -97,6 +124,7 @@ static uint64_t unusedGpuMemory() {
                     && !find(bus, &gpu) && !read(gpu, &memory);
     return known ? memory.free : UINT64_MAX / 2;
 }
+#endif
 
 // What the Properties panel shows
 struct Selection {
@@ -198,7 +226,10 @@ struct App : ProjectSettings {
             if (splits(slots) && fineSplit == split) splitGrains(slots);
         });
     }
-    ~App() { sim.finish(); }
+    ~App() {
+        sim.finish();
+        if (renderer) renderer->closeWindow();
+    }
 
     // Material slots that can have a surface around them
     uint32_t wrappable() const {
@@ -323,11 +354,11 @@ struct App : ProjectSettings {
     bool runJob(const std::function<Progress()>& status, Job job, std::atomic<bool>* cancel = nullptr) {
         if (!window) { job(); return true; }
         int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("Cannot select the NVIDIA GPU.");
+        if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("Cannot select the " GPU_VENDOR " GPU.");
         if (cancel) *cancel = false;
         auto task = std::async(std::launch::async, [&] {
             cancelFlag = cancel;
-            if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("Cannot select the NVIDIA GPU.");
+            if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("Cannot select the " GPU_VENDOR " GPU.");
             job();
         });
         auto done = [&] { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; };
@@ -1405,6 +1436,9 @@ struct App : ProjectSettings {
     void draw(Renderer& ren) {
         View v = view();
         if (editing) v.particleRevision = UINT64_MAX;
+#if !GPU_SEMAPHORES
+        sim.await(picture.tick);
+#endif
         ren.draw(v, picture.tick, ImGui::GetDrawData());
     }
     // The 3D view, or the whole window without panels
@@ -1858,7 +1892,11 @@ struct App : ProjectSettings {
                 ImGui::TextDisabled("%s", action);
             }
             ImGui::Separator();
-            ImGui::TextDisabled("Granularity %s", GRANULARITY_VERSION);
+#ifdef SAND_AMD
+            ImGui::TextDisabled("Granularity %s for AMD GPUs", GRANULARITY_VERSION);
+#else
+            ImGui::TextDisabled("Granularity %s for NVIDIA GPUs", GRANULARITY_VERSION);
+#endif
             ImGui::TextDisabled("%s", GRANULARITY_COPYRIGHT);
             ImGui::TextDisabled("GPLv3. No warranty. See the notices folder.");
             ImGui::EndMenu();
@@ -2563,17 +2601,22 @@ struct App : ProjectSettings {
     }
 };
 
-// The monitor plugged into the NVIDIA card: presenting there avoids copying every
-// frame to the other graphics chip.
-static GLFWmonitor* nvidiaMonitor() {
+// The monitor plugged into the card that simulates: presenting there avoids copying every
+// frame to the other graphics chip. A processor with graphics can be from AMD as well.
+static GLFWmonitor* monitorOf(const char* gpu) {
     int n = 0;
     GLFWmonitor** m = glfwGetMonitors(&n);
+#ifdef SAND_AMD
+    for (const char* name : {gpu, "Radeon"})
+#else
+    for (const char* name : {"NVIDIA"})
+#endif
     for (int i = 0; i < n; ++i) {
         const char* adapter = glfwGetWin32Adapter(m[i]);
         DISPLAY_DEVICEA dd{};
         dd.cb = sizeof dd;
         for (DWORD k = 0; EnumDisplayDevicesA(nullptr, k, &dd, 0); ++k)
-            if (!strcmp(dd.DeviceName, adapter) && strstr(dd.DeviceString, "NVIDIA")) return m[i];
+            if (!strcmp(dd.DeviceName, adapter) && strstr(dd.DeviceString, name)) return m[i];
     }
     return glfwGetPrimaryMonitor();
 }
@@ -2668,14 +2711,14 @@ int wmain(int argc, wchar_t** argv) try {
     auto memory = ViewerMemory::detect(hw.total, std::min<uint64_t>(hw.available, unusedGpuMemory()),
                                        ram.ullTotalPhys, std::min(ram.ullAvailPhys, ram.ullAvailPageFile));
     if (!LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
-        fatal("Windows is missing the Vulkan graphics runtime. Reinstall the NVIDIA driver and restart.");
+        fatal("Windows is missing the Vulkan graphics runtime. Reinstall the " GPU_VENDOR " driver and restart.");
     GLFWwindow* window = nullptr;
     if (shot.empty()) {
         if (!glfwInit()) fatal("Cannot start the display. Check the graphics driver and try a local Windows session.");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         int x, y, w, h;
-        glfwGetMonitorWorkarea(nvidiaMonitor(), &x, &y, &w, &h);
+        glfwGetMonitorWorkarea(monitorOf(hw.gpu.name), &x, &y, &w, &h);
         width = std::min(1920, w * 9 / 10);
         height = std::min(1080, h * 9 / 10);
         window = glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr);
@@ -2701,11 +2744,15 @@ int wmain(int argc, wchar_t** argv) try {
 
     {
         Renderer ren(window, width, height);
+#ifndef SAND_AMD
         if (!Sim::selectDevice(ren.deviceUuid())) fatal("Cannot share graphics memory with %s. Update the NVIDIA driver.", ren.deviceName());
+#endif
         auto app = std::make_unique<App>();
+#if GPU_SEMAPHORES
         HANDLE sem = ren.semaphoreHandle();
         app->sim.importSemaphore(sem);
         CloseHandle(sem);
+#endif
         app->renderer = &ren;
         app->window = window;
         app->title = title;
@@ -2911,7 +2958,7 @@ int wmain(int argc, wchar_t** argv) try {
             if (!saveFile.empty()) app->saveProject(saveFile);
             bool ok = ren.savePng(shot);
             if (!ok) fatal("Cannot save the PNG. Check the folder and free disk space.");
-            printf("%s %s, drawing %.2f ms\n", ok ? "wrote" : "FAILED to write", shot.c_str(), drawMs);
+            printf("%s %s, drawing %.2f ms%s\n", ok ? "wrote" : "FAILED to write", shot.c_str(), drawMs, ren.copies() ? ", with copies of the grains" : "");
         }
         app->sim.finish();
         if (io.IniFilename) ImGui::SaveIniSettingsToDisk(io.IniFilename);

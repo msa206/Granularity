@@ -12,6 +12,12 @@ build. For a release build, run these commands in PowerShell.
     $version = (Get-Content blender\granularity\version.py | Select-String '^VERSION = "(.+)"').Matches.Groups[1].Value
     .\scripts\native.bat $vs build $version
 
+For AMD GPUs, install AMD's HIP SDK or ROCm for Windows, version 7 or newer,
+in place of the CUDA Toolkit. Set HIP_PATH to its folder and run
+.\scripts\build-amd.bat, which builds into build\amd. For a release build, use
+the commands above and end the last one with build\amd $version $env:HIP_PATH
+in place of build $version.
+
 App       build\bin\sand-sim.exe
 GPU tests ctest --test-dir build --output-on-failure
 

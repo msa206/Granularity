@@ -243,6 +243,18 @@ struct ParticleSample {
     uint32_t material, source;
 };
 static_assert(sizeof(ParticleSample) == 40);
+#ifdef SAND_AMD                            // what HIP calls them
+#define CUevent_st ihipEvent_t
+#define CUstream_st ihipStream_t
+#endif
+// Whether the solver can signal the semaphores that Vulkan waits for. HIP can't, so there the CPU waits
+#ifndef GPU_SEMAPHORES
+#ifdef SAND_AMD
+#define GPU_SEMAPHORES 0
+#else
+#define GPU_SEMAPHORES 1
+#endif
+#endif
 struct CUevent_st;
 struct CUstream_st;
 
@@ -310,7 +322,9 @@ public:
     Sim(const Sim&) = delete;
     Sim& operator=(const Sim&) = delete;
 
+#ifndef SAND_AMD
     static bool selectDevice(const uint8_t uuid[16]);   // match the Vulkan device
+#endif
 
     void load(const Scene& scene, bool trackIdentity = false, ViewerStorage storage = {});
     void releaseScene();
@@ -356,8 +370,14 @@ public:
     static constexpr int kSharedBuffers = 6;
     bool importBuffer(int slot, void* win32Handle, uint64_t bytes); // false if the buffer couldn't fit
     void detachBuffer(int slot);
-    void* sharedBuffer(int slot) const;                  // where CUDA writes to it
+    void* sharedBuffer(int slot) const;                  // where the solver writes to it
+#if GPU_SEMAPHORES
     void importSemaphore(void* win32Handle);
+#else
+    // For a GPU driver that can't share the buffer: signal() then copies it to this memory. False if it couldn't fit
+    bool mirrorBuffer(int slot, void* memory, uint64_t bytes);
+    void await(uint64_t value);                          // until the GPU has reached this signal
+#endif
     // Equal revisions mean identical particle data, colors and hidden material slots.
     uint64_t revision(const SimParams& p, ColorMode mode, uint32_t hidden = 0);
     uint64_t revision() const;

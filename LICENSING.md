@@ -60,6 +60,8 @@ with this additional permission.
 - Microsoft Visual C++ 2022 release runtime (libcmt.lib, libcpmt.lib,
   libvcruntime.lib and delayimp.lib).
 - Microsoft Windows SDK Universal CRT (libucrt.lib).
+- AMD HIP runtime (amdhip64_6.dll or amdhip64_7.dll) supplied with
+  AMD's graphics driver.
 
 You need not provide source for the listed runtime components.
 All GPLv3 requirements for Granularity itself, including providing

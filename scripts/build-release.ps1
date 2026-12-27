@@ -5,6 +5,8 @@ param(
     [string]$VulkanSdk = $env:VULKAN_SDK,
     [string]$Blender = "$env:ProgramFiles\Blender Foundation\Blender 4.5\blender.exe",
     [string]$Blender52 = "$env:ProgramFiles\Blender Foundation\Blender 5.2\blender.exe",
+    [string]$Hip = $env:HIP_PATH,
+    [switch]$NoAmd,
     [switch]$BuildOnly
 )
 
@@ -33,6 +35,12 @@ try {
     if (!$VulkanSdk -or !(Test-Path "$VulkanSdk\Bin\glslc.exe")) { throw "Supply -VulkanSdk with a Vulkan SDK including glslc." }
     $env:VULKAN_SDK = $VulkanSdk
     if (!(Test-Path "$env:CUDA_PATH_V13_2\bin\nvcc.exe")) { throw "Install CUDA Toolkit 13.2." }
+    if (!$NoAmd) {
+        if (!$Hip -or !(Test-Path -LiteralPath "$Hip\lib\amdhip64.lib")) {
+            throw "Supply AMD's HIP SDK or ROCm for Windows using -Hip, or leave out the AMD version with -NoAmd."
+        }
+        $Hip = (Resolve-Path -LiteralPath $Hip).ProviderPath.TrimEnd('\')
+    }
     if (!$BuildOnly) {
         if (!(Test-Path -LiteralPath $Blender)) { throw "Supply Blender 4.5 LTS using -Blender." }
         $info = & $Blender --version
@@ -50,19 +58,26 @@ try {
     try {
         & ".\scripts\native.bat" $vs ".." $Version
         if ($LASTEXITCODE) { throw "Native build failed." }
+        if (!$NoAmd) {
+            & ".\scripts\native.bat" $vs "..\amd" $Version $Hip
+            if ($LASTEXITCODE) { throw "AMD build failed." }
+        }
     } finally {
         Pop-Location
     }
     $notice = Get-Content -LiteralPath "$build\source\LICENSING.md" -Encoding UTF8 |
         Where-Object { $_.StartsWith('Copyright (c) ') } | Select-Object -First 1
-    foreach ($exe in "sand-sim.exe", "sand-bake.exe") {
-        $binary = Get-Item -LiteralPath "$build\bin\$exe"
+    $programs = "bin\sand-sim.exe", "bin\sand-bake.exe"
+    if (!$NoAmd) { $programs += "amd\bin\sand-sim.exe", "amd\bin\sand-bake.exe" }
+    foreach ($exe in $programs) {
+        $binary = Get-Item -LiteralPath "$build\$exe"
         if (!$notice -or $binary.VersionInfo.LegalCopyright -cne $notice) {
             throw "Missing or incorrect copyright notice in $exe"
         }
     }
     $options = @()
     if ($BuildOnly) { $options += "--build-only" }
+    if ($NoAmd) { $options += "--no-amd" }
     python scripts/release.py $build $Version $Blender $Blender52 @options
     if ($LASTEXITCODE) { throw "Validation failed. Inspect $build and its logs." }
 } finally {

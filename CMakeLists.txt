@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.29)
+option(SAND_AMD "Build for AMD GPUs with HIP. Needs a build folder of its own." OFF)
 set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "Local default. Release builds specify all targets.")
-project(Granularity LANGUAGES C CXX CUDA)
+if(SAND_AMD)
+  project(Granularity LANGUAGES C CXX)
+else()
+  project(Granularity LANGUAGES C CXX CUDA)
+endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(USE_MSVC_RUNTIME_LIBRARY_DLL OFF CACHE BOOL "" FORCE)
 set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
@@ -20,13 +25,52 @@ set(CMAKE_CUDA_STANDARD 20)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-find_package(CUDAToolkit REQUIRED)
-
-add_library(sim STATIC src/sim.cu src/surface.cu src/split.cu src/scene.cpp src/fatal.cpp)
+set(gpu_sources src/sim.cu src/surface.cu src/split.cu)
+if(SAND_AMD)
+  # AMD's compiler makes the files with kernels and Visual C++ the rest
+  set(ROCM_PATH "$ENV{HIP_PATH}" CACHE PATH "AMD's HIP SDK or ROCm for Windows")
+  file(TO_CMAKE_PATH "${ROCM_PATH}" rocm)
+  # All that HIP runs on in Windows: RX 5000, 6000, 7000 and 9000, and the processors with such graphics.
+  # Hardware::supported() goes by these families. Code objects of version 5 run with HIP 6 and 7,
+  # the two that drivers have
+  set(SAND_AMD_TARGETS gfx1010 gfx1011 gfx1012 gfx1030 gfx1031 gfx1032 gfx1034 gfx1035 gfx1036 gfx1100 gfx1101 gfx1102 gfx1103
+    gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201 CACHE STRING "GPUs to build for")
+  find_program(AMD_CLANG clang++ PATHS "${rocm}/lib/llvm/bin" "${rocm}/bin" NO_DEFAULT_PATH REQUIRED)
+  find_library(AMD_HIP amdhip64 PATHS "${rocm}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_path(AMD_BITCODE ocml.bc PATHS "${rocm}/lib/llvm/amdgcn/bitcode" "${rocm}/amdgcn/bitcode" NO_DEFAULT_PATH REQUIRED)
+  list(TRANSFORM SAND_AMD_TARGETS PREPEND --offload-arch= OUTPUT_VARIABLE amd_targets)
+  # What CUDA's fast math does for single kernels: denormals are zero and divisions are quicker. Nothing here
+  # may reorder a sum, because kernels that must round alike would no longer do so.
+  set(amd_flags -x hip ${amd_targets} --offload-jobs=6 -mcode-object-version=5 -std=c++20 -O3
+    "--rocm-path=${rocm}" "--rocm-device-lib-path=${AMD_BITCODE}" "-I${rocm}/include" "-I${CMAKE_CURRENT_SOURCE_DIR}/src" -DSAND_AMD -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DNDEBUG
+    -fms-runtime-lib=static "-fms-compatibility-version=${CMAKE_CXX_COMPILER_VERSION}"
+    -fgpu-flush-denormals-to-zero -fno-hip-fp32-correctly-rounded-divide-sqrt -munsafe-fp-atomics
+    -Wall -Wno-unused-function -Wno-unused-value)
+  set(gpu_objects "")
+  foreach(source IN LISTS gpu_sources)
+    get_filename_component(name ${source} NAME)
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/amd/${name}.obj")
+    add_custom_command(OUTPUT "${object}"
+      COMMAND "${AMD_CLANG}" ${amd_flags} -MD -MF "${object}.d" -MT "${object}" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${object}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" DEPFILE "${object}.d" COMMENT "Building ${source} for AMD GPUs" VERBATIM)
+    list(APPEND gpu_objects "${object}")
+  endforeach()
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/amd")
+  add_library(amd-runtime OBJECT src/amd_runtime.cpp)
+  add_library(sim STATIC ${gpu_objects} src/scene.cpp src/fatal.cpp)
+  add_compile_definitions(SAND_AMD)
+  target_include_directories(sim SYSTEM PUBLIC "${rocm}/include")
+  target_link_options(sim INTERFACE /DELAYLOAD:amdhip64_7.dll)
+  # As an object, because the hook in it must win over the empty one in delayimp
+  target_link_libraries(sim PUBLIC "${AMD_HIP}" delayimp dxgi INTERFACE $<TARGET_OBJECTS:amd-runtime>)
+else()
+  find_package(CUDAToolkit REQUIRED)
+  add_library(sim STATIC ${gpu_sources} src/scene.cpp src/fatal.cpp)
+  target_compile_options(sim PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math -Xcompiler=/Zc:preprocessor -Xcompiler=/EHsc>)
+  target_link_libraries(sim PUBLIC CUDA::cudart_static)
+endif()
 target_include_directories(sim PUBLIC src)
-target_compile_options(sim PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math -Xcompiler=/Zc:preprocessor -Xcompiler=/EHsc>)
-target_link_libraries(sim PUBLIC CUDA::cudart_static)
 
 add_executable(sand-bench src/bench.cpp)
 target_link_libraries(sand-bench PRIVATE sim)
@@ -87,6 +131,9 @@ if(NOT GRANULARITY_COPYRIGHT)
 endif()
 function(stamp target component)
   target_compile_definitions(${target} PRIVATE GRANULARITY_COPYRIGHT="${GRANULARITY_COPYRIGHT}")
+  if(SAND_AMD)
+    string(APPEND component " for AMD GPUs")      # both versions have the same file names
+  endif()
   set(icon "")
   if(ARGC GREATER 2)
     set(icon "GLFW_ICON ICON \"${CMAKE_CURRENT_SOURCE_DIR}/${ARGV2}\"")   # GLFW looks for this name
@@ -115,12 +162,15 @@ add_executable(sand-bake src/bake.cpp src/wrap.cpp src/upres.cpp src/outline.cpp
 stamp(sand-bake "Simulation Worker")
 target_include_directories(sand-bake PRIVATE third_party)
 target_link_libraries(sand-bake PRIVATE sim bcrypt Alembic::Alembic)
-set(worker_inputs src/hardware.h src/cancel.h src/gpu.cuh src/work.cuh src/tasks.cuh src/grids.cuh src/sim.cu src/sim.h src/surface.cu src/surface.h src/lattice.cuh src/solids.cuh src/flesh.h src/outline.cpp src/outline.h src/take.h src/wrap.cpp src/wrap.h src/split.cu src/split.h src/upres.cpp src/upres.h src/scene.cpp src/scene.h src/bake.cpp src/alembic.cpp src/catalog.h src/shot.cpp src/shot.h src/colliders.cuh src/constitutive.h src/state_io.h src/checkpoint.cuh src/past.cuh)
+set(worker_inputs src/hardware.h src/cancel.h src/gpu_api.h src/gpu.cuh src/work.cuh src/tasks.cuh src/grids.cuh src/sim.cu src/sim.h src/surface.cu src/surface.h src/lattice.cuh src/solids.cuh src/flesh.h src/outline.cpp src/outline.h src/take.h src/wrap.cpp src/wrap.h src/split.cu src/split.h src/upres.cpp src/upres.h src/scene.cpp src/scene.h src/bake.cpp src/alembic.cpp src/catalog.h src/shot.cpp src/shot.h src/colliders.cuh src/constitutive.h src/state_io.h src/checkpoint.cuh src/past.cuh)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${worker_inputs})
 foreach(input IN LISTS worker_inputs)
   file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${input}" part)
   string(APPEND worker_hash "${part}")
 endforeach()
+if(SAND_AMD)
+  string(APPEND worker_hash "AMD")         # its results can differ in the last digit
+endif()
 string(SHA256 worker_hash "${worker_hash}")
 target_compile_definitions(sand-bake PRIVATE SAND_BUILD="${worker_hash}")
 
@@ -165,15 +215,26 @@ foreach(name file IN ZIP_LISTS blender_names blender_files)
   string(APPEND blender_builder "static constexpr char ${name}[] = R\"GRAN(${text})GRAN\";\n")
 endforeach()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/blender_builder.h" CONTENT "${blender_builder}")
-add_executable(sand-sim src/main.cpp src/timeline.cpp src/renderer.cpp src/particle_ui.cpp src/ui.cpp src/progress.cpp src/export_blender.cpp src/export_skins.cpp
+set(viewer_sources src/timeline.cpp src/renderer.cpp src/particle_ui.cpp src/ui.cpp src/progress.cpp src/export_blender.cpp src/export_skins.cpp
   ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
   ${IMGUI}/backends/imgui_impl_glfw.cpp ${IMGUI}/backends/imgui_impl_vulkan.cpp)
+add_executable(sand-sim src/main.cpp ${viewer_sources})
 target_include_directories(sand-sim PRIVATE ${IMGUI} ${IMGUI}/backends third_party "${CMAKE_CURRENT_BINARY_DIR}")
 # A window program: no console that takes the app down when it is closed
 set_target_properties(sand-sim PROPERTIES WIN32_EXECUTABLE TRUE)
 stamp(sand-sim "Viewer" src/granularity.ico)
 target_link_options(sand-sim PRIVATE /ENTRY:wmainCRTStartup /DELAYLOAD:vulkan-1.dll)
 target_link_libraries(sand-sim PRIVATE particle-tools sim glfw Vulkan::Vulkan delayimp comdlg32 comctl32)
+
+# The app once more, with a test that presses its controls. src/ui_test.cpp includes src/main.cpp
+add_executable(sand-check-ui src/ui_test.cpp ${viewer_sources})
+target_include_directories(sand-check-ui PRIVATE ${IMGUI} ${IMGUI}/backends third_party "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(sand-check-ui PRIVATE /FIui_test_config.h)
+target_compile_definitions(sand-check-ui PRIVATE GRANULARITY_COPYRIGHT="${GRANULARITY_COPYRIGHT}")
+target_link_options(sand-check-ui PRIVATE /DELAYLOAD:vulkan-1.dll)
+target_link_libraries(sand-check-ui PRIVATE particle-tools sim glfw Vulkan::Vulkan delayimp comdlg32 comctl32)
+add_test(NAME interface COMMAND sand-check-ui)
+set_tests_properties(interface PROPERTIES LABELS GPU)
 
 file(GLOB SHADERS CONFIGURE_DEPENDS shaders/*.vert shaders/*.frag)
 file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS shaders/*.glsl)
@@ -187,6 +248,7 @@ foreach(src IN LISTS SHADERS)
     COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -mfmt=c "${src}" -o "${spv}"
     DEPENDS "${src}" ${SHADER_INCLUDES} VERBATIM)
   target_sources(sand-sim PRIVATE "${spv}")
+  target_sources(sand-check-ui PRIVATE "${spv}")
   string(APPEND shader_table "static const uint32_t ${symbol}[] =\n#include \"${name}.inc\"\n;\n"
     "if (!strcmp(file, \"${name}.spv\")) { ci.pCode = ${symbol}; ci.codeSize = sizeof(${symbol}); }\n")
 endforeach()

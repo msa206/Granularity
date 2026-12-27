@@ -20,7 +20,7 @@
 #include "shot.h"
 #include "split.h"
 #include "take.h"
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,7 +34,7 @@ float dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 Vec3 cross(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 void gpu(cudaError_t e) {
     if (e == cudaErrorMemoryAllocation) { cudaGetLastError(); throw std::runtime_error("Too little free GPU memory"); }
-    if (e != cudaSuccess) throw std::runtime_error(std::string("The graphics card stopped. Update your NVIDIA driver. ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("The graphics card stopped. Update your " GPU_VENDOR " driver. ") + cudaGetErrorString(e));
 }
 Json parse(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);

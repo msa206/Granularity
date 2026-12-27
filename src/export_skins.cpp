@@ -5,7 +5,7 @@
 #include "export_skins.h"
 #include "catalog.h"
 #include "viewer.h"
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 #include <cmath>
 #include <map>
 #include <stdexcept>

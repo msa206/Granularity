@@ -13,8 +13,14 @@
 #include "grids.cuh"
 #include "lattice.cuh"
 
+#ifdef SAND_AMD
+#include <hipcub/device/device_select.hpp>
+#include <rocprim/iterator/counting_iterator.hpp>
+namespace thrust = rocprim;                // both have a counting_iterator
+#else
 #include <cub/device/device_select.cuh>
 #include <thrust/iterator/counting_iterator.h>
+#endif
 #include <numbers>
 #include <random>
 #undef near                                // Windows has these from the time of 16 bits
@@ -120,7 +126,7 @@ __global__ void kExtent(SplitG g, const float4* __restrict__ pos, long long* sum
         if (most < 30000) { v[0] = c.x; v[1] = c.y; v[2] = c.z; one = 1; }
     }
     long long s[7] = {one, v[0], v[1], v[2], (long long)v[0] * v[0], (long long)v[1] * v[1], (long long)v[2] * v[2]};
-    for (int j = 16; j; j /= 2) for (long long& x : s) x += __shfl_down_sync(~0u, x, j);
+    for (int j = 16; j; j /= 2) for (long long& x : s) x += __shfl_down_sync(kAllLanes, x, j);
     if (threadIdx.x % 32 == 0) for (int k = 0; k < 7; ++k) atomicAdd((unsigned long long*)sums + k, (unsigned long long)s[k]);
 }
 __global__ void kCount(SplitG g, const float4* __restrict__ pos, uint32_t* __restrict__ cell, uint32_t* __restrict__ slot, uint32_t* start) {
@@ -520,8 +526,8 @@ __global__ void kWeigh(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points,
         left[d] = (uint8_t)byte;
         if (byte) { filled += part * part * part; ++many; }
     }
-    for (int j = 16; j; j /= 2) filled += __shfl_down_sync(~0u, filled, j);
-    filled = __shfl_sync(~0u, filled, 0);
+    for (int j = 16; j; j /= 2) filled += __shfl_down_sync(kAllLanes, filled, j);
+    filled = __shfl_sync(kAllLanes, filled, 0);
     // What is still too much leaves gaps between them
     if (filled > g.full) {
         const float share = 1.04f * g.full / filled - 0.02f;
@@ -532,7 +538,7 @@ __global__ void kWeigh(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points,
             many += left[d] != 0;
         }
     }
-    for (int j = 16; j; j /= 2) many += __shfl_down_sync(~0u, many, j);
+    for (int j = 16; j; j /= 2) many += __shfl_down_sync(kAllLanes, many, j);
     if (!lane) counts[job] = many;
 }
 DEV float4 grainAt(const SplitG& g, float3 at, float radius, uint32_t parent, uint32_t id, uint32_t number) {
@@ -556,7 +562,7 @@ __global__ void kEmit(SplitG g, uint32_t begin, uint32_t jobs, uint32_t points, 
     left += (size_t)job * points;
     uint32_t done = first[job];
     for (uint32_t d = lane; d - lane < points; d += 32) {
-        const uint32_t part = d < points ? left[d] : 0, used = __ballot_sync(~0u, part != 0);
+        const uint32_t part = d < points ? left[d] : 0, used = (uint32_t)__ballot_sync(kAllLanes, part != 0);
         if (part) {
             float3 at;
             float free;

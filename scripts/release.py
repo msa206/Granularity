@@ -15,7 +15,10 @@ from source_bundle import PARTS, SOURCE, addon_sources, verify as verify_source
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("Granularity-Windows.zip", "Granularity-Blender.zip", "Granularity-Examples.zip")
+AMD_PACKAGES = ("Granularity-Windows-AMD.zip", "Granularity-Blender-AMD.zip")
 SMS = [75, 80, 86, 89, 90, 100, 120]
+CHIPS = ["gfx" + chip for chip in ("1010 1011 1012 1030 1031 1032 1034 1035 1036 1100 1101 1102 1103 "
+                                   "1150 1151 1152 1153 1200 1201").split()]
 
 
 def run(*cmd, **kwargs):
@@ -31,13 +34,16 @@ def text(path):
     return Path(path).read_text(encoding="utf8")
 
 
-def notices(viewer):
+def notices(viewer, amd=False):
     third = ROOT / "third_party"
     result = {"GPL-3.0.txt": text(ROOT / "LICENSE"),
               "Granularity.txt": text(ROOT / "LICENSING.md"),
-              "CCCL.txt": text(third / "notices/CCCL-3.2.0.txt"),
               "Microsoft-STL.txt": text(third / "notices/Microsoft-STL-17.14.txt"),
               "Dependencies.txt": text(ROOT / "THIRD_PARTY.txt")}
+    if amd:
+        result["AMD.txt"] = text(third / "notices/AMD-ROCm-10.2.txt")
+    else:
+        result["CCCL.txt"] = text(third / "notices/CCCL-3.2.0.txt")
     if viewer:
         mit = text(third / "imgui/LICENSE.txt")
         result.update({"GLFW.txt": text(third / "glfw/LICENSE.md"),
@@ -87,12 +93,13 @@ def archive(path, entries, *, addon=False):
     print("Verified", path, len(entries), "files")
 
 
-def linked_libraries(path, role):
+def linked_libraries(path, role, amd=False):
     # MSVC maps attribute symbols to library:member.obj. Import tables alone
     # cannot show which static runtimes contributed code.
     members = re.findall(rb"(?im)\s([a-z0-9_.-]+):\S+\.obj\s*$", path.read_bytes())
     libraries = {name.decode("ascii").lower() for name in members}
-    expected = {"sim", "cudart_static", "libcmt", "libcpmt", "libucrt", "libvcruntime"}
+    # AMD's runtime is a part of the graphics driver. delayimp loads it.
+    expected = {"sim", "delayimp" if amd else "cudart_static", "libcmt", "libcpmt", "libucrt", "libvcruntime"}
     if role == "viewer":
         expected.update({"glfw3", "delayimp"})
     elif role == "worker":
@@ -102,21 +109,28 @@ def linked_libraries(path, role):
     return sorted(libraries)
 
 
-def audit(build, version):
+def audit(build, version, amd=False):
     bins = build / "bin"
     imports = {}
     static_libraries = {}
     for role, exe in (("viewer", "sand-sim.exe"), ("worker", "sand-bake.exe")):
-        static_libraries[role] = linked_libraries(build / Path(exe).with_suffix(".map"), role)
+        static_libraries[role] = linked_libraries(build / Path(exe).with_suffix(".map"), role, amd)
         deps = re.findall(r"(?im)^\s*([\w.-]+\.dll)\s*$", text(build / (role + "-imports.txt")).lower())
         allowed = {"kernel32.dll", "user32.dll"}
         if role == "viewer":
             allowed.update(["vulkan-1.dll", "shell32.dll", "imm32.dll", "gdi32.dll", "comdlg32.dll", "comctl32.dll"])
         else:
             allowed.add("bcrypt.dll")
+        if amd:
+            allowed.update(["amdhip64_7.dll"] + ["dxgi.dll"] * (role == "viewer"))
         if not deps or set(deps) - allowed:
             raise ValueError(f"Review runtime imports for {exe}: {deps}")
         imports[role] = deps
+        if amd:
+            found = set(re.findall(rb"amdgcn-amd-amdhsa--(gfx[0-9a-f]+)", (bins / exe).read_bytes()))
+            if sorted(chip.decode() for chip in found) != CHIPS:
+                raise ValueError(f"Missing or unknown AMD chips in {exe}")
+            continue
         for kind, expected in (("elf", SMS), ("ptx", [90, 120])):
             raw = subprocess.check_output([Path(os.environ["CUDA_PATH_V13_2"]) / "bin/cuobjdump.exe",
                                            "--list-" + kind, bins / exe])
@@ -125,17 +139,17 @@ def audit(build, version):
     identity = json.loads(subprocess.check_output([bins / "sand-bake.exe", "--version"]))
     if identity["version"] != version or identity["protocol"] != 1:
         raise ValueError("Unexpected worker identity")
-    return dict(version=version, worker=identity, native=SMS, ptx=[90, 120], imports=imports,
-                static_libraries=static_libraries)
+    code = dict(chips=CHIPS) if amd else dict(native=SMS, ptx=[90, 120])
+    return dict(version=version, worker=identity, **code, imports=imports, static_libraries=static_libraries)
 
 
-def binaries(build, output, version):
-    windows, addon, _ = PACKAGES
+def binaries(build, output, version, amd=False):
+    windows, addon = AMD_PACKAGES if amd else PACKAGES[:2]
     archive(output / windows, {"Granularity.exe": (build / "bin/sand-sim.exe").read_bytes(),
-                               "Start here.txt": text(ROOT / "docs/WINDOWS.txt").encode(), **notices(True)})
+                               "Start here.txt": text(ROOT / "docs/WINDOWS.txt").encode(), **notices(True, amd)})
     files = addon_sources(ROOT, version)
     files["bin/sand-bake.exe"] = (build / "bin/sand-bake.exe").read_bytes()
-    files.update(notices(False))
+    files.update(notices(False, amd))
     archive(output / addon, {"granularity/" + name: data for name, data in files.items()}, addon=True)
 
 
@@ -158,7 +172,7 @@ def isolated(profile):
     if not profile.is_relative_to(ROOT / "build"):
         raise ValueError("Test profiles belong under build")
     env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("BLENDER", "CUDA", "VK_", "VULKAN", "PYTHON", "CMAKE", "VS", "GRANULARITY", "SANDSIM"))}
+        ("BLENDER", "CUDA", "HIP", "ROCM", "VK_", "VULKAN", "PYTHON", "CMAKE", "VS", "GRANULARITY", "SANDSIM"))}
     env["PATH"] = os.pathsep.join([os.environ["SystemRoot"] + r"\System32", os.environ["SystemRoot"]])
     for key, name in (("BLENDER_USER_CONFIG", "config"), ("BLENDER_USER_SCRIPTS", "scripts"),
                       ("BLENDER_USER_EXTENSIONS", "extensions"), ("BLENDER_USER_DATAFILES", "datafiles"),
@@ -218,6 +232,13 @@ def report(output, info):
                       "reopened eight sources and checked the worker version mismatch path. "
                       "Rendered the relocated project and the bundled pour on the CPU with the worker removed. "
                       "Removed the add-on and confirmed unchanged project and cache hashes.", ""])
+    if "amd" in info:
+        gpu = checks["amd"]["gpu"]
+        lines.extend(["## AMD version", "",
+                      "Verified the executable imports, the chips it has code for and the ZIP contents. " +
+                      (f"Rendered, simulated, baked and used the add-on in the same way on {gpu}." if gpu else
+                       "This computer has no AMD GPU. Both programs started and said so, and nothing was simulated. "
+                       "Test these ZIPs on an AMD GPU before publishing them."), ""])
     lines.extend(["## Scope", "", "These are automated checks on the build computer. They do not certify "
                   "other GPU models, physical drives, an earlier release upgrade, clean Windows, "
                   "a disconnected network, unsigned download prompts, or the time a first-time artist takes."])
@@ -231,6 +252,7 @@ def main():
     cli.add_argument("blender", type=Path)
     cli.add_argument("blender52", type=Path)
     cli.add_argument("--build-only", action="store_true")
+    cli.add_argument("--no-amd", action="store_true", help="Leave out the AMD version, which is in BUILD/amd")
     args = cli.parse_args()
     build, version = args.build.resolve(), args.version
     if not __debug__:
@@ -240,10 +262,16 @@ def main():
     output = build / "packages"
     output.mkdir()
     info = audit(build, version)
+    packages = [*PACKAGES, SOURCE]
+    if not args.no_amd:
+        info["amd"] = audit(build / "amd", version, amd=True)
+        packages[2:2] = AMD_PACKAGES
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests/release")
     env = dict(os.environ, GRANULARITY_WORKER=str(build / "bin/sand-bake.exe"))
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests/vfx", "-p", "test_package.py", env=env)
     binaries(build, output, version)
+    if not args.no_amd:
+        binaries(build / "amd", output, version, amd=True)
     verify_source(build, version)
     shutil.copyfile(build / SOURCE, output / SOURCE)
     if args.build_only:
@@ -259,11 +287,13 @@ def main():
     samples(build / "examples", output)
     from validate import validate
     info["validation"] = validate(build, output, [args.blender, args.blender52])
+    if not args.no_amd:
+        info["validation"]["amd"] = validate(build, output, [args.blender, args.blender52], amd=True)
     info["licensing"] = {"first_party_code": "GPL-3.0-only", "example_assets": "CC0-1.0",
                          "native_linking_permission": "GPLv3 section 7, see LICENSING.md in the source archive",
                          "source": SOURCE}
     info["packages"] = {}
-    for name in (*PACKAGES, SOURCE):
+    for name in packages:
         data = (output / name).read_bytes()
         info["packages"][name] = {"bytes": len(data), "sha256": sha(data)}
     (output / "manifest.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf8")

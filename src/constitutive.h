@@ -3,7 +3,7 @@
 
 // Version-one experimental material laws. Also compiled into the CPU
 // characterization tests. All strains are engineering strains, time in seconds.
-#ifdef __CUDACC__
+#if defined __CUDACC__ || defined __HIP__
 #define SAND_LAW __host__ __device__ __forceinline__
 #else
 #define SAND_LAW inline

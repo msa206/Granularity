@@ -2,7 +2,7 @@
 
 ## Run your first simulation
 
-[Download Granularity for Windows](../README.md#download-the-alpha), extract the ZIP and double-click **Granularity.exe**.
+[Download Granularity for Windows](../README.md#download-the-alpha) for your NVIDIA or AMD graphics card, extract the ZIP and double-click **Granularity.exe**.
 
 - Press **2** and left-drag to push a ball through the sand.
 - Press **3** and hold the left mouse button to pour. Scroll to change the height.
@@ -85,7 +85,7 @@ Use **Playback → Play Full** to replay all baked particles.
 
 Raise **Upres** to show and render many small grains in place of each baked one. At 100, a bake of 10,000 grains looks like a million. It works on finished bakes and doesn't change them.
 
-Your graphics card makes the small grains for each frame, which takes a fraction of a second. If it can't, the processor does and the panel tells you why. That looks the same but is slower. It happens without a supported NVIDIA graphics card, or if a collider changes its shape.
+Your graphics card makes the small grains for each frame, which takes a fraction of a second. If it can't, the processor does and the panel tells you why. That looks the same but is slower. It happens without a supported graphics card, or if a collider changes its shape.
 
 The small grains follow the baked ones, so the shape and motion of a pile stay the same. Bake more grains if you need finer detail in how it moves. The most is 1,000 for each grain and 20 million in total.
 
@@ -136,7 +136,9 @@ Extract the [examples](../README.md#example-gallery). Open **Ready to play → P
 
 | Problem | Fix |
 | --- | --- |
-| GPU or Vulkan error | Update your NVIDIA driver and restart Windows. |
+| No NVIDIA GPU or no AMD GPU found | Get [the version for your graphics card](../README.md#download-the-alpha). NVIDIA and AMD have separate downloads. |
+| GPU or Vulkan error | Update your graphics driver and restart Windows. |
+| Crashes on an AMD graphics card | Install the latest AMD Software: Adrenalin Edition. The drivers from January to March 2026 can crash if your PC has a Radeon card and a Ryzen processor with graphics. |
 | Out of memory on startup | Close other apps and start Granularity by itself. To try a small scene without recording the timeline, run `Granularity.exe --low-memory 1 --grains 10000 --timeline 0` from Command Prompt in the extracted folder. |
 | Out of GPU memory | Lower **Grains** in Granularity or **Target particles** in Blender. |
 | Worker missing or outdated | Clear **Advanced worker override** in the add-on preferences. Run **Test Installation** from the gear menu. |

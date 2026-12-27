@@ -1,7 +1,7 @@
 #include "timeline.h"
 #include "fatal.h"
 
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 #define NOMINMAX
 #include <windows.h>
 
@@ -13,7 +13,7 @@
 #include <utility>
 
 static void check(cudaError_t e) {
-    if (e != cudaSuccess) fatal("The timeline stopped. Update your NVIDIA driver and try fewer grains.\n%s", cudaGetErrorString(e));
+    if (e != cudaSuccess) fatal("The timeline stopped. Update your " GPU_VENDOR " driver and try fewer grains.\n%s", cudaGetErrorString(e));
 }
 static uint64_t freeMemory() {
     MEMORYSTATUSEX ram{sizeof ram};
