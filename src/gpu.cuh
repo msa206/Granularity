@@ -2,8 +2,13 @@
 // name of the file for error messages, before including this.
 #pragma once
 #include "fatal.h"
+#include "gpu_api.h"
 
+#ifdef SAND_AMD
+#include <hip/hip_runtime.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -18,8 +23,8 @@ static void check(cudaError_t e, const char* what, int line) {
     if (e == cudaErrorMemoryAllocation)
         fatal("Graphics memory ran out. Close other apps, use fewer grains or increase the grain radius.");
     if (e == cudaErrorNoKernelImageForDevice || e == cudaErrorUnsupportedPtxVersion)
-        fatal("This GPU or driver cannot run this build. Update the NVIDIA driver and check the supported GPUs.");
-    fatal("The simulation stopped. Update your NVIDIA driver and try fewer particles.\nCUDA error at " GPU_SOURCE ":%d: %s\n%s", line, cudaGetErrorString(e), what);
+        fatal("This GPU or driver cannot run this build. Update the " GPU_VENDOR " driver and check the supported GPUs.");
+    fatal("The simulation stopped. Update your " GPU_VENDOR " driver and try fewer particles.\n" GPU_RUNTIME " error at " GPU_SOURCE ":%d: %s\n%s", line, cudaGetErrorString(e), what);
 }
 
 // ---------------------------------------------------------------- math
@@ -30,8 +35,10 @@ HD float3 f3(float4 v) { return make_float3(v.x, v.y, v.z); }
 HD float3 operator+(float3 a, float3 b) { return f3(a.x + b.x, a.y + b.y, a.z + b.z); }
 HD float3 operator-(float3 a, float3 b) { return f3(a.x - b.x, a.y - b.y, a.z - b.z); }
 HD float3 operator*(float3 a, float s) { return f3(a.x * s, a.y * s, a.z * s); }
+#ifndef SAND_AMD                           // HIP's vectors have these
 HD void operator+=(float3& a, float3 b) { a = a + b; }
 HD void operator-=(float3& a, float3 b) { a = a - b; }
+#endif
 // The contact kernels must round alike, or recording effects would change a simulation. Where a sum
 // has two products, or a product has two uses, the compiler may fuse a different one in each kernel.
 // So those are spelled out: exact() is never fused with a sum around it, fused() always is.
@@ -40,12 +47,17 @@ HD float exact(float a, float b) {
 #ifdef __CUDA_ARCH__
     return __fmul_rn(a, b);
 #else
+#ifdef __clang__
+#pragma clang fp contract(off)             // HIP's __fmul_rn is a plain product, which can still be fused
+#endif
     return a * b;
 #endif
 }
 HD float fused(float a, float b, float c) {      // a * b + c
 #ifdef __CUDA_ARCH__
     return __fmaf_rn(a, b, c);
+#elif defined __HIP_DEVICE_COMPILE__
+    return __builtin_fmaf(a, b, c);
 #else
     return a * b + c;
 #endif
@@ -67,6 +79,14 @@ DEV float3 clampLength(float3 v, float m) {
     float l2 = dot(v, v);
     return l2 > m * m ? exact(v, m * rsqrtf(l2)) : v;
 }
+
+// One bit for each thread of a warp. AMD's have 32 threads too, but HIP always passes 64 bits
+#ifdef SAND_AMD
+using Lanes = unsigned long long;
+#else
+using Lanes = uint32_t;
+#endif
+constexpr Lanes kAllLanes = 0xffffffffu;
 
 // Info word of a grain, stored in position.w. The rest of it is only for the solver, see sim.cu.
 HD uint32_t materialOf(uint32_t w) { return w >> 8 & 7; }

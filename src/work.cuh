@@ -3,7 +3,12 @@
 #include "gpu.cuh"
 
 #define NOMINMAX
+#ifdef SAND_AMD
+#include <hipcub/device/device_scan.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/device/device_scan.cuh>
+#endif
 
 #include <functional>
 

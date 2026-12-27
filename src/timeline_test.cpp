@@ -5,7 +5,7 @@
 #include "timeline.h"
 #include "viewer.h"
 
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 
 #include <algorithm>
 #include <cmath>

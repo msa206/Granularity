@@ -10,7 +10,11 @@
 #include "work.cuh"
 #include "lattice.cuh"
 
+#ifdef SAND_AMD
+#include <hipcub/device/device_radix_sort.hpp>
+#else
 #include <cub/device/device_radix_sort.cuh>
+#endif
 
 namespace {
 constexpr int kSide = 8, kCells = kSide * kSide * kSide;   // samples of a block

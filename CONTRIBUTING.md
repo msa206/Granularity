@@ -12,6 +12,17 @@ git submodule update --init --recursive
 .\build\bin\sand-sim.exe
 ```
 
+### For AMD GPUs
+
+Install AMD's HIP SDK or ROCm for Windows, version 7 or newer, in place of the CUDA Toolkit and set `HIP_PATH` to its folder.
+
+```powershell
+.\scripts\build-amd.bat
+.\build\amd\bin\sand-sim.exe
+```
+
+The same source is compiled with HIP. `src/gpu_api.h` gives HIP's functions the names of CUDA's, and `SAND_AMD` marks what has to differ. The programs run on a Radeon RX 5000 or newer. They take the runtime, HIP 6 or 7, from the graphics driver, so install the newest one.
+
 ## Tests
 
 Packaging checks require Python 3.10+ and NumPy.
@@ -21,7 +32,7 @@ python -m unittest discover -s tests/release
 python -m unittest discover -s tests/vfx -p "test_package.py"
 ```
 
-Run simulation tests one at a time on an NVIDIA GPU.
+Run simulation tests one at a time on the GPU. For AMD, use `build\amd` and set `GRANULARITY_WORKER` to its `sand-bake.exe`.
 
 ```powershell
 ctest --test-dir build --output-on-failure
@@ -29,6 +40,8 @@ python -m unittest discover -s tests/vfx -p "test_*.py"
 ```
 
 For local release ZIPs, run `.\scripts\build-release.ps1` from an interactive desktop with Blender 4.5 LTS installed. The script also tests Blender 5.2 if available. Output goes to `dist`.
+
+It makes the ZIPs for NVIDIA and AMD, so it needs the CUDA Toolkit and `HIP_PATH`. Add `-NoAmd` to leave out AMD's. Without an AMD GPU, it can't test those beyond their contents.
 
 ## Pull requests
 

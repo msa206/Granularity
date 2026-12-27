@@ -1,4 +1,4 @@
-// Vulkan renderer. Reads grain positions straight from memory CUDA writes to.
+// Vulkan renderer. Reads grain positions straight from memory that the solver writes to.
 #pragma once
 #include "sim.h"
 #include <string>
@@ -47,8 +47,14 @@ public:
     bool reserve(Sim& sim, int slot, uint64_t bytes);
     void release(Sim& sim, int slot);      // both of that kind
     uint64_t sharedBytes(int slot) const;
+    bool copies() const;                   // the driver can't share some of them, so they go through system memory
     void finish();
+    // Nothing can be drawn after this. It has to come before the end of the simulation: when HIP stops while a picture
+    // is still on its way to the window, AMD's driver hangs until Windows resets it.
+    void closeWindow();
+#if GPU_SEMAPHORES
     void* semaphoreHandle();
+#endif
 
     void setVsync(bool on);
     void setScale(float s);                // internal resolution relative to the area
@@ -57,7 +63,7 @@ public:
 
     int beginFrame();                      // waits for a free slot and returns it, -1 = minimized
     void waitDrawn();                      // until the GPU has finished the last frame
-    void draw(const View& v, uint64_t simValue, ImDrawData* ui);
+    void draw(const View& v, uint64_t simValue, ImDrawData* ui);   // without GPU_SEMAPHORES, only after Sim::await(simValue)
     bool savePng(const std::string& path); // the frame drawn last; offscreen only
     float gpuMs() const;                   // drawing time of the last finished frame
     struct Cost { float scene = 0, shadow = 0; };

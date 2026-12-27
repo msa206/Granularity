@@ -31,8 +31,9 @@ def tracked(root, *paths):
 
 def inputs(version):
     paths = [ROOT / name for name in (
-        "LICENSE", "LICENSING.md", "CMakeLists.txt", "build.bat", "scripts/native.bat", "src/blender_export.py",
-        "THIRD_PARTY.txt", "third_party/notices/CCCL-3.2.0.txt",
+        "LICENSE", "LICENSING.md", "CMakeLists.txt", "build.bat", "scripts/native.bat", "scripts/build-amd.bat",
+        "src/blender_export.py", "THIRD_PARTY.txt",
+        "third_party/notices/CCCL-3.2.0.txt", "third_party/notices/AMD-ROCm-10.2.txt",
         "third_party/notices/Microsoft-STL-17.14.txt",
         "third_party/nlohmann/LICENSE.MIT", "third_party/nlohmann/json.hpp", "third_party/stb_image_write.h")]
     paths += tracked(ROOT, "src/*.cpp", "src/*.cu", "src/*.cuh", "src/*.h", "src/version.rc.in", "src/granularity.ico",

@@ -1,6 +1,7 @@
 Granularity for Windows
 
 Extract the ZIP and double-click Granularity.exe.
+NVIDIA and AMD graphics cards have separate downloads.
 
 Controls
   1 / 2 / 3     Grab, push a ball or pour. Hold the left mouse button.
@@ -36,6 +37,6 @@ grains. Your current grain count and render scale stay the same.
 To force it on for one launch, open Command Prompt in this folder and run
   Granularity.exe --low-memory 1
 
-If the app won't open, close other graphics apps, update your NVIDIA
+If the app won't open, close other graphics apps, update your graphics
 driver and restart Windows.
 Crash log    %LOCALAPPDATA%\Granularity\crash.log

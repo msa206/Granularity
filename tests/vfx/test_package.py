@@ -1,4 +1,4 @@
-"""Keep local reports, unrelated binaries and source files out of all three public ZIPs."""
+"""Keep local reports, unrelated binaries and source files out of all public ZIPs."""
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -49,12 +49,13 @@ class PackageTests(unittest.TestCase):
                 put(name, b"scratch")
 
             # Supply just the public notice files without copying the vendor source tree.
-            notices = {viewer: release.notices(viewer) for viewer in (True, False)}
+            notices = {(viewer, amd): release.notices(viewer, amd) for viewer in (True, False) for amd in (True, False)}
             with patch.object(release, "ROOT", root), patch.object(
-                    release, "notices", side_effect=notices.__getitem__), redirect_stdout(StringIO()):
+                    release, "notices", side_effect=lambda *which: notices[which]), redirect_stdout(StringIO()):
                 release.binaries(root, output, "1.2.3")
+                release.binaries(root, output, "1.2.3", amd=True)
                 release.samples(root / "examples", output)
-            self.assertEqual({p.name for p in output.iterdir()}, set(release.PACKAGES))
+            self.assertEqual({p.name for p in output.iterdir()}, {*release.PACKAGES, *release.AMD_PACKAGES})
             for archive in output.iterdir():
                 with self.subTest(package=archive.name), ZipFile(archive) as z:
                     self.assertIsNone(z.testzip())

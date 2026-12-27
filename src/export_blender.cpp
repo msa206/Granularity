@@ -6,7 +6,7 @@
 #include "nlohmann/json.hpp"
 #define NOMINMAX
 #include <windows.h>
-#include <cuda_runtime_api.h>
+#include "gpu_api.h"
 #include <algorithm>
 #include <cmath>
 #include <fstream>

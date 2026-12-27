@@ -18,6 +18,15 @@ Windows application and Blender worker
   MIT and included third-party notices. See json.txt.
   https://github.com/nlohmann/json/blob/v3.11.3/LICENSE.MIT
 
+Windows application and Blender worker for AMD GPUs, in place of NVIDIA CCCL
+
+  AMD ROCm 10.2 (HIP, rocPRIM, hipCUB and ROCm device libraries)
+  MIT, BSD 3-Clause and University of Illinois/NCSA terms. See AMD.txt.
+  https://github.com/ROCm/rocm-libraries/tree/develop/projects/rocprim
+  https://github.com/ROCm/rocm-libraries/tree/develop/projects/hipcub
+  https://github.com/ROCm/rocm-systems/tree/develop/projects/hip
+  https://github.com/ROCm/llvm-project/tree/amd-staging/amd/device-libs
+
 Blender worker
 
   Alembic 1.8.13 (Ogawa), BSD 3-Clause. See Alembic.txt and Alembic-third-party.txt.
@@ -54,6 +63,9 @@ Runtime terms
   https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
   https://learn.microsoft.com/en-us/legal/windows-sdk/license
   https://learn.microsoft.com/en-us/legal/windows-sdk/redist
+
+  The versions for AMD GPUs have no part of the CUDA runtime. They use the
+  HIP runtime that comes with the graphics driver.
 
   Graphics drivers, Vulkan loader, Blender and its Python libraries are
   supplied separately by their providers.
