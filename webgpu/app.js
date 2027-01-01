@@ -178,7 +178,7 @@ function listen(app) {
     const reset = () => { app.release(); app.sim.reset(); };
     $('pause').onclick = pause;
     $('reset').onclick = reset;
-    $('colors').onchange = e => { app.look.mode = +e.target.value; };
+    $('colors').onchange = e => { app.look.mode = +e.target.value || 0; app.look.grains = e.target.value === 'grains'; };
     $('scene').onchange = e => { app.scene = e.target.value; app.load(); };
     $('grains').onchange = e => { app.count = +e.target.value; app.load(); };
     addEventListener('keydown', e => {

@@ -6,10 +6,10 @@ const D = 2 * R;
 export const kinds = {
     dry: { color: [0.87, 0.68, 0.41], friction: 0.5, rolling: 0.3, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 48 * R, substeps: 48 },
     firm: { color: [0.87, 0.68, 0.41], friction: 0.5, rolling: 0.3, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 96 * R, substeps: 96 },
-    jelly: { color: [0.86, 0.22, 0.36], friction: 0.4, rolling: 0, density: 0.5, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 3e4, linkDamping: 0.1 },
-    cloth: { color: [0.22, 0.50, 0.72], friction: 0.5, rolling: 0, density: 0.6, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 32 * R, linkStiffness: 3e6, linkDamping: 0.3 },
-    brick: { color: [0.72, 0.34, 0.24], friction: 0.4, rolling: 0, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3, linkBreak: 0.03 },
-    ball: { color: [0.3, 0.34, 0.4], friction: 0.4, rolling: 0, density: 4, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3 },
+    jelly: { color: [0.86, 0.22, 0.36], friction: 0.4, rolling: 0, density: 0.5, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 3e4, linkDamping: 0.1, look: 'jelly' },
+    cloth: { color: [0.22, 0.50, 0.72], friction: 0.5, rolling: 0, density: 0.6, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 32 * R, linkStiffness: 3e6, linkDamping: 0.3, look: 'cloth' },
+    brick: { color: [0.72, 0.34, 0.24], friction: 0.4, rolling: 0, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3, linkBreak: 0.03, look: 'brick' },
+    ball: { color: [0.3, 0.34, 0.4], friction: 0.4, rolling: 0, density: 4, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3, look: 'metal' },
     wet: { color: [0.62, 0.46, 0.27], friction: 0.5, rolling: 0.3, density: 1, stick: 0.1, stickBreak: 0.03, contactSpeed: 60 * 20 * R, substeps: 20 },
 };
 export function random(seed) {             // mulberry32
@@ -25,7 +25,7 @@ const halfWidth = (grains, depthToWidth) => Math.max(0.4, 0.5 * Math.cbrt(grains
 
 const SAND = 0, JELLY = 1, CLOTH = 2, BRICK = 3, BALL = 4, stock = ['dry', 'jelly', 'cloth', 'brick', 'ball'];
 export class Builder {
-    grains = []; speeds = []; phases = []; colors = [];
+    grains = []; speeds = []; phases = []; colors = []; solids = [];
     constructor(seed = 7) { this.rnd = random(seed); this.used = new Map(); }
     add(x, y, z, r, material, flags = 0, speed = [0, 0, 0]) {
         this.grains.push(x, y, z, r);
@@ -68,6 +68,29 @@ export class Builder {
             const b = id[at(X, Y, Z)];
             if (b >= 0) this.link(a, b, material);
         });
+        const solid = { pitch: D, size, grain: id, material };
+        this.solids.push(solid);
+        return solid;
+    }
+    // Moves the corners between the cells of a solid, which are in cells from its center. Gives it its true shape
+    reshape(solid, shape) {
+        const { size: [nx, ny, nz], grain } = solid, filled = (x, y, z) => x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz && grain[(y * nz + z) * nx + x] >= 0;
+        const shift = solid.shift = new Float32Array(3 * (nx + 1) * (ny + 1) * (nz + 1));
+        let i = 0;
+        for (let y = 0; y <= ny; y++) for (let z = 0; z <= nz; z++) for (let x = 0; x <= nx; x++, i += 3) {
+            let around = 0;
+            for (let k = 0; k < 8; k++) around += filled(x - (k & 1), y - (k >> 1 & 1), z - (k >> 2));
+            const at = [x - 0.5 * nx, y - 0.5 * ny, z - 0.5 * nz], to = around ? shape(at, around < 8) : at;
+            for (let k = 0; k < 3; k++) shift[i + k] = to[k] - at[k];
+        }
+    }
+    round(solid) {                         // a sphere instead of its steps
+        const r = 0.5 * solid.size[0];
+        this.reshape(solid, (p, outside) => { const k = outside ? r / Math.hypot(...p) : 1; return p.map(v => k * v); });
+    }
+    rough(solid) {                         // uneven inside, for solids that break
+        const rnd = random(11), half = solid.size.map(n => 0.5 * n);
+        this.reshape(solid, p => p.map((v, k) => Math.abs(v) >= half[k] ? v : v + 0.7 * (rnd() - 0.5)));
     }
     // Into the first color that neither of the grains has yet, so the links of a color can all be solved at once
     link(a, b, material) {
@@ -78,18 +101,18 @@ export class Builder {
         (this.colors[color] ??= []).push(a, b, bitsOf(distance), material);
     }
     solid(center, size, material, inside, speed) { // half of the 18 nearest directions: faces and edges
-        this.lattice(center, typeof size === 'number' ? [size, size, size] : size, material, [[1,0,0],[0,1,0],[0,0,1],[1,1,0],[1,-1,0],[1,0,1],[1,0,-1],[0,1,1],[0,1,-1]], inside, null, speed);
+        return this.lattice(center, typeof size === 'number' ? [size, size, size] : size, material, [[1,0,0],[0,1,0],[0,0,1],[1,1,0],[1,-1,0],[1,0,1],[1,0,-1],[0,1,1],[0,1,-1]], inside, null, speed);
     }
     cloth(center, n) {                     // stretch, shear, bend. The corners stay where they are
         const edge = x => Math.min(x, n - 1 - x) < 4;
-        this.lattice(center, [n, 1, n], CLOTH, [[1,0,0],[0,0,1],[1,0,1],[1,0,-1],[2,0,0],[0,0,2]], null, (x, y, z) => edge(x) && edge(z) ? HELD : 0);
+        this.lattice(center, [n, 1, n], CLOTH, [[1,0,0],[0,0,1],[1,0,1],[1,0,-1],[2,0,0],[0,0,2]], null, (x, y, z) => edge(x) && edge(z) ? HELD : 0).thick = 0.5;
     }
     scene(materials, h, top, substeps = kinds[materials[0]].substeps) {
         const starts = [0];
         for (const c of this.colors) starts.push(starts.at(-1) + c.length / 4);
         const links = new Uint32Array(starts.at(-1) * 4);
         this.colors.forEach((c, k) => links.set(c, starts[k] * 4));
-        return { grains: new Float32Array(this.grains), speeds: new Float32Array(this.speeds), phases: new Uint32Array(this.phases), links, colors: starts,
+        return { grains: new Float32Array(this.grains), speeds: new Float32Array(this.speeds), phases: new Uint32Array(this.phases), links, colors: starts, solids: this.solids,
                  radius: R, materials: materials.map(m => kinds[m]), substeps, boxMin: [-h, 0, -h], boxMax: [h, top, h] };
     }
 }
@@ -110,7 +133,7 @@ export const scenes = {
         const h = halfWidth(n, 0.12), y = n * D ** 3 * 1.2 / (4 * h * h) + 0.5, b = new Builder();
         b.sand(n, [-h + R, 0, -h + R], h - R);
         b.solid([-0.45 * h, y, 0], 24, JELLY);
-        b.solid([0.45 * h, y + 0.2, 0.15 * h], 30, JELLY, sphere);
+        b.round(b.solid([0.45 * h, y + 0.2, 0.15 * h], 30, JELLY, sphere));
         return b.scene(stock, h, 2.4 * h);
     } },
     cloth: { title: 'Cloth catches sand', make(n) {
@@ -122,8 +145,8 @@ export const scenes = {
     wall: { title: 'Wall shatter', make(n) {
         const k = Math.cbrt(n / 7.5), size = [Math.max(10, Math.floor(5 * k)), Math.max(6, Math.floor(3 * k)), Math.max(3, Math.floor(0.5 * k))];
         const ball = Math.max(12, Math.floor(0.9 * k)), h = Math.max(1, 0.8 * size[0] * D), high = size[1] * D, b = new Builder();
-        b.solid([0, 0.5 * high, 0], size, BRICK);
-        b.solid([0.1 * h, 0.55 * high, -0.75 * h], ball, BALL, sphere, [0, 1, 7]);
+        b.rough(b.solid([0, 0.5 * high, 0], size, BRICK));
+        b.round(b.solid([0.1 * h, 0.55 * high, -0.75 * h], ball, BALL, sphere, [0, 1, 7]));
         return b.scene(stock, h, 1.5 * high + 0.5, 20);
     } },
     empty: { title: 'Empty floor', make() { return new Builder().scene(['dry'], 0.8, 1.6); } },

@@ -1,5 +1,6 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall tools bench]
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall jelly-skin cloth-skin wall-skin tools bench]
 import { Sim, defaults, wantedLimits, floatOf, HELD } from './sim.js';
+import { Skin } from './skin.js';
 import { scenes, kinds, Builder, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
@@ -218,6 +219,76 @@ async function tools() {
     console.log(`Poured: ${sim.n} grains, ${sim.stats.awake} awake, top ${sim.stats.maxY.toFixed(3)} m`);
     check(sim.n === 20 && !sim.stats.bad && sim.stats.maxY < 0.1, 'Poured grains get lost');
 }
+// Surfaces must be closed, stay where the grains are, and be the same every time. From surfaces() in metal/check.cpp
+async function readSkin(skin) {
+    const [nv, , nq] = new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.counts, 16));
+    const at = new Float32Array(await sim.copyOut(skin.V, 16 * skin.at.at, 16 * nv)), vertex = new Uint32Array(await sim.copyOut(skin.V, 16 * skin.at.vertices, 48 * nv));
+    return { n: nv, at, torn: Array.from({ length: nv }, (_, v) => vertex[12 * v + 2] >>> 24), quads: new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.quad, 16 * nq)) };
+}
+function openEdges({ quads, n }) {         // each has to be used equally often in both directions
+    const uses = new Map();
+    for (let q = 0; q < quads.length; q += 4) for (let k = 0; k < 4; k++) {
+        const a = quads[q + k], b = quads[q + (k + 1) % 4], key = Math.min(a, b) * n + Math.max(a, b);
+        uses.set(key, (uses.get(key) ?? 0) + (a < b ? 1 : -1));
+    }
+    return [...uses.values()].filter(v => v).length;
+}
+function pieces({ quads, n }) {
+    const root = new Uint32Array(n).map((_, i) => i), find = i => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; };
+    for (let q = 0; q < quads.length; q += 4) for (let k = 1; k < 4; k++) root[find(quads[q + k])] = find(quads[q]);
+    return root.reduce((sum, r, i) => sum + (r === i), 0);
+}
+function volume({ quads, at }) {
+    const part = (i, j, k) => at[i] * (at[j + 1] * at[k + 2] - at[j + 2] * at[k + 1]) + at[i + 1] * (at[j + 2] * at[k] - at[j] * at[k + 2]) + at[i + 2] * (at[j] * at[k + 1] - at[j + 1] * at[k]);
+    let sum = 0;
+    for (let q = 0; q < quads.length; q += 4) { const [a, b, c, d] = quads.subarray(q, q + 4).map(v => 4 * v); sum += (part(a, b, c) + part(a, c, d)) / 6; }
+    return sum;
+}
+async function surface(name) {
+    const s = scenes[name].make(20000), p = settings(s), skin = await Skin.create(device), breaks = name !== 'jelly' && name !== 'cloth';
+    sim.load(s);
+    skin.setScene(sim);
+    check(skin.materials, 'A solid has no surface');
+    let cells = 0, first, last, torn;
+    const solid = new Uint8Array(s.phases.length);
+    for (const o of s.solids) {
+        // Those with empty cells are balls, whose surface is round instead of following the cells
+        cells += o.pitch ** 3 * (o.thick ?? 1) * o.size.reduce((a, b) => a * b) * (o.grain.includes(-1) ? Math.PI / 6 : 1);
+        for (const g of o.grain) if (g >= 0) solid[g] = 1;
+    }
+    const make = async () => { skin.record(sim); return readSkin(skin); };
+    const look = async f => {
+        const m = await make(), again = await make(), { x, ids } = await sim.state(), low = [1e9, 1e9, 1e9], high = [-1e9, -1e9, -1e9];
+        check(m.quads.length, 'A surface is missing');
+        check(!openEdges(m), 'A surface has a hole');
+        check(m.quads.every((v, k) => v === again.quads[k]) && m.at.every((v, k) => v === again.at[k]), 'A surface is different the second time');
+        ids.forEach((id, i) => { if (solid[id]) for (let k = 0; k < 3; k++) { low[k] = Math.min(low[k], x[4 * i + k]); high[k] = Math.max(high[k], x[4 * i + k]); } });
+        check(m.at.every((v, i) => i % 4 === 3 || (v > low[i % 4] - 4 * R && v < high[i % 4] + 4 * R)), 'A surface reaches further than its grains');
+        last = pieces(m);
+        torn = m.torn.filter(t => t).length;
+        const part = volume(m) / cells;
+        if (!f) {
+            first = last;
+            console.log(`${s.title ?? scenes[name].title}: ${m.n} vertices, ${first} pieces, volume ${part.toFixed(3)} of its shape`);
+            check(first === s.solids.length && !torn, 'A solid is broken before it starts');
+            check(Math.abs(part - 1) < 0.04, 'A surface has the wrong volume');
+        }
+        if (!breaks) check(last === first && !torn && part > 0.75 && part < 1.25, 'A soft solid comes apart');
+    };
+    await look(0);
+    await frames(p, s.substeps, 120, f => f % 20 ? null : look(f));
+    console.log(`    after 2 s: ${last} pieces, ${torn} torn vertices`);
+    check(!breaks || (last > first + 3 && torn > 1000), "The surface doesn't show where a solid is broken");
+    if (!breaks) return;
+    // Every link that can break is broken: the most that there has to be room for
+    sim.reset();
+    const gone = s.links.slice(), cut = o => s.materials[o].linkBreak > 0;
+    for (let k = 0; k < gone.length; k += 4) if (cut(gone[k + 3] & 7)) gone[k + 2] ^= 0x80000000;
+    device.queue.writeBuffer(sim.buffers.L, 0, gone);
+    const dust = await make(), loose = s.solids.reduce((sum, o) => sum + (cut(o.material) ? o.grain.filter(g => g >= 0).length : 1), 0);
+    console.log(`    without any links: ${dust.n} vertices, ${pieces(dust)} pieces`);
+    check(pieces(dust) === loose && !openEdges(dust), 'The surface of dust is wrong');
+}
 async function bench() {
     for (const n of [20000, 100000, 250000, 500000]) {
         const s = scenes.drop.make(n), p = settings(s);
@@ -227,7 +298,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'tools'];
-for (const part of parts) await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'jelly-skin', 'cloth-skin', 'wall-skin', 'tools'];
+for (const part of parts) if (part.endsWith('-skin')) await surface(part.slice(0, -5)); else await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);

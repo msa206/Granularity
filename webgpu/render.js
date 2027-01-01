@@ -1,11 +1,13 @@
 import { compile } from './sim.js';
+import { Skin } from './skin.js';
 const SHADOW = 2048, NEAR_Z = 0.02;
 const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball'];
 const MATERIALS = 8, VALUES = 32 + 4 * (VECTORS.length + MATERIALS);
-const FLOATS = ['rRef', 'unit', 'gdt2', 'invDt'], UINTS = ['n', 'mode', 'pos', 'moved', 'phase', 'pressure'];
-const FRAME = `struct Frame { viewProj: mat4x4f, lightView: mat4x4f, ${[...VECTORS.map(v => `${v}: vec4f`), `color: array<vec4f, ${MATERIALS}>`, ...FLOATS.map(f => `${f}: f32`),
+const FLOATS = ['rRef', 'unit', 'gdt2', 'invDt'], UINTS = ['n', 'mode', 'pos', 'moved', 'phase', 'pressure', 'hidden', 'skinAt', 'skinVertex', 'skinQuad'];
+const FRAME = `diagnostic(off, derivative_uniformity);
+struct Frame { viewProj: mat4x4f, lightView: mat4x4f, ${[...VECTORS.map(v => `${v}: vec4f`), `color: array<vec4f, ${MATERIALS}>`, ...FLOATS.map(f => `${f}: f32`),
     ...UINTS.map(u => `${u}: u32`)].join(', ')} }\n`;
-const SIZE = (VALUES + 12) * 4;
+const SIZE = (VALUES + 16) * 4;
 
 export const add = (a, b, s = 1) => a.map((v, k) => v + b[k] * s);
 export const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -27,23 +29,27 @@ export class Camera {
 
 export class Renderer {
     static async create(device, format) {
-        const r = new Renderer(), code = FRAME + await (await fetch(new URL('render.wgsl', import.meta.url))).text();
+        const r = new Renderer(), text = name => fetch(new URL(name, import.meta.url)).then(t => t.text());
+        const code = FRAME + await text('render.wgsl') + await text('looks.wgsl');
+        r.skin = await Skin.create(device);
+        r.nothing = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE });
         const module = await compile(device, code);
         const V = 1, FR = 2, group = (...entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, ...e })) });
         const buffer = { visibility: V, buffer: { type: 'read-only-storage' } }, picture = { visibility: FR, texture: { sampleType: 'unfilterable-float' } };
         const deep = { visibility: FR, texture: { sampleType: 'depth' } };
-        r.layouts = [group({ visibility: V | FR, buffer: {} }, buffer, buffer, buffer), group(deep, { visibility: FR, sampler: { type: 'comparison' } }),
+        r.layouts = [group({ visibility: V | FR, buffer: {} }, buffer, buffer, buffer, buffer, buffer), group(deep, { visibility: FR, sampler: { type: 'comparison' } }),
                      group(deep, picture, picture), group(picture)];
         const make = (vertex, fragment, groups, formats, depth) => device.createRenderPipelineAsync({
             layout: device.createPipelineLayout({ bindGroupLayouts: r.layouts.slice(0, groups) }),
-            vertex: { module, entryPoint: vertex }, fragment: { module, entryPoint: fragment, targets: formats.map(format => ({ format })) },
+            vertex: { module, entryPoint: vertex }, ...(fragment ? { fragment: { module, entryPoint: fragment, targets: formats.map(format => ({ format })) } } : {}),
             ...(depth ? { depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: depth } } : {}) });
         const inside = ['rgba16float', 'rgba8unorm'];
         // The far end of the picture is at a depth of 0
-        [r.grain, r.floor, r.shadow, r.ao, r.composite] = await Promise.all([
+        [r.grain, r.floor, r.shadow, r.ao, r.composite, r.surface, r.surfaceShadow] = await Promise.all([
             make('grainVertex', 'grainFragment', 2, inside, 'greater'), make('floorVertex', 'floorFragment', 2, inside, 'greater'),
             make('shadowVertex', 'shadowFragment', 1, [], 'less'), make('fullVertex', 'aoFragment', 3, ['rg16float']),
-            make('fullVertex', 'compositeFragment', 4, [format])]);
+            make('fullVertex', 'compositeFragment', 4, [format]),
+            make('skinVertex', 'skinFragment', 2, inside, 'greater'), make('skinShadow', null, 1, [], 'less')]);
         r.device = device;
         r.data = new ArrayBuffer(SIZE);
         r.uniforms = device.createBuffer({ size: SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -53,8 +59,10 @@ export class Renderer {
         return r;
     }
     setScene(sim) {                        // whenever the solver has new buffers
-        const { X, M, W } = sim.buffers;
-        this.grains = this.device.createBindGroup({ layout: this.layouts[0], entries: [this.uniforms, X, M, W].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const { X, M, W } = sim.buffers, { skin } = this;
+        skin.setScene(sim);
+        this.skinned = '';
+        this.grains = this.device.createBindGroup({ layout: this.layouts[0], entries: [this.uniforms, X, M, W, skin.S ?? this.nothing, skin.V ?? this.nothing].map((buffer, binding) => ({ binding, resource: { buffer } })) });
     }
     resize(width, height) {
         if (this.width === width && this.height === height) return;
@@ -67,10 +75,12 @@ export class Renderer {
         this.shaded = group(3, this.corners);
         [this.width, this.height] = [width, height];
     }
-    // look: mode (0: own colors, 1: speed, 2: pressure, 3: awake), ball, ballRadius
+    // look: mode (0: own colors, 1: speed, 2: pressure, 3: awake), grains: show them instead of surfaces, ball, ballRadius
     draw(target, sim, camera, look) {
         const { width, height } = target, { scene, at } = sim, f = new Float32Array(this.data), u = new Uint32Array(this.data);
         this.resize(width, height);
+        const { skin } = this, skins = skin.materials && !look.mode && !look.grains, now = `${sim.epoch} ${sim.revision}`;
+        if (skins && this.skinned !== now) { skin.record(sim); this.skinned = now; }
         const { eye, right, up, forward } = camera.axes(), ty = Math.tan(camera.fov / 2), tx = ty * width / height;
         const row = (m, r, a, w) => { for (let k = 0; k < 3; k++) f[m + 4 * k + r] = a[k]; f[m + 12 + r] = w; };
         const put = (name, ...v) => f.set(v, 32 + 4 * VECTORS.indexOf(name));
@@ -80,12 +90,12 @@ export class Renderer {
         row(0, 3, forward, -dot(forward, eye));
         this.placeLight(row, put, sim, look);
         put('camPos', ...eye, NEAR_Z); put('camRight', ...right, tx); put('camUp', ...up, ty); put('camFwd', ...forward, 0);
-        put('boxMin', ...scene.boxMin, 0); put('boxMax', ...scene.boxMax, 0);
+        put('boxMin', ...scene.boxMin, sim.rMax); put('boxMax', ...scene.boxMax, 0);
         put('viewSize', width, height, 1 / width, 1 / height);
         put('ball', ...look.ball, look.ballRadius);
         scene.materials.forEach((m, k) => f.set(m.color, VALUES - 4 * (MATERIALS - k)));
         f.set([sim.rMax, sim.unit, sim.lastGdt2, 1 / sim.lastDt], VALUES);
-        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure], VALUES + FLOATS.length);
+        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure, skins ? skin.materials : 0, ...skins ? [skin.at.at, skin.at.vertices, skin.at.quad] : []], VALUES + FLOATS.length);
         this.device.queue.writeBuffer(this.uniforms, 0, this.data);
 
         const encoder = this.device.createCommandEncoder();
@@ -102,9 +112,10 @@ export class Renderer {
             if (sim.n) e.draw(sim.n * 3);
             if (look.ballRadius > 0) e.draw(3, 1, 0, 1);
         };
+        const surface = (e, pipeline) => { if (skins) { e.setPipeline(pipeline); e.drawIndirect(skin.many, 64); } };
         const whole = pipeline => e => { e.setPipeline(pipeline); e.draw(3); };
-        pass([], this.shadowMap, 1, [this.grains], e => grains(e, this.shadow));
-        pass([this.color, this.normal], this.depth, 0, [this.grains, this.lit], e => { grains(e, this.grain); e.setPipeline(this.floor); e.draw(6); });
+        pass([], this.shadowMap, 1, [this.grains], e => { grains(e, this.shadow); surface(e, this.surfaceShadow); });
+        pass([this.color, this.normal], this.depth, 0, [this.grains, this.lit], e => { grains(e, this.grain); surface(e, this.surface); e.setPipeline(this.floor); e.draw(6); });
         pass([this.corners], null, 0, [this.grains, this.lit, this.pictures], whole(this.ao));
         pass([target.createView()], null, 0, [this.grains, this.lit, this.pictures, this.shaded], whole(this.composite));
         this.device.queue.submit([encoder.finish()]);

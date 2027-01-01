@@ -70,6 +70,7 @@ struct DeepPicture { @location(0) color: vec4f, @location(1) normal: vec4f, @bui
         let i = F.n - 1u - id / 3u;        // upper grains first, so they hide the others early
         let x = X[F.pos + i];
         let w = x.w;
+        if (((F.hidden >> ((w >> 8u) & 7u)) & 1u) != 0u) { o.at = vec4f(0.0, 0.0, -1.0, 1.0); return o; }     // it has a surface
         center = bitcast<vec3f>(x.xyz);
         r = f32(w & 255u) * F.rRef / 255.0;
         switch (F.mode) {
@@ -113,6 +114,7 @@ struct Shade { @builtin(position) at: vec4f, @location(0) uv: vec2f }
     var r = F.ball.w;
     if (instance == 0u) {
         let x = X[F.pos + id / 3u];
+        if (((F.hidden >> ((x.w >> 8u) & 7u)) & 1u) != 0u) { return Shade(vec4f(0.0, 0.0, -1.0, 1.0), vec2f(0.0)); }
         center = bitcast<vec3f>(x.xyz);
         r = f32(x.w & 255u) * F.rRef / 255.0;
     }

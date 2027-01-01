@@ -22,12 +22,13 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | File | |
 | --- | --- |
 | `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, sleeping, neighbor lists |
-| `render.js`, `render.wgsl` | The picture, from `shaders/` |
+| `skin.js`, `skin.wgsl`, `passes.js` | Smooth surfaces of solids, in place of their grains |
+| `render.js`, `render.wgsl`, `looks.wgsl` | The picture, from `shaders/` |
 | `scenes.js` | The scenes, from `src/scene.cpp` |
 | `app.js`, `index.html` | Tools, camera and controls |
 | `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
 
-Mud, flesh, slime, snow, colliders and smooth surfaces aren't here yet.
+Mud, flesh, slime, snow and colliders aren't here yet.
 
 ```bash
 deno run -A --unstable-webgpu webgpu/check.js
