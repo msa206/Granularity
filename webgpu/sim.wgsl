@@ -23,6 +23,7 @@ const WOKEN = 2u;
 
 override DRY_SAND: bool = false;
 override REMAP: bool = false;
+override SPECIAL: bool = false;           // some material has a law of its own
 
 fn at3(v: vec4u) -> vec3f { return bitcast<vec3f>(v.xyz); }
 fn put3(x: vec3f, w: u32) -> vec4u { return vec4u(bitcast<vec3u>(x), w); }
@@ -101,6 +102,33 @@ fn invMassOf(w: u32) -> f32 {
     return q * q * q / A.mat[select(materialOf(w), 0u, DRY_SAND)].density;
 }
 
+// ---------------------------------------------------------------- laws of src/constitutive.h
+const SNOW = 1u;
+const MUD = 2u;
+const SLIME = 3u;
+const FLESH = 5u;
+const SUCTION = 30.0;
+const MUD_LOSS = 0.2;
+const CALM = 0.1;
+const SAND_DENSITY = 1600.0;
+const FLESH_CORE = 0.6;
+const TEAR_STRESS = 0.34;
+fn compacted(permanent: f32, squeeze: f32) -> f32 {
+    return min(0.20, permanent + 4.0 * A.dt * max(0.0, squeeze - 0.025 - 0.24 * permanent));
+}
+fn shearStress(rate: f32, strength: f32) -> f32 { return strength * (1.0 + 4.588 / 4.758 * pow(abs(rate), 0.396)); }
+// Most that a stress on the contact between two grains can change their relative motion in one step, per Pa
+fn contactMove(ri: f32, rj: f32, density: f32) -> f32 {
+    let r = min(ri, rj);
+    return 0.075 * r * r * (0.75 / density) * (1.0 / (ri * ri * ri) + 1.0 / (rj * rj * rj)) * A.dt * A.dt;
+}
+fn fleshStrain(e: f32, most: f32) -> f32 { return e * (0.3 + 0.7 * min(max(e, 0.0) / most, 1.0)); }
+// Compaction closes pore space, it doesn't remove the mass of a snow grain
+fn contactMass(i: u32, w: u32) -> f32 {
+    if (SPECIAL && u32(A.mat[materialOf(w)].model) == SNOW) { return invMassOf((w & ~255u) | W[A.initialSize + W[A.identity + i]]); }
+    return invMassOf(w);
+}
+
 // ---------------------------------------------------------------- links
 // Adjusts the displacements of two linked grains. The links of one color never share a grain, and the colors run one
 // after another. u0: first link of the color
@@ -122,13 +150,28 @@ fn invMassOf(w: u32) -> f32 {
     let len = len3(d);
     if (len < 1e-9) { return; }
     let most = A.mat[material].linkBreak * (1.0 - f32(l.w >> 16u) * (1.0 / 65536.0));
-    if (most > 0.0 && len - rest > most * rest) {
+    var pull = len - rest;
+    var snapped = most > 0.0 && pull > most * rest;
+    if (SPECIAL) {
+        let model = u32(A.mat[material].model);
+        if (model == FLESH) { pull = fleshStrain(pull / rest, select(1.0, most, most > 0.0)) * rest; }
+        if (model == SLIME) {
+            let e = pull / rest;
+            var memory = bitcast<f32>(L[A.linkMemory + A.u0 + id.x].x);
+            memory += (e - memory) * A.slimeRate;
+            L[A.linkMemory + A.u0 + id.x] = vec4u(bitcast<u32>(memory), 0u, 0u, 0u);
+            let stress = e - 0.82 * memory;
+            snapped = snapped || (stress > TEAR_STRESS && e > 0.0);
+            pull = stress * rest;
+        }
+    }
+    if (snapped) {
         L[A.u0 + id.x].z = bitcast<u32>(-rest);
         atomicAdd(&C[A.stats + 16u], 1u);
         return;
     }
     let nrm = d * (1.0 / len);
-    var lambda = (rest - len) / (w + A.mat[material].linkAlpha);
+    var lambda = -pull / (w + A.mat[material].linkAlpha);
     lambda -= A.mat[material].linkDamp * (dot3(ma - mb, nrm) + lambda * w) / w;
     if (wa > 0.0) { M[A.moved + l.x] = packMove(ma + nrm * (lambda * wa), vec3f(0.5)); }
     if (wb > 0.0) { M[A.moved + l.y] = packMove(mb - nrm * (lambda * wb), vec3f(0.5)); }
@@ -137,6 +180,28 @@ fn invMassOf(w: u32) -> f32 {
     if (id.x >= A.count) { return; }
     let l = L[id.x];
     L[id.x] = vec4u(W[A.inv + l.x], W[A.inv + l.y], l.zw);
+}
+
+// Held grains go exactly where their grip takes them. To the rest of the solver they are pinned grains that move. Two
+// entries for each: where it is now and its grip, and its place seen from the grip. Grips: how they're turned, and their centers
+@compute @workgroup_size(64) fn hold(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= A.count) { return; }
+    let h = L[A.heldAt + 2u * id.x];
+    let v = bitcast<vec3f>(L[A.heldAt + 2u * id.x + 1u].xyz);
+    let x = X[A.pos + h.x];
+    let q = A.grips[2u * h.y];
+    let t = 2.0 * cross(q.xyz, v);
+    let to = A.grips[2u * h.y + 1u].xyz + v + q.w * t + cross(q.xyz, t);
+    X[A.pos2 + h.x] = put3(to, x.w);
+    let m = packMove(to - at3(x), vec3f(0.5));
+    M[A.moved + h.x] = m;
+    M[A.moved2 + h.x] = m;
+}
+@compute @workgroup_size(64) fn remapHeld(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= A.count) { return; }
+    let at = A.heldAt + 2u * id.x;
+    let h = L[at];
+    L[at] = vec4u(W[A.inv + h.x], h.yzw);
 }
 
 // ---------------------------------------------------------------- contacts
@@ -179,8 +244,9 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     var si = vec3f(0.0);
     if (spins) { si = unpackMove(M[A.spin + i]); }
     let ri = radiusOf(wi);
-    let massi = invMassOf(wi);
+    let massi = contactMass(i, wi);
     let mati = A.mat[select(materialOf(wi), 0u, DRY_SAND)];
+    let model = select(0u, u32(mati.model), SPECIAL);
     let crowd = crowdOf(wi);
     let crowdi = max(crowd, 4.0);
     let slipScale = 1024.0 / A.rRef;
@@ -192,6 +258,7 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     var overlapSum = 0.0;
     var has = 0u;
     var touching = 0u;
+    var held = 0u;
     for (var slots = W[A.used0 + i]; slots != 0u; slots &= slots - 1u) {
         let t = countTrailingZeros(slots);
         let row = t * A.cap + i;
@@ -202,7 +269,11 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
         let d = (pi - at3(xj)) + now;
         let d2 = dot3(d, d);
         let rj = radiusOf(wj);
-        let rs = ri + rj;
+        let sum = ri + rj;
+        let same = SPECIAL && materialOf(wi) == materialOf(wj);
+        let mud = same && model == MUD;
+        // Links carry the load inside a piece of flesh, which gets thinner where it's pulled
+        let rs = select(sum, sum * FLESH_CORE, same && model == FLESH);
         let matj = A.mat[select(materialOf(wj), 0u, DRY_SAND)];
         let remembered = ((had >> t) & 1u) != 0u;
         let stick = select(min(mati.stick, matj.stick), 0.0, DRY_SAND);
@@ -217,20 +288,26 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
         let dist = d2 * inv;
         let overlap = rs - dist;
         let nrm = d * inv;
-        let share = massi / (massi + invMassOf(wj));
+        let share = massi / (massi + contactMass(j, wj));
         let soft = 1.0 / max(crowdi, crowdOf(wj));
         let closing = dot3(now, nrm);
         var sj = vec3f(0.0);
         if ((wj & (ASLEEP | NOSPIN)) == 0u) { sj = unpackMove(M[A.spin + j]); }
-        let arm = dist / rs;
+        let arm = dist / sum;
         let slide = less3(less3(now, nrm, closing), cross(si + sj, nrm), arm);
         let touches = overlap > 0.0;
         var push = soft * (select(A.contactK * stick, spring, touches) * overlap -
                            (A.contactDamp * stiff + select(0.0, spring * rest, touches)) * closing);
+        var most = 0.0;
+        if (mud) {
+            let perPa = contactMove(ri, rj, mati.density * SAND_DENSITY);
+            most = perPa * shearStress(len3(slide) / (A.dt * sum), mati.strength);
+            if (overlap < 0.0) { push = max(soft * (spring * overlap - A.contactDamp * stiff * closing), -perPa * SUCTION * mati.strength); }
+        }
         push = min(push, max(A.partMove - closing, 0.0));
         if (stick == 0.0) { push = max(push, 0.0); }
         let hold = soft * A.contactK * stick * tear * rs;
-        let grip = 0.5 * (mati.friction + matj.friction) * (max(push, 0.0) + hold);
+        let grip = select(0.5 * (mati.friction + matj.friction) * (max(push, 0.0) + hold), most, mud);
         let kt = A.frictionK * stiff * stiff * soft;
 
         var slid = 0u;
@@ -249,9 +326,10 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
 
         let damp = A.frictionDamp * stiff * soft + kt * rest;
         let drag = clampLength(slip * kt + slide * damp, grip);
+        if (mud && dot3(drag, drag) < 0.9 * most * most) { held += 1u; }       // not flowing
         delta += (nrm * push - drag) * share;
         if (rolls) {
-            let lever = rj / rs;
+            let lever = rj / sum;
             let rolling = si * lever - sj * (1.0 - lever);
             let brake = max(mati.rolling, matj.rolling) * (max(push, 0.0) + hold);
             let lag = clampLength(rolling + unpackSlip(rolled, slipUnscale), brake / kt);
@@ -265,6 +343,9 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     if (has != had) { W[A.known + i] = has; }
 
     var m = Motion(mi + clampLength(delta, 0.3 * ri), si + clampLength(twist, 0.3 * ri) * SPIN_GAIN);
+    if (model == MUD && touching >= 4u) {
+        m.moved *= 1.0 - min(MUD_LOSS * f32(held) / f32(touching) * len3(delta) / (len3(m.moved) + CALM * A.dt), 0.5);
+    }
     if (A.ground != 0u) { m = wall(m, vec3f(0.0), vec3f(0.0, 1.0, 0.0), A.floor0 + ri - (pi.y + m.moved.y), A.wallMu, mati.rolling, spins); }
     if (A.ballRadius > 0.0) {
         let d = pi + m.moved - vec3f(A.ballX, A.ballY, A.ballZ);
@@ -281,7 +362,14 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     if ((wi & GRABBED) == 0u) { next.y -= A.gdt2; }
     let n = f32(touching);
     let cr = crowd + (n - crowd) * select(1.0 / 64.0, 0.25, n > crowd);
-    X[A.pos2 + i] = put3(pi + go, (wi & 0xffffu) | (min(u32(cr * CROWD_SCALE + 0.5), 0xffffu) << 16u));
+    var wo = (wi & 0xffffu) | (min(u32(cr * CROWD_SCALE + 0.5), 0xffffu) << 16u);
+    if (model == SNOW && touching != 0u) {
+        let key = W[A.identity + i];
+        let strain = compacted(bitcast<f32>(W[A.compaction + key]), squeeze);
+        W[A.compaction + key] = bitcast<u32>(strain);
+        wo = (wo & ~255u) | max(1u, u32(f32(W[A.initialSize + key]) * (1.0 - strain) + 0.5));
+    }
+    X[A.pos2 + i] = put3(pi + go, wo);
     M[A.moved2 + i] = packMove(next, roundingMove());
     if (spins) { M[A.spin2 + i] = packMove(clampLength(m.spin, MAX_TRAVEL * ri) * keep, roundingSpin()); }
     if (A.last0 != 0u) { W[A.pressure + i] = bitcast<u32>(squeeze); }

@@ -1,7 +1,7 @@
 // Scenes, tools and camera in a browser. Left button or one finger: the tool. Right button or two fingers: the camera
 import { Sim, defaults, wantedLimits } from './sim.js';
 import { Camera, Renderer, add, dot } from './render.js';
-import { scenes, random, R } from './scenes.js';
+import { scenes, pullGrips, random, R } from './scenes.js';
 
 const $ = id => document.getElementById(id), canvas = $('view'), query = new URLSearchParams(location.search);
 const ROOM = 50000;                        // for poured grains
@@ -23,8 +23,9 @@ class App {
         this.params = { ...defaults(), dt: 1 / 60 / scene.substeps };
         const h = scene.boxMax[0];
         this.ballRadius = 0.14 * h;
-        this.camera.focus = [0, 0.22 * h, 0];
-        this.camera.distance = 3.4 * h * this.farther(this.aspect);
+        this.pulled = 0;
+        this.camera.focus = scene.focus ?? [0, 0.22 * h, 0];
+        this.camera.distance = (scene.distance ?? 3.4 * h) * this.farther(this.aspect);
     }
     // The field of view is vertical, so an upright phone needs more distance to see the same width
     farther(aspect) { return Math.max(1, 1 / aspect); }
@@ -102,6 +103,7 @@ class App {
         p.grabbing = this.holding && this.tool === 'grab';
         p.grabPoint = this.at;
         if (this.holding && this.tool === 'pour') this.pour();
+        if (sim.scene.grips?.length) this.pulled = pullGrips(sim.scene, p, this.pulled);
         sim.step(p, sim.scene.substeps);
     }
 
@@ -175,7 +177,7 @@ function listen(app) {
     for (const b of tools) b.onclick = () => choose(b.dataset.tool);
     choose(app.tool);
     const pause = () => { app.paused = !app.paused; $('pause').setAttribute('aria-pressed', app.paused); };
-    const reset = () => { app.release(); app.sim.reset(); };
+    const reset = () => { app.release(); app.pulled = 0; app.sim.reset(); };
     $('pause').onclick = pause;
     $('reset').onclick = reset;
     $('colors').onchange = e => { app.look.mode = +e.target.value || 0; app.look.grains = e.target.value === 'grains'; };

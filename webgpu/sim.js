@@ -7,20 +7,22 @@ export const HELD = 1 << 8;              // in the phase of a grain that never m
 
 // The uniforms. This list is the only place that says where a value is: the struct in WGSL is made from it too
 const FLOATS = `floor0 dt invDt gdt2 contactK contactDamp frictionK frictionDamp wallMu drag rRef unit invUnit invCell reach window
-    grabRate ballX ballY ballZ ballRadius ballGoX ballGoY ballGoZ partMove squeezeDrag invFast calmMove aX aY aZ bX bY bZ`.split(/\s+/);
+    grabRate ballX ballY ballZ ballRadius ballGoX ballGoY ballGoZ partMove squeezeDrag invFast calmMove aX aY aZ bX bY bZ slimeRate`.split(/\s+/);
 const ROWS = ['list', 'list2', 'hist', 'hist2', 'roll'];
 const WORDS = ['used0', 'used2', 'known', 'known2', 'active0', 'phase', 'phase2', 'order', 'inv', 'cell', 'slot', 'pressure', 'pressure2',
-               'calm', 'calm2', 'wake', 'wake2', 'flag', 'identity', 'identity2'];
+               'calm', 'calm2', 'wake', 'wake2', 'flag', 'identity', 'identity2', 'initialSize', 'compaction'];       // the last two are in the order of the numbers
 const UINTS = [...`ground strideY strideZ mask bias calmAdd calmLimit wakeAll reordered compacted seed n cap count last0 u0 u1 u2 src dst
-    pos pos2 sorted grabOff moved moved2 spin spin2 activeCount cellStart stats`.split(/\s+/), ...ROWS, ...WORDS];
-const MATERIAL = ['friction', 'rolling', 'density', 'stick', 'stickBreak', 'stiff', 'bonded', 'linkAlpha', 'linkDamp', 'linkBreak', 'unused0', 'unused1'];
+    pos pos2 sorted grabOff moved moved2 spin spin2 activeCount cellStart stats linkMemory heldAt`.split(/\s+/), ...ROWS, ...WORDS];
+const MATERIAL = ['friction', 'rolling', 'density', 'stick', 'stickBreak', 'stiff', 'bonded', 'linkAlpha', 'linkDamp', 'linkBreak', 'model', 'strength'];
+const MODELS = { snow: 1, mud: 2, slime: 3, flesh: 5 }, GRIPS = 2;
 const FIELD = Object.fromEntries([...FLOATS, ...UINTS].map((name, k) => [name, k]));
 const MATERIALS_AT = Math.ceil((FLOATS.length + UINTS.length) / 4) * 4;
 const STRUCTS = `struct Mat { ${MATERIAL.map(m => `${m}: f32`).join(', ')} }
-struct Args { ${[...FLOATS.map(f => `${f}: f32`), ...UINTS.map(u => `${u}: u32`), `@align(16) mat: array<Mat, ${MATERIALS}>`].join(', ')} }\n`;
-if ((MATERIALS_AT + MATERIALS * MATERIAL.length) * 4 > SLOT) throw new Error('The uniforms need larger slots');
+struct Args { ${[...FLOATS.map(f => `${f}: f32`), ...UINTS.map(u => `${u}: u32`), `@align(16) mat: array<Mat, ${MATERIALS}>`, `grips: array<vec4f, ${2 * GRIPS}>`].join(', ')} }\n`;
+const GRIPS_AT = MATERIALS_AT + MATERIALS * MATERIAL.length;
+if ((GRIPS_AT + 8 * GRIPS) * 4 > SLOT) throw new Error('The uniforms need larger slots');
 
-const KERNELS = ['solveLinks', 'remapLinks', 'contacts', 'grab', 'wakeNeighbors', 'sleepAndCount', 'scanUp', 'scanDown', 'clearCells', 'clearWake', 'sortGrains',
+const KERNELS = ['solveLinks', 'remapLinks', 'hold', 'remapHeld', 'contacts', 'grab', 'wakeNeighbors', 'sleepAndCount', 'scanUp', 'scanDown', 'clearCells', 'clearWake', 'sortGrains',
                  'flagsToWords', 'compactActive', 'permuteWake', 'carryRoll', 'build', 'matchSlip', 'orderSlots', 'rescale', 'collectStats',
                  'pick', 'tagGrains', 'untagGrains'];
 const GROUP = { scanUp: 256, scanDown: 256, clearCells: 256, clearWake: 256, collectStats: 256 };
@@ -29,6 +31,7 @@ const scratch = new DataView(new ArrayBuffer(4));
 export const bitsOf = f => { scratch.setFloat32(0, f); return scratch.getUint32(0); };
 export const floatOf = u => { scratch.setUint32(0, u); return scratch.getFloat32(0); };
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const moveUnit = r => 2 ** Math.ceil(Math.log2(r / MOVE_STEPS));
 const gridBuckets = (n, wanted = 0) => { let c = 4096; while (c < n * 2 || c < wanted) c *= 2; return c; };
 
@@ -77,7 +80,7 @@ export class Sim {
         const make = async (name, entryPoint, constants = {}) => {
             sim.pipelines[name] = await device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } });
         };
-        await Promise.all([...KERNELS.map(k => make(k, k)), make('contactsSand', 'contacts', { DRY_SAND: 1 }), make('buildRemap', 'build', { REMAP: 1 })]);
+        await Promise.all([...KERNELS.map(k => make(k, k)), make('contactsSand', 'contacts', { DRY_SAND: 1 }), make('contactsSpecial', 'contacts', { SPECIAL: 1 }), make('linksSpecial', 'solveLinks', { SPECIAL: 1 }), make('buildRemap', 'build', { REMAP: 1 })]);
         return sim;
     }
     constructor(device) {
@@ -126,11 +129,19 @@ export class Sim {
         this.initialTop = n ? Math.max(high[1], scene.boxMin[1]) : scene.boxMin[1];
         const buckets = gridBuckets(cap), make = (bytes, more = 0) => this.device.createBuffer({
             size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | more });
+        // Materials with a law of their own. Snow and slime never come to rest
+        const used = new Set([...new Set(scene.phases.map(p => p & 7)), ...new Set(Array.from({ length: (scene.links?.length ?? 0) / 4 }, (_, k) => scene.links[4 * k + 3] & 7))]);
+        this.models = scene.materials.map((m, k) => used.has(k) ? MODELS[m.model] ?? 0 : 0);
+        this.special = this.models.some(m => m);
+        const slime = this.models.includes(MODELS.slime), links = (scene.links?.length ?? 0) / 4;
+        this.restless = slime || this.models.includes(MODELS.snow);
+        const held = [];
+        scene.phases.forEach((p, i) => { if (p & HELD && p >> 10 & 15) held.push(i); });
         const levels = Math.ceil((Math.max(buckets, cap) + 1) / 1000) + 64;
         this.buffers = { X: make(16 * cap * 4), M: make(8 * cap * 4), R: make(4 * cap * NEAR * ROWS.length), W: make(4 * ((cap + 1) * WORDS.length + 1)),
-                         C: make(4 * (buckets + 1 + levels + 32)), L: make(Math.max(16, scene.links?.length * 4 || 0)) };
+                         C: make(4 * (buckets + 1 + levels + 32)), L: make(16 * Math.max(1, links * (slime ? 2 : 1) + 2 * held.length)) };
         this.at = { cellStart: 0, scan: buckets + 1, stats: buckets + 1 + levels, activeCount: (cap + 1) * WORDS.length,
-                    pos: 0, pos2: cap, sorted: 2 * cap, grabOff: 3 * cap, moved: 0, moved2: cap, spin: 2 * cap, spin2: 3 * cap };
+                    pos: 0, pos2: cap, sorted: 2 * cap, grabOff: 3 * cap, linkMemory: slime ? links : 0, heldAt: links * (slime ? 2 : 1), moved: 0, moved2: cap, spin: 2 * cap, spin2: 3 * cap };
         ROWS.forEach((name, k) => { this.at[name] = k * NEAR * cap; });
         WORDS.forEach((name, k) => { this.at[name] = k * (cap + 1); });
         const { X, M, R, W, C, L } = this.buffers;
@@ -144,6 +155,16 @@ export class Sim {
             this.linked[scene.links[k]] = this.linked[scene.links[k + 1]] = 1;
             this.linkedMaterials |= 1 << (scene.links[k + 3] & 7);
         }
+        this.links = links;
+        this.slime = slime;
+        this.held = new Uint32Array(8 * held.length);
+        const inside = new Float32Array(this.held.buffer);
+        held.forEach((i, k) => {
+            const grip = (scene.phases[i] >> 10 & 15) - 1, { center, rotation: [x, y, z, w] } = scene.grips[grip];
+            const v = center.map((c, e) => scene.grains[4 * i + e] - c), t = cross([-x, -y, -z], v).map(a => 2 * a), u = cross([-x, -y, -z], t);
+            this.held.set([i, grip], 8 * k);
+            inside.set(v.map((a, e) => a + w * t[e] + u[e]), 8 * k + 4);
+        });
         this.sandOnly = !this.linkedMaterials && scene.phases.every(p => !(p & 7));
         this.reset();
     }
@@ -164,6 +185,10 @@ export class Sim {
         this.add(s.grains, s.speeds, s.phases, this.linked);
         if (s.links?.length) this.device.queue.writeBuffer(this.buffers.L, 0, s.links);
         this.device.queue.writeBuffer(this.buffers.C, 4 * (this.at.stats + 16), new Uint32Array(1));
+        if (this.slime) this.device.queue.writeBuffer(this.buffers.L, 16 * this.at.linkMemory, new Uint32Array(4 * this.links));
+        if (this.held.length) this.device.queue.writeBuffer(this.buffers.L, 16 * this.at.heldAt, this.held);
+        this.grips = (s.grips ?? []).map(g => ({ ...g }));
+        this.gripsMoved = false;
         this.stale = true;
     }
     disturb() { this.disturbedAt = this.serial + 1; this.idle = false; this.rebuild = true; }
@@ -174,7 +199,7 @@ export class Sim {
         const x = new Float32Array(4 * k), w = new Uint32Array(x.buffer), m = new Uint32Array(2 * k), { unit } = this;
         for (let i = 0; i < k; i++) {
             for (let c = 0; c < 3; c++) x[4 * i + c] = grains[4 * i + c];
-            w[4 * i + 3] = clamp(Math.floor(grains[4 * i + 3] / this.rMax * 255 + 0.5), 1, 255) | (phases[i] & 7) << 8 | (linked?.[i] ? NOSPIN : 0);
+            w[4 * i + 3] = clamp(Math.floor(grains[4 * i + 3] / this.rMax * 255 + 0.5), 1, 255) | (phases[i] & 7) << 8 | (linked?.[i] || this.models[phases[i] & 7] === MODELS.mud ? NOSPIN : 0);
             if (phases[i] & HELD) { w[4 * i + 3] |= PINNED | ASLEEP; m[2 * i + 1] = 0; this.top = Math.max(this.top, grains[4 * i + 1]); continue; }
             const [a, b, c] = speeds.subarray(4 * i, 4 * i + 3);
             this.stats.maxSpeed = Math.max(this.stats.maxSpeed, Math.hypot(a, b, c));
@@ -188,7 +213,8 @@ export class Sim {
         put(W, 4, at.phase, phases.subarray(0, k));
         put(W, 4, at.identity, Uint32Array.from({ length: k }, (_, i) => first + i));      // grains only get more, so it's their number
         const zero = new Uint32Array(k);
-        for (const name of ['used0', 'known', 'calm', 'wake', 'flag', 'pressure']) put(W, 4, at[name], zero);
+        for (const name of ['used0', 'known', 'calm', 'wake', 'flag', 'pressure', 'compaction']) put(W, 4, at[name], zero);
+        put(W, 4, at.initialSize, Uint32Array.from({ length: k }, (_, i) => w[4 * i + 3] & 255));
         this.n += k;
         this.stats.awake += k;
         this.revision++;
@@ -242,7 +268,8 @@ export class Sim {
             rRef: rMax, unit, invUnit: 1 / unit, grabRate: 1 - Math.exp(-60 * s.grabStrength * dt), ballRadius: s.ball ? s.ballRadius : 0,
             squeezeDrag: 1 - Math.exp(-s.squeezeDrag * dt), invFast: 2 / dt, partMove: s.partSpeed * dt,
             calmMove: Math.max(SLEEP_SPEED * dt, 2 * Math.abs(gdt2)),
-            calmLimit: s.sleeping && Math.abs(s.gravity) >= 0.1 ? Math.floor(SLEEP_AFTER / CALM_UNIT) : 1000,
+            slimeRate: -Math.expm1(-dt / 0.10),
+            calmLimit: s.sleeping && !this.restless && Math.abs(s.gravity) >= 0.1 ? Math.floor(SLEEP_AFTER / CALM_UNIT) : 1000,
             n, cap: this.cap, reordered: 0,
         };
         let reach = SEARCH_MARGIN;
@@ -255,7 +282,7 @@ export class Sim {
             const bonded = this.linkedMaterials >> k & 1 && (linkBreak <= 0 || linkAlpha > 1);     // by soft or unbreakable links
             reach = Math.max(reach, stickBreak + 0.1);
             this.f.set([m.friction, m.rolling, m.density, stick, stickBreak, Math.min(ratio, 1), bonded, linkAlpha,
-                        1 - (1 - Math.min(m.linkDamping ?? 0, 0.999)) ** (60 * dt), linkBreak], MATERIALS_AT + k * MATERIAL.length);
+                        1 - (1 - Math.min(m.linkDamping ?? 0, 0.999)) ** (60 * dt), linkBreak, this.models[k] ?? 0, m.strength ?? 0], MATERIALS_AT + k * MATERIAL.length);
         }
         p.reach = 1 + reach;
         const cs = 2 * rMax * p.reach * 1.001, buckets = gridBuckets(n), cells = e => Math.max(4, Math.ceil(e / cs));
@@ -304,7 +331,8 @@ export class Sim {
         }
         this.run('build', n, {}, reorder ? 'buildRemap' : 'build');
         if (reorder) {
-            this.run('remapLinks', (this.scene.links?.length ?? 0) / 4);
+            this.run('remapLinks', this.links);
+            this.run('remapHeld', this.held.length / 8);
             this.run('permuteWake', n);
             this.swap('wake');
             this.run('carryRoll', n);
@@ -317,6 +345,16 @@ export class Sim {
         this.listAge = 0;
         this.rebuild = this.wakeAll = false;
     }
+    // Puts the held grains to `part` of the way to where the grips will be at the end of this step
+    hold(to, part) {
+        this.grips.forEach(({ center: a, rotation: q }, k) => {
+            const { center: b, rotation: r } = to[k], sign = q.reduce((sum, v, e) => sum + v * r[e], 0) < 0 ? -1 : 1;
+            const turn = q.map((v, e) => v * (1 - part) + r[e] * part * sign), size = Math.hypot(...turn);
+            this.f.set(turn.map(v => v / size), GRIPS_AT + 8 * k);
+            this.f.set(a.map((v, e) => v + (b[e] - v) * part), GRIPS_AT + 8 * k + 4);
+        });
+        this.run('hold', this.held.length / 8);
+    }
     flipGrains() { for (const name of ['pos', 'moved', 'spin']) this.swap(name); }
 
     // One picture's worth of substeps
@@ -325,9 +363,12 @@ export class Sim {
         this.serial++;
         if (!this.n) return;
         if (s.ball || this.grabbed) this.disturb();
+        const to = this.grips.map((g, k) => s.grips?.[k] ?? g), moves = JSON.stringify(to) !== JSON.stringify(this.grips);
+        const holding = moves || this.gripsMoved;      // held grains also have to come to a stop
+        if (holding) { this.disturb(); this.wakeAll = true; }
         const p = this.setParams(s);
         const settings = JSON.stringify([p.gdt2, p.contactK, p.contactDamp, p.frictionK, p.frictionDamp, p.wallMu, p.squeezeDrag, p.calmLimit,
-                                         ...this.f.subarray(MATERIALS_AT)]);
+                                         ...this.f.subarray(MATERIALS_AT, GRIPS_AT)]);
         if (settings !== this.settings) { this.settings = settings; this.wakeAll = true; this.disturb(); }
         if (this.idle) return;
         this.revision++;
@@ -351,14 +392,17 @@ export class Sim {
             this.set({ ballX: s.ballFrom[0] + go[0] * (k + 1), ballY: s.ballFrom[1] + go[1] * (k + 1), ballZ: s.ballFrom[2] + go[2] * (k + 1),
                        seed: this.substeps });
             if (this.rebuild || this.listAge >= this.listLife) { this.buildLists(dt, reorder); reorder = false; }
+            if (holding) this.hold(to, (k + 1) / substeps);
             const { colors = [] } = this.scene;
-            for (let g = 0; g + 1 < colors.length; g++) this.run('solveLinks', colors[g + 1] - colors[g], { u0: colors[g] });
-            this.run('contacts', this.n, { compacted: this.compacted, last0: k === substeps - 1 }, this.sticky || !this.sandOnly ? 'contacts' : 'contactsSand');
+            for (let g = 0; g + 1 < colors.length; g++) this.run('solveLinks', colors[g + 1] - colors[g], { u0: colors[g] }, this.special ? 'linksSpecial' : 'solveLinks');
+            this.run('contacts', this.n, { compacted: this.compacted, last0: k === substeps - 1 }, this.special ? 'contactsSpecial' : this.sticky || !this.sandOnly ? 'contacts' : 'contactsSand');
             this.flipGrains();
             if (s.grabbing && this.grabbed) this.run('grab', this.n, { aX: s.grabPoint[0], aY: s.grabPoint[1], aZ: s.grabPoint[2] });
             this.listAge++;
             this.substeps++;
         }
+        this.grips = to;
+        this.gripsMoved = moves;
         const reader = this.readers.pop() ?? (this.pending < 4 ? this.reader() : null);
         if (!reader) { this.flush(); return; }
         this.run('clearCells', 16, { dst: this.at.stats });

@@ -1,7 +1,7 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall jelly-skin cloth-skin wall-skin tools bench]
-import { Sim, defaults, wantedLimits, floatOf, HELD } from './sim.js';
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin tools bench]
+import { Sim, defaults, wantedLimits, bitsOf, floatOf, HELD } from './sim.js';
 import { Skin } from './skin.js';
-import { scenes, kinds, Builder, R } from './scenes.js';
+import { scenes, kinds, Builder, pullGrips, random, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
 const device = await adapter.requestDevice({ requiredLimits: wantedLimits(adapter) });
@@ -219,6 +219,173 @@ async function tools() {
     console.log(`Poured: ${sim.n} grains, ${sim.stats.awake} awake, top ${sim.stats.maxY.toFixed(3)} m`);
     check(sim.n === 20 && !sim.stats.bad && sim.stats.maxY < 0.1, 'Poured grains get lost');
 }
+// Pairs of grains against the laws in src/constitutive.h. From laws() in metal/check.cpp
+async function laws() {
+    const pair = (kind, gap, v, linked, extra) => {
+        const e = empty(kind, extra);
+        e.b.add(0, 1, 0, R, 0);
+        e.b.add(gap, 1, 0, R, 0, 0, v);
+        const s = { ...e.scene(false), substeps: 24 };
+        return linked ? { ...s, links: new Uint32Array([0, 1, bitsOf(0.02), 0]), colors: [0, 1] } : s;
+    };
+    const still = s => ({ ...settings(s), gravity: 0 });
+    {   // Snow shrinks for good by what the pressure at each step says, and keeps its mass
+        const s = pair('snow', 0.011, [0, 0, 0]), p = still(s), sizes = [];
+        sim.load(s);
+        for (let run = 0; run < 2; run++) {
+            if (run) sim.reset();
+            let strain = 0, end;
+            for (let f = 0; f < 24; f++) {
+                await frames(p, 1, 1);
+                end = await sim.state();
+                const pressure = new Float32Array(await sim.copyOut(sim.buffers.W, 4 * sim.at.pressure, 8))[end.ids.indexOf(0)];
+                strain = Math.min(0.2, strain + 4 * p.dt * Math.max(0, pressure - 0.025 - 0.24 * strain));
+            }
+            const size = end.x[3], expected = 0.01 * Math.floor(255 * (1 - strain) + 0.5) / 255, left = end.v[0] + end.v[3];
+            sizes.push(size);
+            if (!run) console.log(`Snow: radius ${(1000 * size).toFixed(6)} mm (${(1000 * expected).toFixed(6)}), momentum left ${left.toPrecision(2)} m/s`);
+            check(size < 0.00999 && Math.abs(size - expected) < 1e-7, "Snow doesn't compact as its law says");
+            check(Math.abs(left) < 1e-3, 'Snow loses mass as it compacts');
+        }
+        check(sizes[0] === sizes[1], 'Compaction stays after a reset');
+    }
+    {   // The force that mud passes on is its yield stress and more, over the area of the contact
+        const s = pair('mud', 0.0199, [0, 0.1, 0]), p = still(s), slope = 0.1 * p.dt / 0.0199;
+        sim.load(s);
+        await frames(p, 1, 1);
+        const { v, ids } = await sim.state(), i = 3 * ids.indexOf(0), j = 3 - i, a = v[i + 1] - v[i] * slope, b = v[j + 1] - v[j] * slope;
+        const move = 0.075 * R * R * 0.75 / 1554 * 2 / R ** 3 * p.dt ** 2, expected = 0.5 * move * 400 * (1 + 4.588 / 4.758 * 5 ** 0.396) / p.dt, quantum = 0.01 / 524288 / p.dt;
+        console.log(`Mud: passes on ${a.toFixed(7)} m/s (${expected.toFixed(7)})`);
+        check(a > 0 && Math.abs(a - expected) < quantum && Math.abs(a + b - 0.1) < 2 * quantum, 'Wrong shear stress in mud');
+    }
+    // Slime tears right away if it's stretched too far, and first gives way a little
+    const rate = -Math.expm1(-1 / 1440 / 0.1), most = 0.34 / (1 - 0.82 * rate);
+    for (const over of [-0.01, 0.01, 0.26]) {
+        const s = pair('slime', 0.02 * (1 + most + over), [0, 0, 0], true), p = still(s);
+        sim.load(s);
+        for (let run = 0; run < 2; run++) {
+            if (run) sim.reset();
+            await frames(p, 1, 1);
+            check(sim.stats.broken === +(over > 0), 'Slime tears at the wrong stretch');
+        }
+    }
+    // Its stiffness fades, so what hangs from it sinks in the end to where the lasting part holds it
+    for (const kind of ['slime', 'flesh']) {
+        const linkStiffness = kind === 'slime' ? 3e3 : 1e3, s = pair(kind, 0.02, [0, 0, 0], true, { linkStiffness }), p = { ...settings(s), sleeping: false };
+        s.grains.set([0, 0.98, 0], 4);
+        s.phases[0] |= HELD;
+        sim.load(s);
+        for (let f = 0; f < 600; f += 6) { for (let k = 0; k < 6; k++) sim.step(p, 24); await settled(); }
+        const { x, ids } = await sim.state(), i = ids.indexOf(0), e = (x[4 * i + 1] - x[5 - 4 * i]) / 0.02 - 1;
+        const held = kind === 'slime' ? 0.18 * e : e * (0.3 + 0.7 * Math.min(e / kinds.flesh.linkBreak, 1)), expected = 9.81 * (kinds[kind].density / linkStiffness + p.dt ** 2) / 0.02;
+        console.log(`${kind}: hangs ${(100 * e).toFixed(2)}% longer, which holds ${held.toFixed(5)} (${expected.toFixed(5)})`);
+        check(Math.abs(held / expected - 1) < 0.03, 'Wrong stiffness');
+    }
+}
+// Columns of mud slump to the height that Pashias et al. (J. Rheol. 40, 1996) derived, and lumps stay where they land.
+// From mud() in metal/check.cpp
+const mudIn = (strength, inside, top, fall) => {
+    const rnd = random(7), e = empty('mud', { strength, friction: 0 }), step = 2.02 * R;
+    for (let y = R; y < top; y += step) for (let z = -0.3; z < 0.3; z += step) for (let x = -0.3; x < 0.3; x += step)
+        if (inside(x, y, z)) e.b.add(x + 0.2 * R * (rnd() - 0.5), y, z + 0.2 * R * (rnd() - 0.5), R * (0.8 + 0.2 * rnd()), 0, 0, [0, -fall, 0]);
+    return e;
+};
+async function shapeOf(inner) {
+    const { x, v } = await sim.state(), cell = 0.03, n = Math.ceil(2 * inner / cell), tops = new Map(), edge = [], s = { center: 0, speed: 0 };
+    for (let i = 0; i < sim.n; i++) {
+        const [px, py, pz, r] = x.subarray(4 * i, 4 * i + 4), away = Math.hypot(px, pz);
+        if (away < inner) { const key = Math.floor((px + inner) / cell) * n + Math.floor((pz + inner) / cell); tops.set(key, Math.max(tops.get(key) ?? 0, py + r)); }
+        edge.push(away + r);
+        s.center += py / sim.n;
+        s.speed += Math.hypot(v[3 * i], v[3 * i + 1], v[3 * i + 2]) / sim.n;
+    }
+    edge.sort((a, b) => a - b);
+    return { ...s, top: [...tops.values()].reduce((a, b) => a + b, 0) / tops.size, radius: edge[Math.floor(edge.length * 0.98)] };
+}
+async function slump(part) {
+    const height = 0.9, filled = 0.62, wide = 0.5 * filled * height, all = [0.02, 0.09, 0.13, 0.2, 0.6];
+    let last = 0;
+    for (const share of part === 'mud' ? all.slice(0, 3) : all.slice(2)) {
+        const strength = share * 1554 * 9.81 * filled * height, e = mudIn(strength, (x, y, z) => Math.hypot(x, z) < wide - R, 1.2 * height, 0), n = e.b.phases.length;
+        const bare = e.scene(true), around = Math.floor(2 * Math.PI * (wide + R) / (1.4 * R));
+        for (let y = R; y < 1.3 * height; y += 1.4 * R) for (let k = 0; k < around; k++) {
+            const a = 2 * Math.PI * k / around;
+            e.b.add((wide + R) * Math.cos(a), y, (wide + R) * Math.sin(a), R, 1, HELD);
+        }
+        const tube = e.scene(true), mud = tube.materials[0], runny = { ...mud, strength: 0 }, p = settings(tube, 24);
+        tube.materials = [runny, { ...kinds.ball, friction: 0 }];      // poured in runny, so that it packs at random
+        sim.load(tube);
+        for (let f = 0; f < 80; f++) { if (f === 60) tube.materials[0] = mud; sim.step(p, 24); if (f % 3 === 2) await settled(); }
+        await settled();
+        const { x, v, ids } = await sim.state();
+        ids.forEach((id, i) => { if (id < n) { bare.grains.set(x.subarray(4 * i, 4 * i + 4), 4 * id); bare.speeds.set(v.subarray(3 * i, 3 * i + 3), 4 * id); } });
+        sim.load(bare);
+        const before = (await shapeOf(0.6 * wide)).top, y = strength / (1554 * 9.81 * before), expected = y >= 0.5 ? before : before * 2 * y * (1 - Math.log(2 * y));
+        let low = 1e9, still = 0, now;
+        for (let f = 1; f <= 240; f++) {
+            sim.step(p, 24);
+            if (f % 3) continue;
+            await settled();
+            now = await shapeOf(0.4 * wide);
+            if (now.speed > 0.01) still = f / 60;
+            low = Math.min(low, now.top);
+        }
+        console.log(`Mud, strength ${share}: ${before.toFixed(3)} m high, then ${now.top.toFixed(3)} m (${expected.toFixed(3)}). Still after ${still.toFixed(2)} s, bounced ${(now.top - low).toFixed(4)} m`);
+        check(!sim.stats.bad, 'Invalid mud');
+        if (share < 0.05) check(now.top < 2 * expected, "Runny mud doesn't spread out");
+        else {
+            check(Math.abs(now.top / expected - 1) < 0.2, "Mud doesn't slump as measured");
+            check(now.top - low < 2 * R && still < 3 && now.speed < 0.002, 'Mud wobbles');
+        }
+        check(now.top > last, 'Thicker mud slumps further');
+        last = now.top;
+    }
+}
+async function lumps() {
+    let wide = 1e9;
+    for (const strength of [400, 2000]) {
+        const big = 0.3, e = mudIn(strength, (x, y, z) => Math.hypot(x, y - big - R, z) < big - R, 2 * big + 2 * R, 2.8), s = e.scene(true), p = settings(s, 24);
+        sim.load(s);
+        let low = 1e9, rise = 0, still = 0, now;
+        for (let f = 1; f <= 150; f++) {
+            sim.step(p, 24);
+            await settled();
+            now = await shapeOf(0.5 * big);
+            low = Math.min(low, now.center);
+            rise = Math.max(rise, now.center - low);
+            if (now.speed > 0.01) still = f / 60;
+        }
+        console.log(`Ball of mud, ${strength} Pa: comes up by ${rise.toFixed(4)} m, still after ${still.toFixed(2)} s, ${(now.radius / big).toFixed(2)} radii wide`);
+        check(rise < R && still < 1 && now.speed < 0.002, 'Mud bounces off the floor');
+        check(now.radius / big < wide && now.radius / big > 1.1, 'Mud splats wrong');
+        wide = now.radius / big;
+    }
+}
+// Clamps rip a slab of flesh apart
+async function flesh() {
+    const s = scenes.flesh.make(20000), p = settings(s), links = s.links.length / 4;
+    sim.load(s);
+    let done = 0, early;
+    for (let f = 1; f <= 240; f++) {
+        done = pullGrips(s, p, done);
+        await frames(p, s.substeps, 1);
+        if (f === 12) early = sim.stats.broken;
+        if (f % 60 && f !== 90) continue;
+        const { x, ids } = await sim.state();
+        let off = 0;
+        ids.forEach((id, i) => {
+            const grip = s.phases[id] >> 10 & 15;
+            if (!grip) return;
+            const a = s.grips[grip - 1], b = p.grips[grip - 1], turn = 2 * Math.atan2(b.rotation[2], b.rotation[3]), c = Math.cos(turn), z = Math.sin(turn);
+            const X = s.grains[4 * id] - a.center[0], Y = s.grains[4 * id + 1] - a.center[1];
+            off = Math.max(off, Math.hypot(b.center[0] + c * X - z * Y - x[4 * i], b.center[1] + z * X + c * Y - x[4 * i + 1], s.grains[4 * id + 2] - x[4 * i + 2]));
+        });
+        check(off < 2e-5, `Held grains don't follow their grip, by ${off}`);
+    }
+    console.log(`Flesh: ${sim.n} grains, ${links} links, ${early} broken at first, ${sim.stats.broken} in the end`);
+    check(!sim.stats.bad, 'Invalid flesh');
+    check(early < links / 200 && sim.stats.broken > links / 20 && sim.stats.broken < links / 2, "Flesh doesn't rip as it should");
+}
 // Surfaces must be closed, stay where the grains are, and be the same every time. From surfaces() in metal/check.cpp
 async function readSkin(skin) {
     const [nv, , nq] = new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.counts, 16));
@@ -275,10 +442,16 @@ async function surface(name) {
         }
         if (!breaks) check(last === first && !torn && part > 0.75 && part < 1.25, 'A soft solid comes apart');
     };
+    const count = name === 'flesh' ? 180 : 120;        // strands hold it for longer
+    let done = 0;
     await look(0);
-    await frames(p, s.substeps, 120, f => f % 20 ? null : look(f));
-    console.log(`    after 2 s: ${last} pieces, ${torn} torn vertices`);
-    check(!breaks || (last > first + 3 && torn > 1000), "The surface doesn't show where a solid is broken");
+    for (let f = 1; f <= count; f++) {
+        if (s.grips.length) done = pullGrips(s, p, done);
+        await frames(p, s.substeps, 1);
+        if (!(f % 20)) await look(f);
+    }
+    console.log(`    after ${count / 60} s: ${last} pieces, ${torn} torn vertices`);
+    check(!breaks || ((last > first + 3 || name === 'slime') && torn > 1000), "The surface doesn't show where a solid is broken");
     if (!breaks) return;
     // Every link that can break is broken: the most that there has to be room for
     sim.reset();
@@ -298,7 +471,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'jelly-skin', 'cloth-skin', 'wall-skin', 'tools'];
-for (const part of parts) if (part.endsWith('-skin')) await surface(part.slice(0, -5)); else await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'tools'];
+for (const part of parts) if (part.endsWith('-skin')) await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);

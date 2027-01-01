@@ -15,20 +15,20 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
 | Pause, reset | **Space**, **R** |
 
-`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `empty`) and the number of grains.
+`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `flesh`, `mud`, `slime`, `snow`, `empty`) and the number of grains.
 
 ## What is here
 
 | File | |
 | --- | --- |
-| `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, sleeping, neighbor lists |
+| `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, laws of materials, sleeping, neighbor lists |
 | `skin.js`, `skin.wgsl`, `passes.js` | Smooth surfaces of solids, in place of their grains |
 | `render.js`, `render.wgsl`, `looks.wgsl` | The picture, from `shaders/` |
-| `scenes.js` | The scenes, from `src/scene.cpp` |
+| `scenes.js`, `flesh.js` | The scenes, from `src/scene.cpp` and `metal/scenes.cpp` |
 | `app.js`, `index.html` | Tools, camera and controls |
 | `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
 
-Mud, flesh, slime, snow and colliders aren't here yet.
+Colliders and the smooth surface of mud aren't here yet.
 
 ```bash
 deno run -A --unstable-webgpu webgpu/check.js
