@@ -19,7 +19,7 @@ const WOKEN = 2u;
 @group(0) @binding(3) var<storage, read_write> R: array<u32>;             // neighbor rows
 @group(0) @binding(4) var<storage, read_write> W: array<u32>;             // one word per grain each
 @group(0) @binding(5) var<storage, read_write> C: array<atomic<u32>>;     // cells, sums, statistics
-@group(0) @binding(6) var<storage, read_write> L: array<vec4u>;           // links: two grains, their distance as bits, material
+@group(0) @binding(6) var<storage, read_write> L: array<vec4u>;           // links: two grains, their distance as bits (negative: broken), material and how much weaker it is
 
 override DRY_SAND: bool = false;
 override REMAP: bool = false;
@@ -107,6 +107,9 @@ fn invMassOf(w: u32) -> f32 {
 @compute @workgroup_size(64) fn solveLinks(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= A.count) { return; }
     let l = L[A.u0 + id.x];
+    let rest = bitcast<f32>(l.z);
+    if (rest <= 0.0) { return; }
+    let material = l.w & 7u;
     let xa = X[A.pos + l.x];
     let xb = X[A.pos + l.y];
     let wa = select(invMassOf(xa.w), 0.0, (xa.w & ASLEEP) != 0u);
@@ -118,9 +121,15 @@ fn invMassOf(w: u32) -> f32 {
     let d = (at3(xa) - at3(xb)) + (ma - mb);
     let len = len3(d);
     if (len < 1e-9) { return; }
+    let most = A.mat[material].linkBreak * (1.0 - f32(l.w >> 16u) * (1.0 / 65536.0));
+    if (most > 0.0 && len - rest > most * rest) {
+        L[A.u0 + id.x].z = bitcast<u32>(-rest);
+        atomicAdd(&C[A.stats + 16u], 1u);
+        return;
+    }
     let nrm = d * (1.0 / len);
-    var lambda = (bitcast<f32>(l.z) - len) / (w + A.mat[l.w].linkAlpha);
-    lambda -= A.mat[l.w].linkDamp * (dot3(ma - mb, nrm) + lambda * w) / w;
+    var lambda = (rest - len) / (w + A.mat[material].linkAlpha);
+    lambda -= A.mat[material].linkDamp * (dot3(ma - mb, nrm) + lambda * w) / w;
     if (wa > 0.0) { M[A.moved + l.x] = packMove(ma + nrm * (lambda * wa), vec3f(0.5)); }
     if (wb > 0.0) { M[A.moved + l.y] = packMove(mb - nrm * (lambda * wb), vec3f(0.5)); }
 }
@@ -410,6 +419,7 @@ fn number(i: u32) -> u32 {
     W[A.phase2 + s] = W[A.phase + i];
     W[A.pressure2 + s] = W[A.pressure + i];
     W[A.calm2 + s] = W[A.calm + i];
+    W[A.identity2 + s] = W[A.identity + i];
     if (A.compacted != 0u) { W[A.flag + s] = select(0u, 1u, (x.w & ASLEEP) == 0u); }
 }
 @compute @workgroup_size(64) fn flagsToWords(@builtin(global_invocation_id) id: vec3u) {

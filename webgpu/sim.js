@@ -10,10 +10,10 @@ const FLOATS = `floor0 dt invDt gdt2 contactK contactDamp frictionK frictionDamp
     grabRate ballX ballY ballZ ballRadius ballGoX ballGoY ballGoZ partMove squeezeDrag invFast calmMove aX aY aZ bX bY bZ`.split(/\s+/);
 const ROWS = ['list', 'list2', 'hist', 'hist2', 'roll'];
 const WORDS = ['used0', 'used2', 'known', 'known2', 'active0', 'phase', 'phase2', 'order', 'inv', 'cell', 'slot', 'pressure', 'pressure2',
-               'calm', 'calm2', 'wake', 'wake2', 'flag'];
+               'calm', 'calm2', 'wake', 'wake2', 'flag', 'identity', 'identity2'];
 const UINTS = [...`ground strideY strideZ mask bias calmAdd calmLimit wakeAll reordered compacted seed n cap count last0 u0 u1 u2 src dst
     pos pos2 sorted grabOff moved moved2 spin spin2 activeCount cellStart stats`.split(/\s+/), ...ROWS, ...WORDS];
-const MATERIAL = ['friction', 'rolling', 'density', 'stick', 'stickBreak', 'stiff', 'bonded', 'linkAlpha', 'linkDamp', 'unused0', 'unused1', 'unused2'];
+const MATERIAL = ['friction', 'rolling', 'density', 'stick', 'stickBreak', 'stiff', 'bonded', 'linkAlpha', 'linkDamp', 'linkBreak', 'unused0', 'unused1'];
 const FIELD = Object.fromEntries([...FLOATS, ...UINTS].map((name, k) => [name, k]));
 const MATERIALS_AT = Math.ceil((FLOATS.length + UINTS.length) / 4) * 4;
 const STRUCTS = `struct Mat { ${MATERIAL.map(m => `${m}: f32`).join(', ')} }
@@ -128,7 +128,7 @@ export class Sim {
             size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | more });
         const levels = Math.ceil((Math.max(buckets, cap) + 1) / 1000) + 64;
         this.buffers = { X: make(16 * cap * 4), M: make(8 * cap * 4), R: make(4 * cap * NEAR * ROWS.length), W: make(4 * ((cap + 1) * WORDS.length + 1)),
-                         C: make(4 * (buckets + 1 + levels + 16)), L: make(Math.max(16, scene.links?.length * 4 || 0)) };
+                         C: make(4 * (buckets + 1 + levels + 32)), L: make(Math.max(16, scene.links?.length * 4 || 0)) };
         this.at = { cellStart: 0, scan: buckets + 1, stats: buckets + 1 + levels, activeCount: (cap + 1) * WORDS.length,
                     pos: 0, pos2: cap, sorted: 2 * cap, grabOff: 3 * cap, moved: 0, moved2: cap, spin: 2 * cap, spin2: 3 * cap };
         ROWS.forEach((name, k) => { this.at[name] = k * NEAR * cap; });
@@ -142,7 +142,7 @@ export class Sim {
         this.linkedMaterials = 0;
         for (let k = 0; k < (scene.links?.length ?? 0); k += 4) {
             this.linked[scene.links[k]] = this.linked[scene.links[k + 1]] = 1;
-            this.linkedMaterials |= 1 << scene.links[k + 3];
+            this.linkedMaterials |= 1 << (scene.links[k + 3] & 7);
         }
         this.sandOnly = !this.linkedMaterials && scene.phases.every(p => !(p & 7));
         this.reset();
@@ -155,7 +155,7 @@ export class Sim {
         this.serial = this.disturbedAt = 0;
         this.lastDt = 1 / 60 / s.substeps;
         this.lastGdt2 = 9.81 * this.lastDt ** 2;
-        this.stats = { maxY: this.initialTop, maxSpeed: 0, meanSpeed: 0, awake: 0, bad: 0, reach: [0, 0, 0, 0] };
+        this.stats = { maxY: this.initialTop, maxSpeed: 0, meanSpeed: 0, awake: 0, bad: 0, broken: 0, reach: [0, 0, 0, 0] };
         this.top = this.initialTop;
         this.listAge = this.listLife = this.listed = this.substeps = this.sortedAt = 0;
         this.grabbed = this.wakeAll = this.compacted = false;
@@ -163,6 +163,7 @@ export class Sim {
         this.settings = '';
         this.add(s.grains, s.speeds, s.phases, this.linked);
         if (s.links?.length) this.device.queue.writeBuffer(this.buffers.L, 0, s.links);
+        this.device.queue.writeBuffer(this.buffers.C, 4 * (this.at.stats + 16), new Uint32Array(1));
         this.stale = true;
     }
     disturb() { this.disturbedAt = this.serial + 1; this.idle = false; this.rebuild = true; }
@@ -185,6 +186,7 @@ export class Sim {
         for (const name of ['moved', 'moved2']) put(M, 8, at[name], m);
         for (const name of ['spin', 'spin2']) put(M, 8, at[name], new Uint32Array(2 * k));
         put(W, 4, at.phase, phases.subarray(0, k));
+        put(W, 4, at.identity, Uint32Array.from({ length: k }, (_, i) => first + i));      // grains only get more, so it's their number
         const zero = new Uint32Array(k);
         for (const name of ['used0', 'known', 'calm', 'wake', 'flag', 'pressure']) put(W, 4, at[name], zero);
         this.n += k;
@@ -249,9 +251,11 @@ export class Sim {
             const m = materials[k] ?? materials[0], ratio = m.contactSpeed * dt / rMax, stick = clamp(m.stick * ratio * ratio, 0, 1);
             const stickBreak = stick > 0 ? clamp(m.stickBreak, 0, MAX_STRETCH) : 0;
             this.sticky ||= stick > 0;
+            const linkBreak = m.linkBreak ?? 0, linkAlpha = 1 / (dt * dt * Math.max(m.linkStiffness ?? 1e7, 1e-3));
+            const bonded = this.linkedMaterials >> k & 1 && (linkBreak <= 0 || linkAlpha > 1);     // by soft or unbreakable links
             reach = Math.max(reach, stickBreak + 0.1);
-            this.f.set([m.friction, m.rolling, m.density, stick, stickBreak, Math.min(ratio, 1), this.linkedMaterials >> k & 1,
-                        1 / (dt * dt * Math.max(m.linkStiffness ?? 1e7, 1e-3)), 1 - (1 - Math.min(m.linkDamping ?? 0, 0.999)) ** (60 * dt)], MATERIALS_AT + k * MATERIAL.length);
+            this.f.set([m.friction, m.rolling, m.density, stick, stickBreak, Math.min(ratio, 1), bonded, linkAlpha,
+                        1 - (1 - Math.min(m.linkDamping ?? 0, 0.999)) ** (60 * dt), linkBreak], MATERIALS_AT + k * MATERIAL.length);
         }
         p.reach = 1 + reach;
         const cs = 2 * rMax * p.reach * 1.001, buckets = gridBuckets(n), cells = e => Math.max(4, Math.ceil(e / cs));
@@ -290,7 +294,7 @@ export class Sim {
         this.run('sortGrains', n);
         if (reorder) {
             this.flipGrains();
-            for (const name of ['phase', 'pressure', 'calm', 'known', 'list', 'hist']) this.swap(name);
+            for (const name of ['phase', 'pressure', 'calm', 'identity', 'known', 'list', 'hist']) this.swap(name);
             this.swap('used0', 'used2');
         }
         if (this.compacted) {
@@ -359,10 +363,10 @@ export class Sim {
         if (!reader) { this.flush(); return; }
         this.run('clearCells', 16, { dst: this.at.stats });
         this.run('collectStats', this.n);
-        this.flush(e => e.copyBufferToBuffer(this.buffers.C, 4 * this.at.stats, reader, 0, 64));
+        this.flush(e => e.copyBufferToBuffer(this.buffers.C, 4 * this.at.stats, reader, 0, 80));
         this.read(reader, { serial: this.serial, n: this.n, epoch: this.epoch });
     }
-    reader() { return this.device.createBuffer({ size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); }
+    reader() { return this.device.createBuffer({ size: 80, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); }
     async read(reader, { serial, n, epoch }) {
         this.pending++;
         try { await reader.mapAsync(GPUMapMode.READ); } catch { return; } finally { this.pending--; }
@@ -371,7 +375,7 @@ export class Sim {
         this.readers.push(reader);
         if (epoch !== this.epoch) return;
         const maxY = this.scene.boxMin[1] + f[0];
-        this.stats = { maxY, maxSpeed: f[1], meanSpeed: u[2] / 4096 * 256 / n, awake: u[3] + this.n - n, bad: u[4], reach: [...f.subarray(5, 9)] };
+        this.stats = { maxY, maxSpeed: f[1], meanSpeed: u[2] / 4096 * 256 / n, awake: u[3] + this.n - n, bad: u[4], broken: u[16], reach: [...f.subarray(5, 9)] };
         this.top = Math.max(maxY, n < this.n ? this.top : maxY);
         if (!u[3] && serial > this.disturbedAt) this.idle = true;
     }
@@ -422,7 +426,7 @@ export class Sim {
         const { n, at, rMax, unit } = this, { X, M, W } = this.buffers;
         const raw = new Uint32Array(await this.copyOut(X, 16 * at.pos, 16 * n)), x = new Float32Array(raw.buffer.slice(0));
         const m = new Uint32Array(await this.copyOut(M, 8 * at.moved, 8 * n)), s = new Uint32Array(await this.copyOut(M, 8 * at.spin, 8 * n));
-        const used = new Uint32Array(await this.copyOut(W, 4 * at.used0, 4 * n)), v = new Float32Array(3 * n), spin = new Float32Array(3 * n), bits = new Uint32Array(n);
+        const used = new Uint32Array(await this.copyOut(W, 4 * at.used0, 4 * n)), ids = new Uint32Array(await this.copyOut(W, 4 * at.identity, 4 * n)), v = new Float32Array(3 * n), spin = new Float32Array(3 * n), bits = new Uint32Array(n);
         const links = new Uint32Array(await this.copyOut(this.buffers.L, 0, Math.max(this.scene.links?.length * 4 || 0, 16)));
         for (let i = 0; i < n; i++) {
             const w = bits[i] = raw[4 * i + 3], r = x[4 * i + 3] = (w & 255) * rMax / 255;
@@ -431,6 +435,6 @@ export class Sim {
             a[1] += this.lastGdt2;
             for (let k = 0; k < 3; k++) { v[3 * i + k] = a[k] / this.lastDt; spin[3 * i + k] = w & NOSPIN ? 0 : b[k] / (this.lastDt * r); }
         }
-        return { x, v, spin, used, bits, links };
+        return { x, v, spin, used, bits, links, ids };
     }
 }

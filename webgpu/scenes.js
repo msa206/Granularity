@@ -8,6 +8,8 @@ export const kinds = {
     firm: { color: [0.87, 0.68, 0.41], friction: 0.5, rolling: 0.3, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 96 * R, substeps: 96 },
     jelly: { color: [0.86, 0.22, 0.36], friction: 0.4, rolling: 0, density: 0.5, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 3e4, linkDamping: 0.1 },
     cloth: { color: [0.22, 0.50, 0.72], friction: 0.5, rolling: 0, density: 0.6, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 32 * R, linkStiffness: 3e6, linkDamping: 0.3 },
+    brick: { color: [0.72, 0.34, 0.24], friction: 0.4, rolling: 0, density: 1, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3, linkBreak: 0.03 },
+    ball: { color: [0.3, 0.34, 0.4], friction: 0.4, rolling: 0, density: 4, stick: 0, stickBreak: 0.05, contactSpeed: 60 * 20 * R, linkStiffness: 1e8, linkDamping: 0.3 },
     wet: { color: [0.62, 0.46, 0.27], friction: 0.5, rolling: 0.3, density: 1, stick: 0.1, stickBreak: 0.03, contactSpeed: 60 * 20 * R, substeps: 20 },
 };
 export function random(seed) {             // mulberry32
@@ -21,12 +23,13 @@ export function random(seed) {             // mulberry32
 // About the same fill depth at any number of grains
 const halfWidth = (grains, depthToWidth) => Math.max(0.4, 0.5 * Math.cbrt(grains * D ** 3 / depthToWidth));
 
-const SAND = 0, JELLY = 1, CLOTH = 2;
+const SAND = 0, JELLY = 1, CLOTH = 2, BRICK = 3, BALL = 4, stock = ['dry', 'jelly', 'cloth', 'brick', 'ball'];
 export class Builder {
-    grains = []; phases = []; colors = [];
+    grains = []; speeds = []; phases = []; colors = [];
     constructor(seed = 7) { this.rnd = random(seed); this.used = new Map(); }
-    add(x, y, z, r, material, flags = 0) {
+    add(x, y, z, r, material, flags = 0, speed = [0, 0, 0]) {
         this.grains.push(x, y, z, r);
+        this.speeds.push(...speed, 0);
         this.phases.push(Math.floor(this.rnd() * 65536) * 65536 + flags + material);
         return this.phases.length - 1;
     }
@@ -51,13 +54,13 @@ export class Builder {
         }
     }
     // Grains on a lattice, and a link to each neighbor in these directions. inside() gets coordinates scaled to -1..1
-    lattice(center, size, material, directions, inside, flags) {
+    lattice(center, size, material, directions, inside, flags, speed) {
         const [nx, ny, nz] = size, id = new Int32Array(nx * ny * nz).fill(-1), at = (x, y, z) => (y * nz + z) * nx + x;
         const each = f => { for (let y = 0; y < ny; y++) for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) f(x, y, z); };
-        const scaled = (v, n) => n > 1 ? 2 * v / (n - 1) - 1 : 0, place = (v, k) => center[k] + (v - 0.5 * (size[k] - 1)) * D;
+        const scaled = (v, n) => n > 1 ? 2 * v / (n - 1) - 1 : 0, f = Math.fround, place = (v, k) => f(f(center[k]) + f((v - 0.5 * (size[k] - 1)) * f(D)));
         each((x, y, z) => {
             if (!inside || inside(scaled(x, nx), scaled(y, ny), scaled(z, nz)))
-                id[at(x, y, z)] = this.add(place(x, 0), place(y, 1), place(z, 2), R, material, flags?.(x, y, z));
+                id[at(x, y, z)] = this.add(place(x, 0), place(y, 1), place(z, 2), R, material, flags?.(x, y, z), speed);
         });
         for (const [dx, dy, dz] of directions) each((x, y, z) => {
             const X = x + dx, Y = y + dy, Z = z + dz, a = id[at(x, y, z)];
@@ -70,23 +73,24 @@ export class Builder {
     link(a, b, material) {
         const taken = (this.used.get(a) ?? 0) | (this.used.get(b) ?? 0), color = 31 - Math.clz32(~taken & taken + 1);
         for (const i of [a, b]) this.used.set(i, (this.used.get(i) ?? 0) | 1 << color);
-        const g = this.grains, distance = Math.hypot(...[0, 1, 2].map(k => g[4 * a + k] - g[4 * b + k]));
+        // From the positions as the GPU has them. Otherwise solids would start out strained, by enough to change how a wall breaks
+        const g = this.grains, distance = Math.hypot(...[0, 1, 2].map(k => Math.fround(g[4 * a + k]) - Math.fround(g[4 * b + k])));
         (this.colors[color] ??= []).push(a, b, bitsOf(distance), material);
     }
-    solid(center, size, material, inside) {        // half of the 18 nearest directions: faces and edges
-        this.lattice(center, [size, size, size], material, [[1,0,0],[0,1,0],[0,0,1],[1,1,0],[1,-1,0],[1,0,1],[1,0,-1],[0,1,1],[0,1,-1]], inside);
+    solid(center, size, material, inside, speed) { // half of the 18 nearest directions: faces and edges
+        this.lattice(center, typeof size === 'number' ? [size, size, size] : size, material, [[1,0,0],[0,1,0],[0,0,1],[1,1,0],[1,-1,0],[1,0,1],[1,0,-1],[0,1,1],[0,1,-1]], inside, null, speed);
     }
     cloth(center, n) {                     // stretch, shear, bend. The corners stay where they are
         const edge = x => Math.min(x, n - 1 - x) < 4;
         this.lattice(center, [n, 1, n], CLOTH, [[1,0,0],[0,0,1],[1,0,1],[1,0,-1],[2,0,0],[0,0,2]], null, (x, y, z) => edge(x) && edge(z) ? HELD : 0);
     }
-    scene(materials, h, top) {
+    scene(materials, h, top, substeps = kinds[materials[0]].substeps) {
         const starts = [0];
         for (const c of this.colors) starts.push(starts.at(-1) + c.length / 4);
         const links = new Uint32Array(starts.at(-1) * 4);
         this.colors.forEach((c, k) => links.set(c, starts[k] * 4));
-        return { grains: new Float32Array(this.grains), speeds: new Float32Array(this.grains.length), phases: new Uint32Array(this.phases), links, colors: starts,
-                 radius: R, materials: materials.map(m => kinds[m]), substeps: kinds[materials[0]].substeps, boxMin: [-h, 0, -h], boxMax: [h, top, h] };
+        return { grains: new Float32Array(this.grains), speeds: new Float32Array(this.speeds), phases: new Uint32Array(this.phases), links, colors: starts,
+                 radius: R, materials: materials.map(m => kinds[m]), substeps, boxMin: [-h, 0, -h], boxMax: [h, top, h] };
     }
 }
 const sphere = (x, y, z) => x * x + y * y + z * z <= 1;
@@ -107,13 +111,20 @@ export const scenes = {
         b.sand(n, [-h + R, 0, -h + R], h - R);
         b.solid([-0.45 * h, y, 0], 24, JELLY);
         b.solid([0.45 * h, y + 0.2, 0.15 * h], 30, JELLY, sphere);
-        return b.scene(['dry', 'jelly', 'cloth'], h, 2.4 * h);
+        return b.scene(stock, h, 2.4 * h);
     } },
     cloth: { title: 'Cloth catches sand', make(n) {
         const h = Math.max(1.2, halfWidth(n, 0.12)), f = 0.35 * h, b = new Builder();
         b.cloth([0, 0.9 * h, 0], Math.floor(1.5 * h / D + 1e-4));
         b.sand(n, [-f, h, -f], f);
-        return b.scene(['dry', 'jelly', 'cloth'], h, Math.max(2.4 * h, 1.1 * h + n * D ** 3 * 1.3 / (4 * f * f)));
+        return b.scene(stock, h, Math.max(2.4 * h, 1.1 * h + n * D ** 3 * 1.3 / (4 * f * f)));
+    } },
+    wall: { title: 'Wall shatter', make(n) {
+        const k = Math.cbrt(n / 7.5), size = [Math.max(10, Math.floor(5 * k)), Math.max(6, Math.floor(3 * k)), Math.max(3, Math.floor(0.5 * k))];
+        const ball = Math.max(12, Math.floor(0.9 * k)), h = Math.max(1, 0.8 * size[0] * D), high = size[1] * D, b = new Builder();
+        b.solid([0, 0.5 * high, 0], size, BRICK);
+        b.solid([0.1 * h, 0.55 * high, -0.75 * h], ball, BALL, sphere, [0, 1, 7]);
+        return b.scene(stock, h, 1.5 * high + 0.5, 20);
     } },
     empty: { title: 'Empty floor', make() { return new Builder().scene(['dry'], 0.8, 1.6); } },
 };

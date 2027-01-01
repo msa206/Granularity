@@ -1,4 +1,4 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth tools bench]
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall tools bench]
 import { Sim, defaults, wantedLimits, floatOf, HELD } from './sim.js';
 import { scenes, kinds, Builder, R } from './scenes.js';
 
@@ -92,7 +92,7 @@ function stretches({ x, links }) {
     const out = [];
     for (let k = 0; k + 3 < links.length; k += 4) {
         const a = 4 * links[k], b = 4 * links[k + 1];
-        out.push(Math.hypot(x[a] - x[b], x[a + 1] - x[b + 1], x[a + 2] - x[b + 2]) / floatOf(links[k + 2]) - 1);
+        out.push(Math.hypot(x[a] - x[b], x[a + 1] - x[b + 1], x[a + 2] - x[b + 2]) / Math.abs(floatOf(links[k + 2])) - 1);
     }
     return out.sort((a, b) => a - b);
 }
@@ -138,7 +138,9 @@ async function links() {
         const end = await sim.state(), kept = momentum(end) / before, drift = Math.hypot(mean(end.v, 0) - 1, mean(end.v, 2)), all = stretches(end);
         const strain = Math.max(-all[0], all.at(-1));
         console.log(`Spinning jelly, ${n} substeps: keeps ${kept.toFixed(3)} of its angular momentum, drifts by ${drift.toFixed(5)} m/s, strain up to ${(100 * strain).toFixed(2)}%`);
-        check(Math.abs(kept - 1) < 1 / n && drift < 0.01 && strain < 0.05, 'A jelly in empty space changes its motion');
+        // Halving the step halves the loss of spin, until rounding takes over. With 96 substeps that alone costs 0.5% to
+        // 2.2%, depending on where the jelly starts. In Metal it's the same when its compiler may reorder sums, as it may here
+        check(Math.abs(kept - 1) < Math.max(1 / n, 0.03) && drift < 0.01 && strain < 0.05, 'A jelly in empty space changes its motion');
     }
 }
 async function object(name) {
@@ -155,7 +157,7 @@ async function object(name) {
         for (let i = 0; i < sim.n; i++) e += 0.5 * (last.v[3 * i] ** 2 + last.v[3 * i + 1] ** 2 + last.v[3 * i + 2] ** 2) + 9.81 * last.x[4 * i + 1];
         energies.push(e / sim.n);
     });
-    const colors = new Set(), heights = { 0: [], 1: [], 2: [] };
+    const colors = new Set(), heights = { 0: [], 1: [], 2: [], 3: [], 4: [] };
     for (let g = 0; g + 1 < s.colors.length; g++) {
         colors.clear();
         for (let k = s.colors[g]; k < s.colors[g + 1]; k++) for (const i of [s.links[4 * k], s.links[4 * k + 1]]) {
@@ -173,10 +175,11 @@ async function object(name) {
     const middle = Object.values(heights).filter(h => h.length).map(h => (h.reduce((a, b) => a + b) / h.length).toFixed(3));
     console.log(`${scenes[name].title}: ${sim.n} grains, ${s.links.length / 4} links in ${s.colors.length - 1} colors, energy ${energies[0].toFixed(2)} to ` +
         `${energies.at(-1).toFixed(2)} J/kg, 99.9% of the links stretched by less than ${(100 * strain).toFixed(1)}%, mean heights ${middle} m` +
-        (name === 'cloth' ? `, ${below} sand grains fell through` : ''));
+        (name === 'cloth' ? `, ${below} sand grains fell through` : '') + (name === 'wall' ? `, ${sim.stats.broken} links broken` : ''));
+    for (let i = 0; i < sim.n; i++) if (last.ids[i] >= sim.n || (s.phases[last.ids[i]] & 7) !== (last.bits[i] >> 8 & 7)) return check(false, 'Grains lose their numbers');
     check(!sim.stats.bad && !full, 'Invalid particles');
     check(energies.at(-1) < energies[0], 'An object gains energy');
-    check(strain < 0.4, 'Links give way');
+    check(name === 'wall' ? sim.stats.broken > 1000 : !sim.stats.broken && strain < 0.4, 'The wrong links give way');
     check(name !== 'cloth' || below < sim.n / 100, 'The cloth lets sand through');
 }
 // The mouse: a ray finds the pile, grabbed grains come along, a ball pushes, poured grains arrive
@@ -224,7 +227,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'tools'];
-for (const part of parts) await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'tools'];
+for (const part of parts) await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);

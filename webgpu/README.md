@@ -15,7 +15,7 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
 | Pause, reset | **Space**, **R** |
 
-`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `empty`) and the number of grains.
+`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `empty`) and the number of grains.
 
 ## What is here
 
@@ -27,7 +27,7 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | `app.js`, `index.html` | Tools, camera and controls |
 | `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
 
-Walls that break, mud, flesh, slime, snow, colliders and smooth surfaces aren't here yet.
+Mud, flesh, slime, snow, colliders and smooth surfaces aren't here yet.
 
 ```bash
 deno run -A --unstable-webgpu webgpu/check.js
