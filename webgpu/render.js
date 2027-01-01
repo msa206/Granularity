@@ -1,10 +1,11 @@
 import { compile } from './sim.js';
 const SHADOW = 2048, NEAR_Z = 0.02;
-const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball', 'color'];
+const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball'];
+const MATERIALS = 8, VALUES = 32 + 4 * (VECTORS.length + MATERIALS);
 const FLOATS = ['rRef', 'unit', 'gdt2', 'invDt'], UINTS = ['n', 'mode', 'pos', 'moved', 'phase', 'pressure'];
-const FRAME = `struct Frame { viewProj: mat4x4f, lightView: mat4x4f, ${[...VECTORS.map(v => `${v}: vec4f`), ...FLOATS.map(f => `${f}: f32`),
+const FRAME = `struct Frame { viewProj: mat4x4f, lightView: mat4x4f, ${[...VECTORS.map(v => `${v}: vec4f`), `color: array<vec4f, ${MATERIALS}>`, ...FLOATS.map(f => `${f}: f32`),
     ...UINTS.map(u => `${u}: u32`)].join(', ')} }\n`;
-const SIZE = (32 + 4 * VECTORS.length + 12) * 4;
+const SIZE = (VALUES + 12) * 4;
 
 export const add = (a, b, s = 1) => a.map((v, k) => v + b[k] * s);
 export const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -81,10 +82,10 @@ export class Renderer {
         put('camPos', ...eye, NEAR_Z); put('camRight', ...right, tx); put('camUp', ...up, ty); put('camFwd', ...forward, 0);
         put('boxMin', ...scene.boxMin, 0); put('boxMax', ...scene.boxMax, 0);
         put('viewSize', width, height, 1 / width, 1 / height);
-        put('ball', ...look.ball, look.ballRadius); put('color', ...scene.materials[0].color, 1);
-        const values = 32 + 4 * VECTORS.length;
-        f.set([sim.rMax, sim.unit, sim.lastGdt2, 1 / sim.lastDt], values);
-        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure], values + FLOATS.length);
+        put('ball', ...look.ball, look.ballRadius);
+        scene.materials.forEach((m, k) => f.set(m.color, VALUES - 4 * (MATERIALS - k)));
+        f.set([sim.rMax, sim.unit, sim.lastGdt2, 1 / sim.lastDt], VALUES);
+        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure], VALUES + FLOATS.length);
         this.device.queue.writeBuffer(this.uniforms, 0, this.data);
 
         const encoder = this.device.createCommandEncoder();

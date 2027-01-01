@@ -1,6 +1,6 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball drop column wet tools bench]
-import { Sim, defaults, wantedLimits } from './sim.js';
-import { scenes, kinds, R } from './scenes.js';
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth tools bench]
+import { Sim, defaults, wantedLimits, floatOf, HELD } from './sim.js';
+import { scenes, kinds, Builder, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
 const device = await adapter.requestDevice({ requiredLimits: wantedLimits(adapter) });
@@ -84,6 +84,101 @@ async function pile(name) {
     check(!full, 'A neighbor list overflowed');
     check(sim.stats.awake < sim.n / 10, "The pile doesn't come to rest");
 }
+const empty = (kind, extra) => ({ b: new Builder(), scene(ground) {
+    return { ...this.b.scene([kind], 1, 2), ground, materials: [{ ...kinds[kind], ...extra }], substeps: 20 };
+} });
+const mean = (v, k) => v.reduce((sum, x, i) => i % 3 === k ? sum + x : sum, 0) / (v.length / 3);
+function stretches({ x, links }) {
+    const out = [];
+    for (let k = 0; k + 3 < links.length; k += 4) {
+        const a = 4 * links[k], b = 4 * links[k + 1];
+        out.push(Math.hypot(x[a] - x[b], x[a + 1] - x[b + 1], x[a + 2] - x[b + 2]) / floatOf(links[k + 2]) - 1);
+    }
+    return out.sort((a, b) => a - b);
+}
+async function links() {
+    // A grain hanging from a held one stretches its link by g m / k, and by the g dt^2 it falls before the link acts
+    for (const n of [20, 96]) {
+        const e = empty('jelly', { linkStiffness: 2e3 });
+        e.b.add(0, 1, 0, R, 0, HELD);
+        e.b.add(0, 0.97, 0, R, 0);
+        e.b.link(0, 1, 0);
+        const s = e.scene(false), p = { ...settings(s, n), sleeping: false };
+        sim.load(s);
+        await frames(p, n, 300);
+        const stretch = 30 * stretches(await sim.state())[0], expected = 1000 * 9.81 * (0.5 / 2e3 + p.dt ** 2);
+        console.log(`Hanging grain, ${n} substeps: link stretches by ${stretch.toFixed(4)} mm (${expected.toFixed(4)})`);
+        check(Math.abs(stretch / expected - 1) < 0.02, 'Wrong link stiffness');
+    }
+    {
+        const e = empty('jelly', { linkStiffness: 1e8, linkDamping: 0.3, density: 4 });
+        e.b.solid([0, 6 * R, 0], 6, 0);
+        const s = e.scene(true), p = { ...settings(s), sleeping: false };
+        s.speeds.forEach((_, i) => { if (!(i % 4)) s.speeds[i] = 2; });
+        sim.load(s);
+        await frames(p, 20, 15);
+        const slowing = (2 - mean((await sim.state()).v, 0)) * 4, expected = p.wallFriction * 9.81;
+        console.log(`Sliding solid slows by ${slowing.toFixed(3)} m/s2 (${expected.toFixed(3)})`);
+        check(Math.abs(slowing / expected - 1) < 0.1, 'A solid glides over the floor on its own grains');
+    }
+    for (const n of [20, 48, 96]) {        // jelly turning in empty space
+        const e = empty('jelly'), turn = 5;
+        e.b.solid([0, 1, 0], 12, 0);
+        const s = e.scene(false), p = { ...settings(s, n), gravity: 0, sleeping: false };
+        for (let i = 0; i < s.speeds.length; i += 4) s.speeds.set([1 + turn * s.grains[i + 2], 0, -turn * s.grains[i]], i);
+        sim.load(s);
+        const momentum = ({ x, v }) => {
+            const c = [0, 2].map(k => { let sum = 0; for (let i = k; i < x.length; i += 4) sum += x[i]; return sum / sim.n; });
+            let sum = 0;
+            for (let i = 0; i < sim.n; i++) sum += (x[4 * i + 2] - c[1]) * v[3 * i] - (x[4 * i] - c[0]) * v[3 * i + 2];
+            return sum;
+        };
+        const before = momentum(await sim.state());
+        await frames(p, n, 120);
+        const end = await sim.state(), kept = momentum(end) / before, drift = Math.hypot(mean(end.v, 0) - 1, mean(end.v, 2)), all = stretches(end);
+        const strain = Math.max(-all[0], all.at(-1));
+        console.log(`Spinning jelly, ${n} substeps: keeps ${kept.toFixed(3)} of its angular momentum, drifts by ${drift.toFixed(5)} m/s, strain up to ${(100 * strain).toFixed(2)}%`);
+        check(Math.abs(kept - 1) < 1 / n && drift < 0.01 && strain < 0.05, 'A jelly in empty space changes its motion');
+    }
+}
+async function object(name) {
+    const s = scenes[name].make(20000), p = settings(s), energies = [];
+    sim.load(s);
+    let strain = 0, below = 0, last;
+    await frames(p, s.substeps, 120, async f => {
+        if (f % 20) return;
+        last = await sim.state();
+        // A few grains on the surface of soft jelly turn inside out, whatever the step
+        const all = stretches(last);
+        strain = Math.max(strain, all[all.length - 1 - Math.floor(all.length / 1000)]);
+        let e = 0;
+        for (let i = 0; i < sim.n; i++) e += 0.5 * (last.v[3 * i] ** 2 + last.v[3 * i + 1] ** 2 + last.v[3 * i + 2] ** 2) + 9.81 * last.x[4 * i + 1];
+        energies.push(e / sim.n);
+    });
+    const colors = new Set(), heights = { 0: [], 1: [], 2: [] };
+    for (let g = 0; g + 1 < s.colors.length; g++) {
+        colors.clear();
+        for (let k = s.colors[g]; k < s.colors[g + 1]; k++) for (const i of [s.links[4 * k], s.links[4 * k + 1]]) {
+            check(!colors.has(i), 'Two links of a color share a grain');
+            colors.add(i);
+        }
+    }
+    let full = 0;
+    for (let i = 0; i < sim.n; i++) {
+        const material = last.bits[i] >> 8 & 7;
+        heights[material].push(last.x[4 * i + 1]);
+        below += !material && last.x[4 * i + 1] < 0.3;
+        full += last.used[i] === 0xffffff;
+    }
+    const middle = Object.values(heights).filter(h => h.length).map(h => (h.reduce((a, b) => a + b) / h.length).toFixed(3));
+    console.log(`${scenes[name].title}: ${sim.n} grains, ${s.links.length / 4} links in ${s.colors.length - 1} colors, energy ${energies[0].toFixed(2)} to ` +
+        `${energies.at(-1).toFixed(2)} J/kg, 99.9% of the links stretched by less than ${(100 * strain).toFixed(1)}%, mean heights ${middle} m` +
+        (name === 'cloth' ? `, ${below} sand grains fell through` : ''));
+    check(!sim.stats.bad && !full, 'Invalid particles');
+    check(energies.at(-1) < energies[0], 'An object gains energy');
+    check(strain < 0.4, 'Links give way');
+    check(name !== 'cloth' || below < sim.n / 100, 'The cloth lets sand through');
+}
 // The mouse: a ray finds the pile, grabbed grains come along, a ball pushes, poured grains arrive
 async function tools() {
     const s = scenes.column.make(20000), p = settings(s), n = s.substeps;
@@ -110,13 +205,13 @@ async function tools() {
     let inside = 0;
     for (let i = 0; i < x.length; i += 4) inside += Math.hypot(x[i] - from[0], x[i + 1] - 0.1, x[i + 2]) < 0.1;
     check(!inside, `${inside} grains are inside of the ball`);
-    const empty = scenes.empty.make();
-    sim.load(empty, 1000);
+    const floor = scenes.empty.make();
+    sim.load(floor, 1000);
     for (let k = 0; k < 20; k++) {
         sim.add(new Float32Array([0.004 * (k % 3), 0.5, 0.004 * (k % 2), R]), new Float32Array([0, -2, 0, 0]), new Uint32Array([k << 16]));
-        await frames(settings(empty), empty.substeps, 4);
+        await frames(settings(floor), floor.substeps, 4);
     }
-    await frames(settings(empty), empty.substeps, 120);
+    await frames(settings(floor), floor.substeps, 120);
     console.log(`Poured: ${sim.n} grains, ${sim.stats.awake} awake, top ${sim.stats.maxY.toFixed(3)} m`);
     check(sim.n === 20 && !sim.stats.bad && sim.stats.maxY < 0.1, 'Poured grains get lost');
 }
@@ -129,7 +224,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'drop', 'column', 'wet', 'tools'];
-for (const part of parts) await (scenes[part] ? pile(part) : { ball, tools, bench }[part]());
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'tools'];
+for (const part of parts) await ({ ball, links, tools, bench }[part] ?? (['jelly', 'cloth'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);

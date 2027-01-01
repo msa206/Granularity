@@ -76,7 +76,7 @@ struct DeepPicture { @location(0) color: vec4f, @location(1) normal: vec4f, @bui
             case 1u: { col = ramp(sqrt(speedOf(i, w) / 5.0)); }
             case 2u: { col = ramp(bitcast<f32>(W[F.pressure + i]) * 25.0); }
             case 3u: { col = select(vec3f(0.96, 0.62, 0.20), vec3f(0.16, 0.22, 0.34), (w & ASLEEP) != 0u); }
-            default: { col = F.color.rgb * mix(0.78, 1.12, f32(W[F.phase + i] >> 16u) / 65535.0); }
+            default: { col = F.color[(w >> 8u) & 7u].rgb * mix(0.78, 1.12, f32(W[F.phase + i] >> 16u) / 65535.0); }
         }
         if ((w & GRABBED) != 0u) { col = mix(col, vec3f(1.0), 0.35); }
     }

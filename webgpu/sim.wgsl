@@ -6,6 +6,7 @@ const ALL_SLOTS = (1u << NEAR) - 1u;
 const PINNED = 1u << 11u;
 const GRABBED = 1u << 12u;
 const ASLEEP = 1u << 13u;
+const NOSPIN = 1u << 14u;                  // part of an object, whose links would not turn it along
 const SLACK = 0.14;
 const CROWD_SCALE = 4096.0;
 const SPIN_GAIN = 2.5;
@@ -18,6 +19,7 @@ const WOKEN = 2u;
 @group(0) @binding(3) var<storage, read_write> R: array<u32>;             // neighbor rows
 @group(0) @binding(4) var<storage, read_write> W: array<u32>;             // one word per grain each
 @group(0) @binding(5) var<storage, read_write> C: array<atomic<u32>>;     // cells, sums, statistics
+@group(0) @binding(6) var<storage, read_write> L: array<vec4u>;           // links: two grains, their distance as bits, material
 
 override DRY_SAND: bool = false;
 override REMAP: bool = false;
@@ -99,18 +101,48 @@ fn invMassOf(w: u32) -> f32 {
     return q * q * q / A.mat[select(materialOf(w), 0u, DRY_SAND)].density;
 }
 
+// ---------------------------------------------------------------- links
+// Adjusts the displacements of two linked grains. The links of one color never share a grain, and the colors run one
+// after another. u0: first link of the color
+@compute @workgroup_size(64) fn solveLinks(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= A.count) { return; }
+    let l = L[A.u0 + id.x];
+    let xa = X[A.pos + l.x];
+    let xb = X[A.pos + l.y];
+    let wa = select(invMassOf(xa.w), 0.0, (xa.w & ASLEEP) != 0u);
+    let wb = select(invMassOf(xb.w), 0.0, (xb.w & ASLEEP) != 0u);
+    let w = wa + wb;
+    if (w == 0.0) { return; }
+    let ma = unpackMove(M[A.moved + l.x]);
+    let mb = unpackMove(M[A.moved + l.y]);
+    let d = (at3(xa) - at3(xb)) + (ma - mb);
+    let len = len3(d);
+    if (len < 1e-9) { return; }
+    let nrm = d * (1.0 / len);
+    var lambda = (bitcast<f32>(l.z) - len) / (w + A.mat[l.w].linkAlpha);
+    lambda -= A.mat[l.w].linkDamp * (dot3(ma - mb, nrm) + lambda * w) / w;
+    if (wa > 0.0) { M[A.moved + l.x] = packMove(ma + nrm * (lambda * wa), vec3f(0.5)); }
+    if (wb > 0.0) { M[A.moved + l.y] = packMove(mb - nrm * (lambda * wb), vec3f(0.5)); }
+}
+@compute @workgroup_size(64) fn remapLinks(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= A.count) { return; }
+    let l = L[id.x];
+    L[id.x] = vec4u(W[A.inv + l.x], W[A.inv + l.y], l.zw);
+}
+
 // ---------------------------------------------------------------- contacts
 struct Motion { moved: vec3f, spin: vec3f }
 fn rollFriction(slip: vec3f, spin: vec3f, nrm: vec3f, grip: f32) -> vec3f {
     return clampLength((slip - cross(spin, nrm)) * (1.0 / (1.0 + SPIN_GAIN)), grip);
 }
-fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) -> Motion {
+fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, spins: bool) -> Motion {
     if (depth <= 0.0) { return m; }
     var o = m;
     o.moved += nrm * depth;
     var slip = o.moved - carry;
     slip = less3(slip, nrm, dot3(slip, nrm));
     let grip = mu * depth;
+    if (!spins) { o.moved -= clampLength(slip, grip); return o; }
     let brake = SPIN_GAIN * rolling * depth;
     let drag = clampLength(slip, grip);
     let left = m.spin + cross(nrm, drag) * SPIN_GAIN;
@@ -134,7 +166,9 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
     if ((wi & ASLEEP) != 0u) { return; }
     let pi = at3(xi);
     let mi = unpackMove(M[A.moved + i]);
-    let si = unpackMove(M[A.spin + i]);
+    let spins = DRY_SAND || (wi & NOSPIN) == 0u;
+    var si = vec3f(0.0);
+    if (spins) { si = unpackMove(M[A.spin + i]); }
     let ri = radiusOf(wi);
     let massi = invMassOf(wi);
     let mati = A.mat[select(materialOf(wi), 0u, DRY_SAND)];
@@ -178,7 +212,7 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
         let soft = 1.0 / max(crowdi, crowdOf(wj));
         let closing = dot3(now, nrm);
         var sj = vec3f(0.0);
-        if ((wj & ASLEEP) == 0u) { sj = unpackMove(M[A.spin + j]); }
+        if ((wj & (ASLEEP | NOSPIN)) == 0u) { sj = unpackMove(M[A.spin + j]); }
         let arm = dist / rs;
         let slide = less3(less3(now, nrm, closing), cross(si + sj, nrm), arm);
         let touches = overlap > 0.0;
@@ -192,7 +226,12 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
 
         var slid = 0u;
         var rolled = 0u;
-        if (remembered) { slid = R[A.hist + row]; rolled = R[A.roll + row]; }
+        let rolls = DRY_SAND || (wi & wj & NOSPIN) == 0u;
+        // Not inside a linked object: its links already hold neighbors in place, and when it turns or flexes the
+        // remembered slip would pump energy into them until it bursts
+        let inside = !DRY_SAND && mati.bonded > 0.0 && materialOf(wi) == materialOf(wj);
+        if (remembered && !inside) { slid = R[A.hist + row]; }
+        if (remembered && rolls) { rolled = R[A.roll + row]; }
         var slip = slide + unpackSlip(slid, slipUnscale);
         slip = clampLength(less3(slip, nrm, dot3(slip, nrm)), grip / kt);
         let noise = scramble(((min(i, j) * 0x85ebca6bu) ^ scramble(max(i, j))) + A.seed * 0x9e3779b9u);
@@ -202,25 +241,27 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
         let damp = A.frictionDamp * stiff * soft + kt * rest;
         let drag = clampLength(slip * kt + slide * damp, grip);
         delta += (nrm * push - drag) * share;
-        let lever = rj / rs;
-        let rolling = si * lever - sj * (1.0 - lever);
-        let brake = max(mati.rolling, matj.rolling) * (max(push, 0.0) + hold);
-        let lag = clampLength(rolling + unpackSlip(rolled, slipUnscale), brake / kt);
-        R[A.roll + row] = packSlip(lag, slipScale, noise * 0x9e3779b1u, i > j);
-        let resist = clampLength(lag * kt + rolling * damp, brake);
-        twist += (cross(nrm, drag) * arm - resist * lever) * share;
+        if (rolls) {
+            let lever = rj / rs;
+            let rolling = si * lever - sj * (1.0 - lever);
+            let brake = max(mati.rolling, matj.rolling) * (max(push, 0.0) + hold);
+            let lag = clampLength(rolling + unpackSlip(rolled, slipUnscale), brake / kt);
+            R[A.roll + row] = packSlip(lag, slipScale, noise * 0x9e3779b1u, i > j);
+            let resist = clampLength(lag * kt + rolling * damp, brake);
+            twist += (cross(nrm, drag) * arm - resist * lever) * share;
+        }
         overlapSum += max(overlap, 0.0);
         touching += 1u;
     }
     if (has != had) { W[A.known + i] = has; }
 
     var m = Motion(mi + clampLength(delta, 0.3 * ri), si + clampLength(twist, 0.3 * ri) * SPIN_GAIN);
-    if (A.ground != 0u) { m = wall(m, vec3f(0.0), vec3f(0.0, 1.0, 0.0), A.floor0 + ri - (pi.y + m.moved.y), A.wallMu, mati.rolling); }
+    if (A.ground != 0u) { m = wall(m, vec3f(0.0), vec3f(0.0, 1.0, 0.0), A.floor0 + ri - (pi.y + m.moved.y), A.wallMu, mati.rolling, spins); }
     if (A.ballRadius > 0.0) {
         let d = pi + m.moved - vec3f(A.ballX, A.ballY, A.ballZ);
         let l = len3(d);
         if (l < A.ballRadius + ri && l > 1e-6) {
-            m = wall(m, vec3f(A.ballGoX, A.ballGoY, A.ballGoZ), d * (1.0 / l), A.ballRadius + ri - l, 0.4, mati.rolling);
+            m = wall(m, vec3f(A.ballGoX, A.ballGoY, A.ballGoZ), d * (1.0 / l), A.ballRadius + ri - l, 0.4, mati.rolling, spins);
         }
     }
     let go = clampLength(m.moved, MAX_TRAVEL * ri);
@@ -233,7 +274,7 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
     let cr = crowd + (n - crowd) * select(1.0 / 64.0, 0.25, n > crowd);
     X[A.pos2 + i] = put3(pi + go, (wi & 0xffffu) | (min(u32(cr * CROWD_SCALE + 0.5), 0xffffu) << 16u));
     M[A.moved2 + i] = packMove(next, roundingMove());
-    M[A.spin2 + i] = packMove(clampLength(m.spin, MAX_TRAVEL * ri) * keep, roundingSpin());
+    if (spins) { M[A.spin2 + i] = packMove(clampLength(m.spin, MAX_TRAVEL * ri) * keep, roundingSpin()); }
     if (A.last0 != 0u) { W[A.pressure + i] = bitcast<u32>(squeeze); }
 }
 
@@ -250,7 +291,7 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32) 
 // ---------------------------------------------------------------- sleeping
 fn motion2(w: u32, i: u32) -> f32 {
     let m = motionOf(w, unpackMove(M[A.moved + i]));
-    if ((w & ASLEEP) != 0u) { return dot3(m, m); }
+    if ((w & (ASLEEP | NOSPIN)) != 0u) { return dot3(m, m); }
     let s = unpackMove(M[A.spin + i]);
     return dot3(m, m) + dot3(s, s) * (1.0 / SPIN_GAIN);
 }
