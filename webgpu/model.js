@@ -1,4 +1,4 @@
-// Solids made from OBJ and STL files, which keep grains out. From src/mesh.cpp and metal/model.cpp.
+// Solids made from OBJ and STL files, which keep grains out. From src/mesh.cpp.
 // Also runs as a worker, see obstacle()
 const MOST_FACES = 250000, MOST_VERTICES = 750000;
 const check = (ok, reason) => { if (!ok) throw new Error(reason); };

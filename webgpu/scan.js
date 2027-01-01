@@ -1,4 +1,4 @@
-// A scan of the real surroundings, and the ground for a scene that is cut out of it. From metal/scan.cpp. Knows nothing
+// A scan of the real surroundings, and the ground for a scene that is cut out of it. Knows nothing
 // of WebXR. Everything in here is in meters of the real world, with y up
 const AROUND = 0.5, ABOVE = 0.5, BELOW = 1;            // what is cut out around a place
 export const SCALE = 2.5;                  // a grain would be 2 cm wide. The scene is this much larger than the world, so it looks like gravel

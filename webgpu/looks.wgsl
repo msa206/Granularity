@@ -1,4 +1,4 @@
-// What the surfaces look like. From metal/skin.metal and metal/light.h, which have it from shaders/skin.* and noise.glsl.
+// What the surfaces look like. From shaders/skin.* and noise.glsl.
 // This goes after render.wgsl
 @group(0) @binding(4) var<storage, read> S: array<u32>;       // the buffers of skin.wgsl
 @group(0) @binding(5) var<storage, read> V: array<vec4u>;

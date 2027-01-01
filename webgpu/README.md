@@ -17,7 +17,7 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 
 ## Sand on real surfaces
 
-**AR** appears where the browser offers WebXR's `immersive-ar`, which is Chrome on Android with ARCore, and some headsets. Safari on iPhone and iPad doesn't; the app in `metal/` does this there. Look around until the net covers a table, then tap it. 1 m around that place is used. Keep a finger on it to pour. **Camera off** shows only the shape, without the room.
+**AR** appears where the browser offers WebXR's `immersive-ar`, which is Chrome on Android with ARCore, and some headsets. Safari on iPhone and iPad doesn't. Look around until the net covers a table, then tap it. 1 m around that place is used. Keep a finger on it to pour. **Camera off** shows only the shape, without the room.
 
 The shape comes from a mesh of the room, the depth camera, level planes, or a hit test, whichever the device has. Like WebGPU, it needs https or localhost.
 
@@ -35,7 +35,7 @@ The scene **Model** pours sand on a solid. **Open…** takes an OBJ or STL file,
 | `scan.js`, `ar.js` | The shape of real surroundings, and AR through WebXR |
 | `model.js` | Reads OBJ and STL files and measures the distances that keep grains out, in a worker |
 | `render.js`, `render.wgsl`, `looks.wgsl` | The picture, from `shaders/` |
-| `scenes.js`, `flesh.js` | The scenes, from `src/scene.cpp` and `metal/scenes.cpp` |
+| `scenes.js`, `flesh.js` | The scenes, from `src/scene.cpp` |
 | `app.js`, `index.html` | Tools, camera and controls |
 | `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
 

@@ -1,4 +1,4 @@
-// Smooth surfaces that are drawn in place of the grains of jelly, cloth, bricks and metal. From metal/skin.mm, see skin.wgsl
+// Smooth surfaces that are drawn in place of the grains of jelly, cloth, bricks and metal. See skin.wgsl
 import { Passes, Room } from './passes.js';
 
 export const LOOKS = { plain: 1, mud: 2, flesh: 3, metal: 4, jelly: 5, brick: 6, cloth: 7 };

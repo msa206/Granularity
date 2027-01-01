@@ -1,4 +1,4 @@
-// One smooth surface around all grains of mud, wherever they are. From metal/fluid.mm, see fluid.wgsl
+// One smooth surface around all grains of mud, wherever they are. See fluid.wgsl
 import { Passes, Room } from './passes.js';
 import { LOOKS } from './skin.js';
 

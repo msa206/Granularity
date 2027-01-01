@@ -222,7 +222,7 @@ async function tools() {
     console.log(`Poured: ${sim.n} grains, ${sim.stats.awake} awake, top ${sim.stats.maxY.toFixed(3)} m`);
     check(sim.n === 20 && !sim.stats.bad && sim.stats.maxY < 0.1, 'Poured grains get lost');
 }
-// Pairs of grains against the laws in src/constitutive.h. From laws() in metal/check.cpp
+// Pairs of grains against the laws in src/constitutive.h.
 async function laws() {
     const pair = (kind, gap, v, linked, extra) => {
         const e = empty(kind, extra);
@@ -286,7 +286,6 @@ async function laws() {
     }
 }
 // Columns of mud slump to the height that Pashias et al. (J. Rheol. 40, 1996) derived, and lumps stay where they land.
-// From mud() in metal/check.cpp
 const mudIn = (strength, inside, top, fall) => {
     const rnd = random(7), e = empty('mud', { strength, friction: 0 }), step = 2.02 * R;
     for (let y = R; y < top; y += step) for (let z = -0.3; z < 0.3; z += step) for (let x = -0.3; x < 0.3; x += step)
@@ -389,7 +388,7 @@ async function flesh() {
     check(!sim.stats.bad, 'Invalid flesh');
     check(early < links / 200 && sim.stats.broken > links / 20 && sim.stats.broken < links / 2, "Flesh doesn't rip as it should");
 }
-// From models() in metal/check.cpp. First a sphere of radius 0.5, or its lower half without a lid
+// First a sphere of radius 0.5, or its lower half without a lid
 function round(half) {
     const points = [], faces = [], around = 48;
     for (let j = 0; j <= (half ? 16 : 32); j++) for (let i = 0; i < (j && j < 32 ? around : 1); i++) {
@@ -495,7 +494,7 @@ async function scan() {
     const flat = Scan.cut([{ points: [[-9, 1, -9], [9, 1, -9], [9, 1, 9], [-9, 1, 9]], faces: [[0, 2, 1], [0, 3, 2]] }], [1, 1, 1]), f = build(flat, R);
     check(flat.mesh.flat && Math.abs(f.half[0] - 0.5 * SCALE) < 1e-5 && Math.abs(f.half[2] - 0.5 * SCALE) < 1e-5 && f.shape.faces && Math.abs(flat.origin[0] - 1) < 1e-6, 'A level plane is cut wrong');
 }
-// Surfaces must be closed, stay where the grains are, and be the same every time. From surfaces() in metal/check.cpp
+// Surfaces must be closed, stay where the grains are, and be the same every time.
 async function readSkin(skin) {
     const [nv, , nq] = new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.counts, 16));
     const at = new Float32Array(await sim.copyOut(skin.V, 16 * skin.at.at, 16 * nv)), vertex = new Uint32Array(await sim.copyOut(skin.V, 16 * skin.at.vertices, 48 * nv));
@@ -520,7 +519,7 @@ function volume({ quads, at }) {
     for (let q = 0; q < quads.length; q += 4) { const [a, b, c, d] = quads.subarray(q, q + 4).map(v => 4 * v); sum += (part(a, b, c) + part(a, c, d)) / 6; }
     return sum;
 }
-// The surface around mud. From fluid() in metal/check.cpp
+// The surface around mud.
 async function mudSkin() {
     const r = 0.01, fluid = await Fluid.create(device);
     const read = async () => {

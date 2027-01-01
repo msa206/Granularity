@@ -1,4 +1,4 @@
-// Smooth surfaces around solids, in place of their grains. From metal/skin.metal, which has it from src/solids.cuh and src/lattice.cuh.
+// Smooth surfaces around solids, in place of their grains. From src/solids.cuh and src/lattice.cuh.
 //
 // Every grain of a solid fills one cell of the grid it started in. A face between two cells opens up as soon as no
 // links hold them together there. Corners of the grid belong to up to eight cells. The ones that still hold together

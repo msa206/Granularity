@@ -1,4 +1,4 @@
-// A smooth surface around grains, wherever they are. Ported from metal/fluid.metal.
+// A smooth surface around grains, wherever they are.
 //
 // Every grain adds its volume to a grid, which is then blurred. That gives the part of space that is filled, and the
 // surface runs where it drops below a fixed share of packed grains. The grid only exists in blocks close to grains, so
