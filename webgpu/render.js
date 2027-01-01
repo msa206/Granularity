@@ -2,9 +2,9 @@ import { compile } from './sim.js';
 import { Skin } from './skin.js';
 import { Fluid } from './fluid.js';
 const SHADOW = 2048, NEAR_Z = 0.02;
-const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball', 'modelTurn', 'modelAt'];
+const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball', 'modelTurn', 'modelAt', 'camMid', 'aim'];
 const MATERIALS = 8, VALUES = 32 + 4 * (VECTORS.length + MATERIALS);
-const FLOATS = ['rRef', 'unit', 'gdt2', 'invDt'], UINTS = ['n', 'mode', 'pos', 'moved', 'phase', 'pressure', 'hidden', 'skinAt', 'skinVertex', 'skinQuad'];
+const FLOATS = ['rRef', 'unit', 'gdt2', 'invDt'], UINTS = ['n', 'mode', 'pos', 'moved', 'phase', 'pressure', 'hidden', 'skinAt', 'skinVertex', 'skinQuad', 'real', 'net'];
 const FRAME = `diagnostic(off, derivative_uniformity);
 struct Frame { viewProj: mat4x4f, lightView: mat4x4f, ${[...VECTORS.map(v => `${v}: vec4f`), `color: array<vec4f, ${MATERIALS}>`, ...FLOATS.map(f => `${f}: f32`),
     ...UINTS.map(u => `${u}: u32`)].join(', ')} }\n`;
@@ -22,6 +22,8 @@ export class Camera {
         const right = normalize(cross(forward, [0, 1, 0]));
         return { eye: add(this.focus, forward, -this.distance), right, up: cross(right, forward), forward };
     }
+    // Half of how wide and high the picture is at a distance of 1, and how far its middle is off, in halves of the picture
+    lens(aspect) { const ty = Math.tan(this.fov / 2); return { tx: ty * aspect, ty, sx: 0, sy: 0 }; }
     ray(x, y, width, height) {             // y counts down from the top
         const { eye, right, up, forward } = this.axes(), ty = Math.tan(this.fov / 2), tx = ty * width / height;
         return [eye, normalize(add(add(forward, right, (2 * x / width - 1) * tx), up, (1 - 2 * y / height) * ty))];
@@ -46,12 +48,12 @@ export class Renderer {
             ...(depth ? { depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: depth } } : {}) });
         const inside = ['rgba16float', 'rgba8unorm'];
         // The far end of the picture is at a depth of 0
-        [r.grain, r.floor, r.shadow, r.ao, r.composite, r.surface, r.surfaceShadow, r.solid, r.solidShadow] = await Promise.all([
+        [r.grain, r.floor, r.shadow, r.ao, r.composite, r.surface, r.surfaceShadow, r.solid, r.solidShadow, r.real] = await Promise.all([
             make('grainVertex', 'grainFragment', 2, inside, 'greater'), make('floorVertex', 'floorFragment', 2, inside, 'greater'),
             make('shadowVertex', 'shadowFragment', 1, [], 'less'), make('fullVertex', 'aoFragment', 3, ['rg16float']),
             make('fullVertex', 'compositeFragment', 4, [format]),
             make('skinVertex', 'skinFragment', 2, inside, 'greater'), make('skinShadow', null, 1, [], 'less'),
-            make('modelVertex', 'modelFragment', 2, inside, 'greater'), make('modelShadow', null, 1, [], 'less')]);
+            make('modelVertex', 'modelFragment', 2, inside, 'greater'), make('modelShadow', null, 1, [], 'less'), make('realVertex', 'realFragment', 2, inside, 'greater')]);
         r.device = device;
         r.data = new ArrayBuffer(SIZE);
         // The second copy is the same but for where the surface of mud is
@@ -73,7 +75,7 @@ export class Renderer {
         this.modelV?.destroy();
         this.modelV = null;
         this.model = model;
-        if (!model) return;
+        if (!model?.corners.length) { this.model = null; return; }
         this.modelV = this.device.createBuffer({ size: model.corners.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         this.device.queue.writeBuffer(this.modelV, 0, model.corners);
         this.modelGroup = this.bind(sim, this.uniforms, { V: this.modelV });
@@ -81,6 +83,7 @@ export class Renderer {
     bind({ buffers: { X, M, W } }, uniforms, { S, V }) {
         return this.device.createBindGroup({ layout: this.layouts[0], entries: [uniforms, X, M, W, S ?? this.nothing, V ?? this.nothing].map((buffer, binding) => ({ binding, resource: { buffer } })) });
     }
+    placeOf(sim) { return sim.colliders[0]?.now ?? { center: [0, 0, 0], rotation: [0, 0, 0, 1] }; }       // a scan isn't a collider yet
     resize(width, height) {
         if (this.width === width && this.height === height) return;
         for (const t of this.textures ?? []) t.destroy();
@@ -92,6 +95,8 @@ export class Renderer {
         this.shaded = group(3, this.corners);
         [this.width, this.height] = [width, height];
     }
+    // real: 1 if it goes in front of a camera's picture, 2 for the same without that picture. net: shows the scan, with a
+    // square around aim
     // look: mode (0: own colors, 1: speed, 2: pressure, 3: awake), grains: show them instead of surfaces, ball, ballRadius
     draw(target, sim, camera, look) {
         const { width, height } = target, { scene, at } = sim, f = new Float32Array(this.data), u = new Uint32Array(this.data);
@@ -105,22 +110,23 @@ export class Renderer {
         }
         const skins = plain && skin.materials, mud = plain && fluid.materials;
         if (mud) this.mud ??= this.bind(sim, this.mudUniforms, fluid);
-        const { eye, right, up, forward } = camera.axes(), ty = Math.tan(camera.fov / 2), tx = ty * width / height;
+        const { eye, right, up, forward } = camera.axes(), { tx, ty, sx, sy } = camera.lens(width / height), { real = 0, net = 0 } = look;
         const row = (m, r, a, w) => { for (let k = 0; k < 3; k++) f[m + 4 * k + r] = a[k]; f[m + 12 + r] = w; };
         const put = (name, ...v) => f.set(v, 32 + 4 * VECTORS.indexOf(name));
-        row(0, 0, right.map(v => v / tx), -dot(right, eye) / tx);
-        row(0, 1, up.map(v => v / ty), -dot(up, eye) / ty);
+        row(0, 0, add(right.map(v => v / tx), forward, -sx), -dot(right, eye) / tx + sx * dot(forward, eye));
+        row(0, 1, add(up.map(v => v / ty), forward, -sy), -dot(up, eye) / ty + sy * dot(forward, eye));
         row(0, 2, [0, 0, 0], NEAR_Z);
         row(0, 3, forward, -dot(forward, eye));
         this.placeLight(row, put, sim, look);
         put('camPos', ...eye, NEAR_Z); put('camRight', ...right, tx); put('camUp', ...up, ty); put('camFwd', ...forward, 0);
+        put('camMid', ...add(add(forward, right, sx * tx), up, sy * ty), 0); put('aim', ...look.aim ?? [0, 0, 0, 0]);
         put('boxMin', ...scene.boxMin, sim.rMax); put('boxMax', ...scene.boxMax, 0);
         put('viewSize', width, height, 1 / width, 1 / height);
         put('ball', ...look.ball, look.ballRadius);
-        if (this.model) { const { now } = sim.colliders[0]; put('modelTurn', ...now.rotation); put('modelAt', ...now.center, 0); }
+        if (this.model) { const now = this.placeOf(sim); put('modelTurn', ...now.rotation); put('modelAt', ...now.center, 0); }
         scene.materials.forEach((m, k) => f.set(m.color, VALUES - 4 * (MATERIALS - k)));
         f.set([sim.rMax, sim.unit, sim.lastGdt2, 1 / sim.lastDt], VALUES);
-        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure, skins | mud, ...skins ? [skin.at.at, skin.at.vertices, skin.at.quad] : []], VALUES + FLOATS.length);
+        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure, skins | mud, ...skins ? [skin.at.at, skin.at.vertices, skin.at.quad] : [0, 0, 0], real, net], VALUES + FLOATS.length);
         this.device.queue.writeBuffer(this.uniforms, 0, this.data);
         if (mud) {
             u.set([fluid.at.at, fluid.at.vertices, fluid.at.quad], VALUES + FLOATS.length + UINTS.indexOf('skinAt'));
@@ -130,7 +136,7 @@ export class Renderer {
         const encoder = this.device.createCommandEncoder();
         const pass = (colors, depth, far, groups, draw) => {
             const e = encoder.beginRenderPass({
-                colorAttachments: colors.map(view => ({ view, loadOp: 'clear', storeOp: 'store', clearValue: [0.11, 0.13, 0.16, 1] })),
+                colorAttachments: colors.map(view => ({ view, loadOp: 'clear', storeOp: 'store', clearValue: real === 1 ? [0, 0, 0, 0] : [0.11, 0.13, 0.16, 1] })),
                 ...(depth ? { depthStencilAttachment: { view: depth, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: far } } : {}) });
             groups.forEach((g, k) => e.setBindGroup(k, g));
             draw(e);
@@ -158,8 +164,8 @@ export class Renderer {
             e.setBindGroup(0, this.grains);
         };
         const whole = pipeline => e => { e.setPipeline(pipeline); e.draw(3); };
-        pass([], this.shadowMap, 1, [this.grains], e => { grains(e, this.shadow); surface(e, this.surfaceShadow); model(e, this.solidShadow); });
-        pass([this.color, this.normal], this.depth, 0, [this.grains, this.lit], e => { grains(e, this.grain); surface(e, this.surface); model(e, this.solid); e.setPipeline(this.floor); e.draw(6); });
+        pass([], this.shadowMap, 1, [this.grains], e => { grains(e, this.shadow); surface(e, this.surfaceShadow); if (!real) model(e, this.solidShadow); });     // the real light already made the shadows of real things
+        pass([this.color, this.normal], this.depth, 0, [this.grains, this.lit], e => { grains(e, this.grain); surface(e, this.surface); model(e, real ? this.real : this.solid); if (!real) { e.setPipeline(this.floor); e.draw(6); } });
         pass([this.corners], null, 0, [this.grains, this.lit, this.pictures], whole(this.ao));
         pass([target.createView()], null, 0, [this.grains, this.lit, this.pictures, this.shaded], whole(this.composite));
         this.device.queue.submit([encoder.finish()]);
@@ -170,8 +176,8 @@ export class Renderer {
         const { boxMin, boxMax } = sim.scene, [west, east, north, south] = sim.stats.reach;
         let lo = [Math.min(boxMin[0], -west), boxMin[1], Math.min(boxMin[2], -north)];
         let hi = [Math.max(boxMax[0], east), Math.max(sim.top, 0.1), Math.max(boxMax[2], south)];
-        if (this.model) {
-            const { now } = sim.colliders[0], { half } = this.model;
+        if (this.model && !look.real) {
+            const now = this.placeOf(sim), { half } = this.model;
             lo = lo.map((v, k) => Math.min(v, now.center[k] - half[k]));
             hi = hi.map((v, k) => Math.max(v, now.center[k] + half[k]));
         }

@@ -236,11 +236,12 @@ fn cloth(in: Skin, normal: vec3f, toEye: vec3f) -> Lit {
 // ---------------------------------------------------------------- a collider, in the color that it has in the original
 struct Solid { @builtin(position) at: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f }
 fn turnedBy(q: vec4f, v: vec3f) -> vec3f { let t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
-@vertex fn modelVertex(@builtin(vertex_index) id: u32) -> Solid {
+fn solidCorner(id: u32) -> Solid {
     let v = V[id];
     let world = F.modelAt.xyz + turnedBy(F.modelTurn, bitcast<vec3f>(v.xyz));
     return Solid(F.viewProj * vec4f(world, 1.0), world, turnedBy(F.modelTurn, wayOf(v.w)));
 }
+@vertex fn modelVertex(@builtin(vertex_index) id: u32) -> Solid { return solidCorner(id); }
 @fragment fn modelFragment(in: Solid) -> Picture {
     let toEye = normalize(F.camPos.xyz - in.world);
     var face = normalize(cross(dpdy(in.world), dpdx(in.world)));
@@ -252,4 +253,39 @@ fn turnedBy(q: vec4f, v: vec3f) -> vec3f { let t = 2.0 * cross(q.xyz, v); return
 }
 @vertex fn modelShadow(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
     return vec4f(shadowPlace(F.modelAt.xyz + turnedBy(F.modelTurn, bitcast<vec3f>(V[id].xyz))).at, 1.0);
+}
+
+// ---------------------------------------------------------------- real surroundings
+// They hide what is behind them, and darken where grains keep the light away. The rest of the camera's picture stays
+struct Real { @builtin(position) at: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) corner: vec3f }
+@vertex fn realVertex(@builtin(vertex_index) id: u32) -> Real {
+    let s = solidCorner(id);
+    let k = id % 3u;
+    return Real(s.at, s.world, s.normal, vec3f(vec3u(k) == vec3u(0u, 1u, 2u)));
+}
+// Nothing real is in the shadow map, so sand on a table would also darken the floor below. What is this far up doesn't count
+fn nearShadow(p: vec3f) -> f32 {
+    let at = shadowPlace(p).at;
+    let size = vec2f(textureDimensions(shadowMap));
+    let px = vec2i((vec2f(at.x, -at.y) * 0.5 + 0.5) * size);
+    var first = 1.0;
+    for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) { first = min(first, textureLoad(shadowMap, clamp(px + vec2i(x, y), vec2i(0), vec2i(size) - 1), 0)); } }
+    return max(shadowAt(p), smoothstep(0.9, 1.2, (at.z - first) / F.lightTexel.z));
+}
+@fragment fn realFragment(in: Real) -> Picture {
+    let w = in.corner / fwidth(in.corner);
+    let toEye = F.camPos.xyz - in.world;
+    var n = normalize(in.normal);
+    if (dot(n, toEye) < 0.0) { n = -n; }
+    let lit = nearShadow(in.world + n * 0.3 * F.boxMin.w);
+    let off = abs(in.world - F.aim.xyz);
+    let chosen = F.aim.w > 0.0 && max(off.x, off.z) < F.aim.w && off.y < 2.0 * F.aim.w;
+    var net = 0.0;
+    if (F.net != 0u) { net = select(0.08, 0.25, chosen) + 0.5 * (1.0 - saturate(min(w.x, min(w.y, w.z)) - 0.5)); }
+    let color = select(vec3f(0.05, 0.6, 1.0), vec3f(0.1, 1.0, 0.1), chosen);
+    let normal = vec4f(n * 0.5 + 0.5, 1.0);
+    if (F.real == 2u) { return Picture(vec4f(mix(shade(vec3f(0.30), n, lit), color, net), 1.0), normal); }
+    let dark = 0.7 * (1.0 - lit) * saturate(3.0 * dot(n, F.toLight.xyz));
+    let a = net + (1.0 - net) * dark;
+    return Picture(vec4f(color * net / max(a, 1e-4), a), normal);
 }

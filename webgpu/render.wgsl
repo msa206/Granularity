@@ -148,7 +148,7 @@ struct Floor { @builtin(position) at: vec4f, @location(0) world: vec3f }
 }
 fn positionAt(px: vec2f, depth: f32) -> vec3f {
     let ndc = (px + 0.5) * F.viewSize.zw * 2.0 - 1.0;
-    return (F.camFwd.xyz + F.camRight.xyz * (ndc.x * F.camRight.w) - F.camUp.xyz * (ndc.y * F.camUp.w)) * (F.camPos.w / depth);
+    return (F.camMid.xyz + F.camRight.xyz * (ndc.x * F.camRight.w) - F.camUp.xyz * (ndc.y * F.camUp.w)) * (F.camPos.w / depth);
 }
 @fragment fn aoFragment(@builtin(position) at: vec4f) -> @location(0) vec2f {
     let last = vec2i(F.viewSize.xy) - 1;
@@ -197,6 +197,10 @@ fn cornersAt(px: vec2i) -> f32 {
 }
 @fragment fn compositeFragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let px = vec2i(at.xy);
-    let c = textureLoad(colorMap, px, 0).rgb * cornersAt(px) * 0.8;
-    return vec4f(pow(saturate(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)), vec3f(1.0 / 2.2)), 1.0);
+    let drawn = textureLoad(colorMap, px, 0);
+    let light = cornersAt(px);
+    let c = drawn.rgb * light * 0.8;
+    // Over the picture of a camera, corners between grains and real things get dark, too
+    let a = select(1.0, 1.0 - (1.0 - drawn.a) * mix(1.0, light, 0.5), F.real == 1u);
+    return vec4f(pow(saturate(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)), vec3f(1.0 / 2.2)) * a, a);
 }

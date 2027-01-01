@@ -15,6 +15,12 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
 | Pause, reset | **Space**, **R** |
 
+## Sand on real surfaces
+
+**AR** appears where the browser offers WebXR's `immersive-ar`, which is Chrome on Android with ARCore, and some headsets. Safari on iPhone and iPad doesn't; the app in `metal/` does this there. Look around until the net covers a table, then tap it. 1 m around that place is used. Keep a finger on it to pour. **Camera off** shows only the shape, without the room.
+
+The shape comes from a mesh of the room, the depth camera, level planes, or a hit test, whichever the device has. Like WebGPU, it needs https or localhost.
+
 The scene **Model** pours sand on a solid. **Open…** takes an OBJ or STL file, or drop one on the page. It stays on your computer. **Grab** moves the solid around. `Fluted.obj` is the one from `examples/`, under the same CC0 license.
 
 `?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `flesh`, `mud`, `slime`, `snow`, `empty`, `model`) and the number of grains.
@@ -26,6 +32,7 @@ The scene **Model** pours sand on a solid. **Open…** takes an OBJ or STL file,
 | `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, laws of materials, colliders, sleeping, neighbor lists |
 | `skin.js`, `skin.wgsl`, `passes.js` | Smooth surfaces of solids, in place of their grains |
 | `fluid.js`, `fluid.wgsl` | The smooth surface of mud |
+| `scan.js`, `ar.js` | The shape of real surroundings, and AR through WebXR |
 | `model.js` | Reads OBJ and STL files and measures the distances that keep grains out, in a worker |
 | `render.js`, `render.wgsl`, `looks.wgsl` | The picture, from `shaders/` |
 | `scenes.js`, `flesh.js` | The scenes, from `src/scene.cpp` and `metal/scenes.cpp` |

@@ -182,7 +182,7 @@ function voxelize(v, faces, h, r, closed, wall) {
     }
     return { origin, nx, ny, nz, voxel: h, distance };
 }
-function packWay(n) {                      // octahedral, as in skin.wgsl
+export function packWay(n) {                      // octahedral, as in skin.wgsl
     const size = Math.abs(n[0]) + Math.abs(n[1]) + Math.abs(n[2]) || 1;
     let x = n[0] / size, z = n[2] / size;
     if (n[1] < 0) [x, z] = [(1 - Math.abs(z)) * (x >= 0 ? 1 : -1), (1 - Math.abs(x)) * (z >= 0 ? 1 : -1)];

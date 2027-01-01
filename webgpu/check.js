@@ -1,8 +1,9 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin mud-skin bowl tray fountain tools bench]
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin mud-skin bowl tray fountain scan tools bench]
 import { Sim, defaults, wantedLimits, bitsOf, floatOf, HELD } from './sim.js';
 import { Skin } from './skin.js';
 import { Fluid } from './fluid.js';
 import { build, readMesh, distanceTo, hitModel } from './model.js';
+import { Scan, SCALE } from './scan.js';
 import { scenes, modelScene, kinds, Builder, pullGrips, random, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
@@ -463,6 +464,37 @@ async function fountain() {
     console.log(`Fountain: ${sim.n} grains at ${s.substeps} substeps, ${sim.stats.awake} still moved, at most ${(1000 * deep).toFixed(2)} mm inside`);
     check(!sim.stats.bad && sim.stats.awake < sim.n / 50 && deep < 0.2 * R, 'Sand gets into the fountain');
 }
+// A rough table with a box on it, as a depth camera sees them, and a floor beside it. Then sand on top
+async function scan() {
+    const rnd = random(5), off = () => 0.003 * Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd()), middle = [3, 0.4, -2], all = new Scan();
+    const height = (x, z) => Math.abs(x - 0.1) < 0.1 && Math.abs(z) < 0.1 ? 0.12 : x < -0.35 ? -0.7 : 0;
+    for (let k = 0; k < 60000; k++) { const x = 1.6 * rnd() - 0.8, z = 1.6 * rnd() - 0.8; if (Math.abs(x - 0.25) < 0.04 && Math.abs(z) < 0.1) continue; all.heights.add([middle[0] + x, middle[1] + height(x, z) + off() + (rnd() < 0.01 ? 0.3 * rnd() : 0), middle[2] + z]); }
+    const patches = all.patches(), at = Scan.hit(patches, [3.3, 2, -2.3], [0, -1, 0]), box = Scan.hit(patches, [3.1, 2, -2], [0, -1, 0]), low = Scan.hit(patches, [2.55, 2, -2], [0, -1, 0]);
+    check(Math.abs(at[1] - 0.4) < 0.005 && Math.abs(box[1] - 0.52) < 0.01 && Math.abs(low[1] + 0.3) < 0.01, 'The scan is at the wrong height');
+    const hidden = Scan.hit(patches, [3.25, 2, -2], [0, -1, 0]);          // beside the box, where the camera didn't see
+    check(hidden && Math.abs(hidden[1] - 0.4) < 0.01, 'A gap in the scan is open');
+    check(!Scan.hit(patches, [5, 2, -2], [0, -1, 0]), 'There is ground where nothing was seen');
+    const { origin, ...from } = Scan.cut(patches, middle), o = build(from, R), s = modelScene(o, 9.81 * SCALE), p = { ...settings(s), gravity: 9.81 * SCALE }, b = new Builder();
+    check(Math.abs(o.half[0] - 0.5 * SCALE) < 0.01 && Math.abs(origin[1] + 0.3) < 0.02, 'The wrong part was cut out');
+    const top = (0.4 + 0.12 - origin[1]) * SCALE;
+    for (let j = 0; j < 40; j++) for (let k = -5; k <= 5; k++) for (let i = -5; i <= 5; i++)
+        if (i * i + k * k <= 25) b.add(0.1 * SCALE + 2.1 * R * i, top + 0.1 + 2.1 * R * j, 2.1 * R * k, R * (0.8 + 0.2 * rnd()), 0, 0, [0, -2, 0]);
+    Object.assign(s, { grains: new Float32Array(b.grains), speeds: new Float32Array(b.speeds), phases: new Uint32Array(b.phases) });
+    sim.load(s);
+    await frames(p, s.substeps, 300);
+    const { x } = await sim.state(), count = [0, 0, 0];
+    let deep = 0;
+    for (let i = 0; i < x.length; i += 4) {
+        const y = x[i + 1] / SCALE + origin[1];        // on the box, on the table, on the floor, or in between
+        if (y > 0.5) count[0]++; else if (y > 0.37) count[1]++; else if (y < -0.2) count[2]++;
+        deep = Math.max(deep, x[i + 3] - distanceTo(o, o.shape.start, x.subarray(i, i + 3)));
+    }
+    console.log(`Scan: ${o.mesh.faces.length} faces, ${sim.n} grains at ${s.substeps} substeps: ${count.join(', ')} on the box, the table and the floor, ${sim.stats.awake} still moved, at most ${(1000 * deep).toFixed(2)} mm inside`);
+    check(count[0] > 50 && count[1] > 500 && count[0] + count[1] + count[2] > sim.n * 0.98 && !sim.stats.bad && sim.stats.awake < sim.n / 50 && deep < 0.3 * R, "Sand doesn't rest on what was scanned");
+    // One large face is cut to size
+    const flat = Scan.cut([{ points: [[-9, 1, -9], [9, 1, -9], [9, 1, 9], [-9, 1, 9]], faces: [[0, 2, 1], [0, 3, 2]] }], [1, 1, 1]), f = build(flat, R);
+    check(flat.mesh.flat && Math.abs(f.half[0] - 0.5 * SCALE) < 1e-5 && Math.abs(f.half[2] - 0.5 * SCALE) < 1e-5 && f.shape.faces && Math.abs(flat.origin[0] - 1) < 1e-6, 'A level plane is cut wrong');
+}
 // Surfaces must be closed, stay where the grains are, and be the same every time. From surfaces() in metal/check.cpp
 async function readSkin(skin) {
     const [nv, , nq] = new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.counts, 16));
@@ -631,7 +663,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'mud-skin', 'bowl', 'tray', 'fountain', 'tools'];
-for (const part of parts) if (part.endsWith('-skin') && part !== 'mud-skin') await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, 'mud-skin': mudSkin, bowl, tray: bowl, fountain, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'mud-skin', 'bowl', 'tray', 'fountain', 'scan', 'tools'];
+for (const part of parts) if (part.endsWith('-skin') && part !== 'mud-skin') await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, 'mud-skin': mudSkin, bowl, tray: bowl, fountain, scan, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);

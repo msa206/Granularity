@@ -21,16 +21,30 @@
     .busy #model { opacity: 0.5; pointer-events: none; }
     .busy #model > * { pointer-events: none; }
     #notice { position: fixed; top: 110px; left: 0; right: 0; margin: auto; width: fit-content; max-width: calc(100% - 48px); box-sizing: border-box; padding: 10px 16px; background: #1c2126; color: #eceff2; border-radius: 10px; }
+    #ar { top: 0; bottom: auto; padding-bottom: 0; display: none; }
+    .ar #ar { display: flex; }
+    .ar #top, .ar #model { display: none; }
+    #hint { flex-basis: 100%; text-align: center; color: #fff; text-shadow: 0 1px 4px #000; }
+    html:has(.ar), .ar { background: transparent; }
+    .ar > #view { visibility: hidden; }
     #problem { position: fixed; inset: 0; margin: auto; width: min(440px, calc(100% - 48px)); height: fit-content; box-sizing: border-box; padding: 20px 24px;
                background: #1c2126; color: #eceff2; border-radius: 14px; white-space: pre-line; overflow-wrap: anywhere; }
 </style>
 <canvas id="view" aria-label="Simulation"></canvas>
+<div id="ui">
+<div id="ar" class="bar">
+    <button id="camera" aria-pressed="false">Camera off</button>
+    <button id="again">New place</button>
+    <button id="leave">Leave AR</button>
+    <span id="hint" role="status"></span>
+</div>
 <div id="top" class="bar">
     <select id="scene" aria-label="Scene"></select>
     <select id="grains" aria-label="Grains"></select>
     <select id="colors" aria-label="Colors">
         <option value="0">Surfaces</option><option value="grains">Grains</option><option value="1">Speed</option><option value="2">Pressure</option><option value="3">Awake</option>
     </select>
+    <button id="enter" hidden>AR</button>
     <span id="stats"></span>
 </div>
 <div id="model" class="bar" hidden>
@@ -50,5 +64,6 @@
 </div>
 <div id="notice" role="status" hidden></div>
 <div id="problem" role="alert" hidden></div>
+</div>
 <script type="module" src="app.js"></script>
 </html>

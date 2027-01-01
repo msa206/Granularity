@@ -2,6 +2,7 @@
 import { Sim, defaults, wantedLimits } from './sim.js';
 import { Camera, Renderer, add, dot } from './render.js';
 import { scenes, modelScene, pullGrips, random, R } from './scenes.js';
+import { Ar, canAr } from './ar.js';
 import { obstacle, distanceTo, hitModel, tipped, turned, upright, SMALLEST, LARGEST } from './model.js';
 
 const $ = id => document.getElementById(id), canvas = $('view'), query = new URLSearchParams(location.search);
@@ -28,7 +29,34 @@ class App {
         const most = Sim.most(this.sim.device);
         this.sim.load(scene, Math.min(scene.phases.length + this.wanted + ROOM, most));
         this.renderer.setScene(this.sim);
-        this.renderer.setModel(this.sim, pours ? this.model : null);
+        this.here = pours ? this.model : null;
+        this.renderer.setModel(this.sim, this.here);
+        this.begun(scene);
+    }
+    // A scan of something real in place of a scene. Sand only comes from the tool
+    loadReal(model, gravity) {
+        this.release();
+        const scene = modelScene(model, gravity);
+        this.wanted = 0;
+        this.sim.load(scene, Math.min(2 * this.count, Sim.most(this.sim.device)));
+        this.renderer.setScene(this.sim);
+        this.renderer.setModel(this.sim, this.here = model);
+        this.begun(scene);
+        this.params.gravity = gravity;
+        this.real = true;
+    }
+    loadBare() {                           // nothing at all
+        this.release();
+        const scene = scenes.empty.make(0);
+        this.wanted = 0;
+        this.here = null;
+        this.sim.load(scene);
+        this.renderer.setScene(this.sim);
+        this.renderer.setModel(this.sim, null);
+        this.begun(scene);
+    }
+    begun(scene) {
+        this.real = false;
         this.restart();
         this.params = { ...defaults(), dt: 1 / 60 / scene.substeps };
         const h = scene.boxMax[0];
@@ -49,7 +77,7 @@ class App {
             const made = await obstacle(from, R);
             if (ask !== this.asked) return;
             this.model = made;
-            if (this.scene === 'model') this.load();
+            if (this.scene === 'model' && !this.ar) this.load();
         } catch (e) { if (ask === this.asked) notice(e.message); }
         finally { if (ask === this.asked) document.body.classList.remove('busy'); }
     }
@@ -67,23 +95,23 @@ class App {
     // ---------------------------------------------------------------- tools
     ray(x, y) { return this.camera.ray(x, y, canvas.clientWidth, canvas.clientHeight); }
     // Where the pointer's ray meets a level plane, or the plane through the held grains that faces the camera
-    aim(x, y) {
-        const [from, dir] = this.ray(x, y), flat = this.tool !== 'grab', n = flat ? [0, 1, 0] : this.camera.axes().forward;
+    aim(from, dir) {
+        const flat = this.tool !== 'grab', n = flat ? [0, 1, 0] : this.ar?.forward ?? this.camera.axes().forward;
         const down = dot(dir, n), t = dot(add(flat ? [0, this.level, 0] : this.at, from, -1), n) / down;
         if (Math.abs(down) < 1e-4 || t <= 0 || t > 50) return false;
         const p = add(from, dir, t);
         this.at = [p[0], Math.max(p[1], 0), p[2]];
         return true;
     }
-    async begin(x, y) {
+    async begin(from, dir) {               // along a ray
         const press = ++this.press;
-        this.pointer = [x, y];
-        const [from, dir] = this.ray(x, y), far = this.scene === 'model' && this.carried ? hitModel(this.model, this.carried.now, from, dir, 50) : 50;
+        this.pointer = [from, dir];
+        const far = this.here ? hitModel(this.here, this.carried.now, from, dir, 50) : 50;
         let hit = await this.sim.pick(from, dir);
         if (press !== this.press) return;  // let go in the meantime
         if (far < 50 && (!hit || far < dot(add(hit, from, -1), dir) + 0.03)) {
             hit = add(from, dir, far);
-            if (this.tool === 'grab') {
+            if (this.tool === 'grab' && !this.real) {
                 this.at = hit;
                 this.carry = add(this.carried.now.center, hit, -1);
                 this.holding = true;
@@ -101,7 +129,14 @@ class App {
             this.ball = this.at;
         }
     }
-    drag(x, y) { this.pointer = [x, y]; if (this.holding) this.aim(x, y); }
+    drag(from, dir) {
+        this.pointer = [from, dir];
+        if (!this.holding) return;
+        if (!this.real || this.tool !== 'pour') { this.aim(from, dir); return; }
+        // Wherever it points to, since there is no level plane to stay on
+        const far = hitModel(this.here, this.carried.now, from, dir, 50);
+        if (far < 50) this.at = add(from, dir, far);
+    }
     release() {
         this.press++;
         this.sim.grabEnd();
@@ -112,7 +147,7 @@ class App {
     }
     pour() {                               // a round jet of sand, as thick as the original's
         this.pourOwed += FALL / 60 / LAYER;
-        this.shower(add(this.at, [0, 0.45, 0]), 0.08, this.pourOwed, Infinity);
+        this.shower(add(this.at, [0, 0.45, 0]), this.real ? 0.05 : 0.08, this.pourOwed, Infinity);
         this.pourOwed %= 1;
     }
     // Adds the layers of a round jet of sand that are due. Returns how many grains that were
@@ -124,7 +159,7 @@ class App {
                 const x = i * gap, z = j * gap;
                 if (x * x + z * z > width * width || phases.length >= limit) continue;
                 const p = [at[0] + c * x - s * z, at[1] - age * (fall + 0.5 * g * age), at[2] + s * x + c * z];
-                if (this.scene === 'model' && distanceTo(this.model, this.carried.now, p) < R) continue;
+                if (this.here && distanceTo(this.here, this.carried.now, p) < R) continue;
                 grains.push(...p, R * (0.8 + 0.2 * rnd()));
                 speeds.push(0, -fall - g * age, 0, 0);
                 phases.push(Math.floor(rnd() * 65536) * 65536);
@@ -155,7 +190,7 @@ class App {
             if (sim.n === sim.cap) this.coming = 0;
         }
         if (this.carry) {
-            const { now } = this.carried, to = add(this.at, this.carry), d = add([to[0], Math.max(to[1], this.model.half[1]), to[2]], now.center, -1);
+            const { now } = this.carried, to = add(this.at, this.carry), d = add([to[0], Math.max(to[1], this.here.half[1]), to[2]], now.center, -1);
             // Further than this in a substep, it would jump over grains
             const far = Math.hypot(...d), most = Math.min(0.08, 0.4 * R * sim.scene.substeps);
             sim.moveCollider(0, { ...now, center: add(now.center, d, far > most ? most / far : 1) });
@@ -167,7 +202,7 @@ class App {
     // ---------------------------------------------------------------- pictures
     frame(now) {
         requestAnimationFrame(t => this.frame(t));
-        if (this.flying > 1) return;       // the GPU is busy. More work would only make the picture late
+        if (this.ar || this.flying > 1) return;       // the GPU is busy. More work would only make the picture late
         if (now - this.clock < 1000 / 60 - 2) return;      // one step is 1/60 s, also on faster screens
         this.clock = now;
         if (!this.sim.scene) return;       // the first model is still being read
@@ -208,14 +243,14 @@ function listen(app) {
         if (fingers.size > 1) { app.release(); mode = 'two'; }
         else if (e.button === 2 || (!e.button && e.altKey)) mode = 'orbit';
         else if (e.button === 1) mode = 'pan';
-        else { mode = 'tool'; app.begin(...place(e)); }
+        else { mode = 'tool'; app.begin(...app.ray(...place(e))); }
     });
     canvas.addEventListener('pointermove', e => {
         const last = fingers.get(e.pointerId);
         if (!last) return;
         const before = middle(), at = place(e), dx = at[0] - last[0], dy = at[1] - last[1];
         fingers.set(e.pointerId, at);
-        if (mode === 'tool') app.drag(...at);
+        if (mode === 'tool') app.drag(...app.ray(...at));
         else if (mode === 'orbit') orbit(dx, dy);
         else if (mode === 'pan') pan(dx, dy);
         else if (before) { const now = middle(); orbit(now.x - before.x, now.y - before.y); zoom(clamp(now.far / Math.max(before.far, 1), 0.5, 2)); }
@@ -266,6 +301,23 @@ function listen(app) {
     new ResizeObserver(() => app.resize()).observe(canvas);
 }
 
+function listenAr(app) {
+    const ui = $('ui'), say = text => { $('hint').textContent = text; }, press = tool => document.querySelector(`[data-tool=${tool}]`).click();
+    const ended = () => { app.ar = null; document.body.classList.remove('ar'); app.load(); };
+    $('enter').hidden = false;
+    $('enter').onclick = async () => {
+        if (app.ar) return;
+        app.ar = true;                     // the page's own pictures stop
+        document.body.classList.add('ar');
+        try { app.ar = await Ar.start(app, ui, say, ended); press('pour'); } catch (e) { ended(); notice(`AR didn't start. ${e.message}`); }
+    };
+    $('leave').onclick = () => app.ar?.session?.end();
+    $('again').onclick = () => app.ar?.again?.();
+    $('camera').onclick = () => { app.ar.shape = !app.ar.shape; $('camera').setAttribute('aria-pressed', app.ar.shape); };
+    // Touches of the controls aren't for the sand
+    for (const bar of ui.querySelectorAll('button, select')) bar.addEventListener('beforexrselect', e => e.preventDefault());
+}
+
 async function main() {
     if (!navigator.gpu) return fail(isSecureContext ? 'This browser has no WebGPU. Try a current version of Chrome, Edge or Safari.'
                                                     : 'WebGPU only works over https, or from localhost.');
@@ -288,6 +340,7 @@ async function main() {
     app.resize();
     listen(app);
     window.app = app;
+    if (await canAr()) listenAr(app);
     requestAnimationFrame(t => app.frame(t));
 }
 main().catch(e => { console.error(e); fail(e.message); });
