@@ -232,3 +232,24 @@ fn cloth(in: Skin, normal: vec3f, toEye: vec3f) -> Lit {
     }
     return Picture(vec4f(o.color, 1.0), vec4f(o.n * 0.5 + 0.5, 1.0));
 }
+
+// ---------------------------------------------------------------- a collider, in the color that it has in the original
+struct Solid { @builtin(position) at: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f }
+fn turnedBy(q: vec4f, v: vec3f) -> vec3f { let t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+@vertex fn modelVertex(@builtin(vertex_index) id: u32) -> Solid {
+    let v = V[id];
+    let world = F.modelAt.xyz + turnedBy(F.modelTurn, bitcast<vec3f>(v.xyz));
+    return Solid(F.viewProj * vec4f(world, 1.0), world, turnedBy(F.modelTurn, wayOf(v.w)));
+}
+@fragment fn modelFragment(in: Solid) -> Picture {
+    let toEye = normalize(F.camPos.xyz - in.world);
+    var face = normalize(cross(dpdy(in.world), dpdx(in.world)));
+    var n = normalize(in.normal);
+    if (dot(face, toEye) < 0.0) { face = -face; }
+    if (dot(n, face) < 0.0) { n = -n; }    // files don't always say which side is the outside
+    let lit = shadowAt(in.world + face * 0.3 * F.boxMin.w);
+    return Picture(vec4f(shade(vec3f(0.045, 0.235, 0.265), n, lit) + gloss(n, toEye, 0.45, 0.04, lit), 1.0), vec4f(n * 0.5 + 0.5, 1.0));
+}
+@vertex fn modelShadow(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
+    return vec4f(shadowPlace(F.modelAt.xyz + turnedBy(F.modelTurn, bitcast<vec3f>(V[id].xyz))).at, 1.0);
+}

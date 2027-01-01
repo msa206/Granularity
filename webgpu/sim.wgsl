@@ -23,6 +23,7 @@ const WOKEN = 2u;
 
 override DRY_SAND: bool = false;
 override REMAP: bool = false;
+override SOLID: bool = false;             // there are colliders
 override SPECIAL: bool = false;           // some material has a law of its own
 
 fn at3(v: vec4u) -> vec3f { return bitcast<vec3f>(v.xyz); }
@@ -206,10 +207,11 @@ fn contactMass(i: u32, w: u32) -> f32 {
 
 // ---------------------------------------------------------------- contacts
 struct Motion { moved: vec3f, spin: vec3f }
-fn rollFriction(slip: vec3f, spin: vec3f, nrm: vec3f, grip: f32) -> vec3f {
-    return clampLength((slip - cross(spin, nrm)) * (1.0 / (1.0 + SPIN_GAIN)), grip);
+fn rollFriction(slip: vec3f, turn: vec3f, spin: vec3f, nrm: vec3f, grip: f32) -> vec3f {
+    return clampLength((slip - cross(turn + spin, nrm)) * (1.0 / (1.0 + SPIN_GAIN)), grip);
 }
-fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, spins: bool) -> Motion {
+// carry, turn: how the wall itself moves and turns, the latter times the radius of the grain
+fn wall(m: Motion, carry: vec3f, turn: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, spins: bool) -> Motion {
     if (depth <= 0.0) { return m; }
     var o = m;
     o.moved += nrm * depth;
@@ -218,14 +220,134 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     let grip = mu * depth;
     if (!spins) { o.moved -= clampLength(slip, grip); return o; }
     let brake = SPIN_GAIN * rolling * depth;
-    let drag = clampLength(slip, grip);
-    let left = m.spin + cross(nrm, drag) * SPIN_GAIN;
-    if (dot3(left, left) <= brake * brake) { o.moved -= drag; o.spin = vec3f(0.0); return o; }
-    let spin = m.spin - clampLength(m.spin + cross(nrm, rollFriction(slip, m.spin, nrm, grip)) * SPIN_GAIN, brake);
-    let pull = rollFriction(slip, spin, nrm, grip);
+    let drag = clampLength(slip - cross(turn, nrm), grip);
+    var spin = m.spin - turn;
+    let left = spin + cross(nrm, drag) * SPIN_GAIN;
+    if (dot3(left, left) <= brake * brake) { o.moved -= drag; o.spin = turn; return o; }
+    spin -= clampLength(spin + cross(nrm, rollFriction(slip, turn, spin, nrm, grip)) * SPIN_GAIN, brake);
+    let pull = rollFriction(slip, turn, spin, nrm, grip);
     o.moved -= pull;
-    o.spin = spin + cross(nrm, pull) * SPIN_GAIN;
+    o.spin = turn + spin + cross(nrm, pull) * SPIN_GAIN;
     return o;
+}
+
+// Colliders, see src/colliders.cuh. Each has four entries: its origin and the size of a voxel, how many there are and how
+// many faces (none: it has a field), the normal of a flat one and a sphere around it, and its friction and where the rest is
+struct Grid { origin: vec3f, voxel: f32, size: vec3i, faces: u32, normal: vec3f, bound: f32, friction: f32, field: u32, vertices: u32, triangles: u32 }
+fn gridOf(k: u32) -> Grid {
+    let a = L[A.grids + 4u * k];
+    let b = L[A.grids + 4u * k + 1u];
+    let c = L[A.grids + 4u * k + 2u];
+    let d = L[A.grids + 4u * k + 3u];
+    return Grid(at3(a), bitcast<f32>(a.w), vec3i(b.xyz), b.w, at3(c), bitcast<f32>(c.w), bitcast<f32>(d.x), d.y, d.z, d.w);
+}
+fn turnedBy(q: vec4f, x: vec3f, back: bool) -> vec3f {
+    let t = 2.0 * cross(q.xyz, x);
+    return x + t * select(q.w, -q.w, back) + cross(q.xyz, t);
+}
+fn turnBetween(a: vec4f, b: vec4f) -> vec3f {              // as a rotation vector, for the small angle of one substep
+    let w = a.w * b.w + dot3(a.xyz, b.xyz);
+    return (b.xyz * a.w - a.xyz * b.w - cross(b.xyz, a.xyz)) * select(2.0, -2.0, w < 0.0);
+}
+fn inGrid(g: Grid, turn: vec4f, at: vec3f, point: vec3f, margin: f32) -> bool {
+    let d = point - at;
+    let bound = g.bound + margin;
+    if (dot3(d, d) > bound * bound) { return false; }
+    if (g.faces != 0u) { return true; }
+    let s = turnedBy(turn, d, true) - g.origin;
+    return all(s >= vec3f(-margin)) && all(s <= vec3f(g.size) * g.voxel + margin);
+}
+fn fieldAt(g: Grid, k: i32) -> f32 { return bitcast<f32>(L[g.field + (u32(k) >> 2u)][u32(k) & 3u]); }
+struct Touch { depth: f32, normal: vec3f }
+const AWAY = Touch(0.0, vec3f(0.0));
+// Trilinear interpolation with the gradient of the interpolant
+fn inField(g: Grid, local: vec3f, radius: f32) -> Touch {
+    let u = (local - g.origin) / g.voxel;
+    if (any(u < vec3f(0.0)) || any(u >= vec3f(g.size) - 1.0)) { return AWAY; }
+    let c = vec3i(u);
+    let row = g.size.x;
+    let plane = row * g.size.y;
+    let f = u - vec3f(c);
+    let s = c.x + c.y * row + c.z * plane;
+    let lo = vec4f(fieldAt(g, s), fieldAt(g, s + row), fieldAt(g, s + plane), fieldAt(g, s + plane + row));
+    let hi = vec4f(fieldAt(g, s + 1), fieldAt(g, s + row + 1), fieldAt(g, s + plane + 1), fieldAt(g, s + plane + row + 1));
+    let x = mix(lo, hi, f.x);
+    let dx = hi - lo;
+    let y = mix(x.xz, x.yw, f.y);
+    let depth = radius - mix(y.x, y.y, f.z);
+    if (depth <= 0.0) { return AWAY; }
+    let a = mix(dx.xz, dx.yw, f.y);
+    let n = vec3f(mix(a.x, a.y, f.z), mix(x.y - x.x, x.w - x.z, f.z), y.y - y.x);
+    let n2 = dot3(n, n);
+    if (n2 < 1e-18) { return AWAY; }
+    return Touch(depth, n * inverseSqrt(n2));
+}
+// A flat mesh has no inside, so what counts is the side that the grain came from
+fn onFlat(g: Grid, x: vec3f, start: vec3f, radius: f32) -> Touch {
+    var normal = g.normal;
+    var d = dot3(x - g.origin, normal);
+    if (dot3(start - g.origin, normal) < 0.0) { normal = -normal; d = -d; }
+    if (d >= radius) { return AWAY; }
+    var best = 4.0 * radius * radius;
+    var closest = vec3f(0.0);
+    var found = false;
+    for (var k = 0u; k < g.faces; k++) {
+        let t = L[g.triangles + k];
+        let a = at3(L[g.vertices + t.x]);
+        let ab = at3(L[g.vertices + t.y]) - a;
+        let ac = at3(L[g.vertices + t.z]) - a;
+        let n = cross(ab, ac);
+        let p = x - a;
+        let n2 = dot3(n, n);
+        if (n2 < 1e-24) { continue; }
+        let u = dot3(n, cross(p, ac)) / n2;
+        let v = dot3(n, cross(ab, p)) / n2;
+        if (u >= 0.0 && v >= 0.0 && u + v <= 1.0) { return Touch(radius - d, normal); }
+        let bc = ac - ab;
+        var e = array(ab * saturate(dot3(p, ab) / dot3(ab, ab)), ac * saturate(dot3(p, ac) / dot3(ac, ac)), ab + bc * saturate(dot3(p - ab, bc) / dot3(bc, bc)));
+        for (var i = 0; i < 3; i++) {
+            let off = p - e[i];
+            if (dot3(off, off) >= best) { continue; }
+            best = dot3(off, off);
+            closest = a + e[i];
+            found = true;
+        }
+    }
+    // Beside all faces only the round side of a grain can still touch the rim
+    let dist = sqrt(best);
+    if (!found || dist >= radius) { return AWAY; }
+    return Touch(radius - dist, select(normal, (x - closest) / max(dist, 1e-9), dist > 1e-8));
+}
+// places: how each one is turned and where it is, before and after this substep
+fn colliders(pi: vec3f, ri: f32, motion: Motion, rolling: f32, spins: bool) -> Motion {
+    var m = motion;
+    for (var k = 0u; k < A.gridCount; k++) {
+        let g = gridOf(k);
+        let turn0 = A.places[4u * k];
+        let at0 = A.places[4u * k + 1u].xyz;
+        let turn1 = A.places[4u * k + 2u];
+        let at1 = A.places[4u * k + 3u].xyz;
+        let go = pi + m.moved;
+        if (!inGrid(g, turn1, at1, go, 0.0)) { continue; }
+        let x = turnedBy(turn1, go - at1, true);
+        var t: Touch;
+        if (g.faces != 0u) { t = onFlat(g, x, turnedBy(turn0, pi - at0, true), ri); } else { t = inField(g, x, ri); }
+        if (t.depth <= 0.0) { continue; }
+        let touch = x - t.normal * (ri - t.depth);
+        let carry = (at1 - at0) + turnedBy(turn1, touch, false) - turnedBy(turn0, touch, false);
+        m = wall(m, carry, turnBetween(turn0, turn1) * ri, turnedBy(turn1, t.normal, false), t.depth, g.friction, rolling, spins);
+    }
+    return m;
+}
+// Grains at rest have to get out of the way of one that moves. One that stands still lets them sleep
+@compute @workgroup_size(64) fn wakeAround(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= A.count) { return; }
+    let x = X[A.pos + id.x];
+    for (var k = 0u; k < A.gridCount; k++) {
+        if (((A.gridMoves >> k) & 1u) == 0u || !inGrid(gridOf(k), A.places[4u * k], A.places[4u * k + 1u].xyz, at3(x), A.rRef * (1.1 + 0.5 * A.window))) { continue; }
+        if ((x.w & ASLEEP) != 0u) { W[A.wake + id.x] = 1u; }
+        W[A.calm + id.x] = 0u;
+    }
 }
 
 @compute @workgroup_size(64) fn contacts(@builtin(global_invocation_id) id: vec3u) {
@@ -346,12 +468,13 @@ fn wall(m: Motion, carry: vec3f, nrm: vec3f, depth: f32, mu: f32, rolling: f32, 
     if (model == MUD && touching >= 4u) {
         m.moved *= 1.0 - min(MUD_LOSS * f32(held) / f32(touching) * len3(delta) / (len3(m.moved) + CALM * A.dt), 0.5);
     }
-    if (A.ground != 0u) { m = wall(m, vec3f(0.0), vec3f(0.0, 1.0, 0.0), A.floor0 + ri - (pi.y + m.moved.y), A.wallMu, mati.rolling, spins); }
+    if (SOLID) { m = colliders(pi, ri, m, mati.rolling, spins); }
+    if (A.ground != 0u) { m = wall(m, vec3f(0.0), vec3f(0.0), vec3f(0.0, 1.0, 0.0), A.floor0 + ri - (pi.y + m.moved.y), A.wallMu, mati.rolling, spins); }
     if (A.ballRadius > 0.0) {
         let d = pi + m.moved - vec3f(A.ballX, A.ballY, A.ballZ);
         let l = len3(d);
         if (l < A.ballRadius + ri && l > 1e-6) {
-            m = wall(m, vec3f(A.ballGoX, A.ballGoY, A.ballGoZ), d * (1.0 / l), A.ballRadius + ri - l, 0.4, mati.rolling, spins);
+            m = wall(m, vec3f(A.ballGoX, A.ballGoY, A.ballGoZ), vec3f(0.0), d * (1.0 / l), A.ballRadius + ri - l, 0.4, mati.rolling, spins);
         }
     }
     let go = clampLength(m.moved, MAX_TRAVEL * ri);

@@ -16,6 +16,11 @@
     button[aria-pressed=true] { background: #d9a441; border-color: #d9a441; color: #1b1608; }
     :focus-visible { outline: 2px solid #ffd27a; outline-offset: 2px; }
     #stats { color: #eceff2; text-shadow: 0 1px 3px #000c; font-variant-numeric: tabular-nums; pointer-events: none; }
+    [hidden] { display: none !important; }
+    #model { bottom: 52px; }
+    .busy #model { opacity: 0.5; pointer-events: none; }
+    .busy #model > * { pointer-events: none; }
+    #notice { position: fixed; top: 110px; left: 0; right: 0; margin: auto; width: fit-content; max-width: calc(100% - 48px); box-sizing: border-box; padding: 10px 16px; background: #1c2126; color: #eceff2; border-radius: 10px; }
     #problem { position: fixed; inset: 0; margin: auto; width: min(440px, calc(100% - 48px)); height: fit-content; box-sizing: border-box; padding: 20px 24px;
                background: #1c2126; color: #eceff2; border-radius: 14px; white-space: pre-line; overflow-wrap: anywhere; }
 </style>
@@ -28,6 +33,14 @@
     </select>
     <span id="stats"></span>
 </div>
+<div id="model" class="bar" hidden>
+    <button id="open">Open…</button>
+    <button id="bigger">Bigger</button>
+    <button id="smaller">Smaller</button>
+    <button id="turn">Turn</button>
+    <button id="tip">Tip over</button>
+    <input id="file" type="file" accept=".obj,.stl" hidden>
+</div>
 <div id="bottom" class="bar">
     <button data-tool="grab">Grab</button>
     <button data-tool="ball">Ball</button>
@@ -35,6 +48,7 @@
     <button id="pause" aria-pressed="false">Pause</button>
     <button id="reset">Reset</button>
 </div>
+<div id="notice" role="status" hidden></div>
 <div id="problem" role="alert" hidden></div>
 <script type="module" src="app.js"></script>
 </html>

@@ -15,21 +15,22 @@ Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and
 | Adjust the height of the ball or stream | Scroll while holding the left mouse button |
 | Pause, reset | **Space**, **R** |
 
-`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `flesh`, `mud`, `slime`, `snow`, `empty`) and the number of grains.
+The scene **Model** pours sand on a solid. **Open…** takes an OBJ or STL file, or drop one on the page. It stays on your computer. **Grab** moves the solid around. `Fluted.obj` is the one from `examples/`, under the same CC0 license.
+
+`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `jelly`, `cloth`, `wall`, `flesh`, `mud`, `slime`, `snow`, `empty`, `model`) and the number of grains.
 
 ## What is here
 
 | File | |
 | --- | --- |
-| `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, laws of materials, sleeping, neighbor lists |
+| `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, links, laws of materials, colliders, sleeping, neighbor lists |
 | `skin.js`, `skin.wgsl`, `passes.js` | Smooth surfaces of solids, in place of their grains |
 | `fluid.js`, `fluid.wgsl` | The smooth surface of mud |
+| `model.js` | Reads OBJ and STL files and measures the distances that keep grains out, in a worker |
 | `render.js`, `render.wgsl`, `looks.wgsl` | The picture, from `shaders/` |
 | `scenes.js`, `flesh.js` | The scenes, from `src/scene.cpp` and `metal/scenes.cpp` |
 | `app.js`, `index.html` | Tools, camera and controls |
 | `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
-
-Colliders aren't here yet.
 
 ```bash
 deno run -A --unstable-webgpu webgpu/check.js

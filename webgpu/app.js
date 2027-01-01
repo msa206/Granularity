@@ -1,31 +1,57 @@
 // Scenes, tools and camera in a browser. Left button or one finger: the tool. Right button or two fingers: the camera
 import { Sim, defaults, wantedLimits } from './sim.js';
 import { Camera, Renderer, add, dot } from './render.js';
-import { scenes, pullGrips, random, R } from './scenes.js';
+import { scenes, modelScene, pullGrips, random, R } from './scenes.js';
+import { obstacle, distanceTo, hitModel, tipped, turned, upright, SMALLEST, LARGEST } from './model.js';
 
 const $ = id => document.getElementById(id), canvas = $('view'), query = new URLSearchParams(location.search);
 const ROOM = 50000;                        // for poured grains
+const FALL = 2, LAYER = 2.1 * R;           // speed of poured sand, and the distance between its layers
 function fail(message) { $('problem').textContent = message; $('problem').hidden = false; }
+let noticed = 0;
+function notice(message) { $('notice').textContent = message; $('notice').hidden = false; clearTimeout(noticed); noticed = setTimeout(() => { $('notice').hidden = true; }, 7000); }
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
 
 class App {
     camera = new Camera();
     look = { mode: 0, ball: [0, 0, 0], ballRadius: 0 };
     tool = 'ball'; paused = false; holding = false; at = [0, 0, 0]; ball = [0, 0, 0]; level = 0; pourOwed = 0; press = 0;
+    model = null; coming = 0; comingOwed = 0;      // what to pour on, and the grains that are still to come down on it
     aspect = 1; rnd = random(1); flying = 0; frames = []; clock = 0; drawn = '';
 
     load() {
         this.release();
-        const scene = scenes[this.scene].make(this.count);
+        const pours = this.scene === 'model';
+        if (pours && !this.model) { this.open(); return; }
+        const scene = pours ? modelScene(this.model) : scenes[this.scene].make(this.count);
+        this.wanted = pours ? this.count : 0;
         const most = Sim.most(this.sim.device);
-        this.sim.load(scene, Math.min(scene.phases.length + ROOM, most));
+        this.sim.load(scene, Math.min(scene.phases.length + this.wanted + ROOM, most));
         this.renderer.setScene(this.sim);
+        this.renderer.setModel(this.sim, pours ? this.model : null);
+        this.restart();
         this.params = { ...defaults(), dt: 1 / 60 / scene.substeps };
         const h = scene.boxMax[0];
         this.ballRadius = 0.14 * h;
-        this.pulled = 0;
         this.camera.focus = scene.focus ?? [0, 0.22 * h, 0];
         this.camera.distance = (scene.distance ?? 3.4 * h) * this.farther(this.aspect);
+    }
+    restart() { this.pulled = 0; this.coming = this.wanted; this.comingOwed = 0; }
+    get carried() { return this.sim.colliders[0]; }
+    // Reads a model, the fountain if there's no file, or changes the last one. The scene starts when it's ready
+    async open(file, change) {
+        const ask = this.asked = (this.asked ?? 0) + 1;
+        document.body.classList.add('busy');
+        try {
+            const { model } = this, name = file?.name ?? 'Fluted.obj';
+            const from = change ? { mesh: model.mesh, axis: change.turn?.(model.axis) ?? model.axis, size: clamp(model.size * (change.size ?? 1), SMALLEST, LARGEST) }
+                                : { name, bytes: await (file ?? await fetch(new URL(name, import.meta.url))).arrayBuffer(), size: 1.6, axis: upright };
+            const made = await obstacle(from, R);
+            if (ask !== this.asked) return;
+            this.model = made;
+            if (this.scene === 'model') this.load();
+        } catch (e) { if (ask === this.asked) notice(e.message); }
+        finally { if (ask === this.asked) document.body.classList.remove('busy'); }
     }
     // The field of view is vertical, so an upright phone needs more distance to see the same width
     farther(aspect) { return Math.max(1, 1 / aspect); }
@@ -52,8 +78,18 @@ class App {
     async begin(x, y) {
         const press = ++this.press;
         this.pointer = [x, y];
-        const hit = await this.sim.pick(...this.ray(x, y));
+        const [from, dir] = this.ray(x, y), far = this.scene === 'model' && this.carried ? hitModel(this.model, this.carried.now, from, dir, 50) : 50;
+        let hit = await this.sim.pick(from, dir);
         if (press !== this.press) return;  // let go in the meantime
+        if (far < 50 && (!hit || far < dot(add(hit, from, -1), dir) + 0.03)) {
+            hit = add(from, dir, far);
+            if (this.tool === 'grab') {
+                this.at = hit;
+                this.carry = add(this.carried.now.center, hit, -1);
+                this.holding = true;
+                return;
+            }
+        }
         if (this.tool === 'grab') {
             if (!hit) return;
             this.at = hit;
@@ -70,23 +106,32 @@ class App {
         this.press++;
         this.sim.grabEnd();
         this.holding = false;
+        this.carry = null;
         this.pourOwed = 0;
         this.look.ballRadius = 0;
     }
     pour() {                               // a round jet of sand, as thick as the original's
-        const gap = 2.1 * R, fall = 2, width = 0.08, n = Math.floor(width / gap) + 1, grains = [], speeds = [], phases = [], { rnd, at } = this;
-        const g = this.params.gravity;
-        for (this.pourOwed += fall / 60 / gap; this.pourOwed >= 1; this.pourOwed--) {
-            const a = 2 * Math.PI * rnd(), c = Math.cos(a), s = Math.sin(a), age = this.pourOwed * gap / fall;
+        this.pourOwed += FALL / 60 / LAYER;
+        this.shower(add(this.at, [0, 0.45, 0]), 0.08, this.pourOwed, Infinity);
+        this.pourOwed %= 1;
+    }
+    // Adds the layers of a round jet of sand that are due. Returns how many grains that were
+    shower(at, width, owed, limit) {
+        const gap = LAYER, fall = FALL, n = Math.floor(width / gap) + 1, grains = [], speeds = [], phases = [], { rnd } = this, g = this.params.gravity;
+        for (; owed >= 1; owed--) {
+            const a = 2 * Math.PI * rnd(), c = Math.cos(a), s = Math.sin(a), age = owed * gap / fall;
             for (let j = -n; j <= n; j++) for (let i = -n; i <= n; i++) {
                 const x = i * gap, z = j * gap;
-                if (x * x + z * z > width * width) continue;
-                grains.push(at[0] + c * x - s * z, at[1] + 0.45 - age * (fall + 0.5 * g * age), at[2] + s * x + c * z, R * (0.8 + 0.2 * rnd()));
+                if (x * x + z * z > width * width || phases.length >= limit) continue;
+                const p = [at[0] + c * x - s * z, at[1] - age * (fall + 0.5 * g * age), at[2] + s * x + c * z];
+                if (this.scene === 'model' && distanceTo(this.model, this.carried.now, p) < R) continue;
+                grains.push(...p, R * (0.8 + 0.2 * rnd()));
                 speeds.push(0, -fall - g * age, 0, 0);
                 phases.push(Math.floor(rnd() * 65536) * 65536);
             }
         }
         if (phases.length) this.sim.add(new Float32Array(grains), new Float32Array(speeds), new Uint32Array(phases));
+        return phases.length;
     }
     advance() {
         const { params: p, sim } = this, ball = this.holding && this.tool === 'ball';
@@ -100,9 +145,21 @@ class App {
             this.look.ball = this.ball;
             this.look.ballRadius = this.ballRadius;
         }
-        p.grabbing = this.holding && this.tool === 'grab';
+        p.grabbing = this.holding && this.tool === 'grab' && !this.carry;
         p.grabPoint = this.at;
         if (this.holding && this.tool === 'pour') this.pour();
+        if (this.coming) {
+            this.comingOwed += FALL / 60 / LAYER;
+            this.coming -= this.shower([0, sim.scene.source, 0], 0.1 * clamp(Math.cbrt(this.wanted / 20000), 0.8, 3), this.comingOwed, this.coming);
+            this.comingOwed %= 1;
+            if (sim.n === sim.cap) this.coming = 0;
+        }
+        if (this.carry) {
+            const { now } = this.carried, to = add(this.at, this.carry), d = add([to[0], Math.max(to[1], this.model.half[1]), to[2]], now.center, -1);
+            // Further than this in a substep, it would jump over grains
+            const far = Math.hypot(...d), most = Math.min(0.08, 0.4 * R * sim.scene.substeps);
+            sim.moveCollider(0, { ...now, center: add(now.center, d, far > most ? most / far : 1) });
+        }
         if (sim.scene.grips?.length) this.pulled = pullGrips(sim.scene, p, this.pulled);
         sim.step(p, sim.scene.substeps);
     }
@@ -113,6 +170,7 @@ class App {
         if (this.flying > 1) return;       // the GPU is busy. More work would only make the picture late
         if (now - this.clock < 1000 / 60 - 2) return;      // one step is 1/60 s, also on faster screens
         this.clock = now;
+        if (!this.sim.scene) return;       // the first model is still being read
         if (!this.paused) this.advance();
         const { sim, camera, look } = this;
         // Nothing to do while the pile rests and nobody moves the camera
@@ -177,11 +235,26 @@ function listen(app) {
     for (const b of tools) b.onclick = () => choose(b.dataset.tool);
     choose(app.tool);
     const pause = () => { app.paused = !app.paused; $('pause').setAttribute('aria-pressed', app.paused); };
-    const reset = () => { app.release(); app.pulled = 0; app.sim.reset(); };
+    const reset = () => { if (!app.sim.scene) return; app.release(); app.restart(); app.sim.reset(); };
     $('pause').onclick = pause;
     $('reset').onclick = reset;
     $('colors').onchange = e => { app.look.mode = +e.target.value || 0; app.look.grains = e.target.value === 'grains'; };
-    $('scene').onchange = e => { app.scene = e.target.value; app.load(); };
+    const showButtons = () => { $('model').hidden = app.scene !== 'model'; };
+    showButtons();
+    $('scene').onchange = e => { app.scene = e.target.value; showButtons(); app.load(); };
+    $('file').onchange = e => { if (e.target.files[0]) app.open(e.target.files[0]); e.target.value = ''; };
+    $('open').onclick = () => $('file').click();
+    const changes = { bigger: { size: 1.25 }, smaller: { size: 0.8 }, turn: { turn: turned }, tip: { turn: tipped } };
+    for (const [id, change] of Object.entries(changes)) $(id).onclick = () => { if (app.model) app.open(null, change); };
+    addEventListener('dragover', e => e.preventDefault());
+    addEventListener('drop', e => {
+        e.preventDefault();
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        $('scene').value = app.scene = 'model';
+        showButtons();
+        app.open(file);
+    });
     $('grains').onchange = e => { app.count = +e.target.value; app.load(); };
     addEventListener('keydown', e => {
         if (e.target.matches('select, button') && e.key === ' ') return;
@@ -205,11 +278,11 @@ async function main() {
     [app.sim, app.renderer] = await Promise.all([Sim.create(device), Renderer.create(device, format)]);
     app.context = canvas.getContext('webgpu');
     app.context.configure({ device, format });
-    app.scene = scenes[query.get('scene')] ? query.get('scene') : 'column';
+    app.scene = scenes[query.get('scene')] || query.get('scene') === 'model' ? query.get('scene') : 'column';
     const counts = [10000, 20000, 50000, 100000, 250000, 500000].filter(n => n <= Sim.most(device));
     app.count = counts.includes(+query.get('grains')) ? +query.get('grains') : matchMedia('(pointer: coarse)').matches ? 20000 : 50000;
     const fill = (id, options, now) => { for (const [value, text] of options) $(id).add(new Option(text, value, false, value === now)); };
-    fill('scene', Object.entries(scenes).map(([key, s]) => [key, s.title]), app.scene);
+    fill('scene', [...Object.entries(scenes).map(([key, s]) => [key, s.title]), ['model', 'Model']], app.scene);
     fill('grains', counts.map(n => [n, `${n / 1000}k grains`]), app.count);
     app.load();
     app.resize();

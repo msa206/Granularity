@@ -244,3 +244,13 @@ export function pullGrips(scene, params, done) {
     });
     return done;
 }
+
+// Steps per picture that let grains reach a speed
+const stepsForSpeed = speed => Math.ceil(1.05 * speed / (60 * MAX_TRAVEL * R));
+const MAX_TRAVEL = 1.5;                    // as in sim.wgsl
+// A model that sand pours on, from metal/scenes.cpp. model: from build() in model.js. source: how high the sand starts
+export function modelScene(model, gravity = 9.81) {
+    const wide = Math.max(model.half[0], model.half[2]), top = 2 * model.half[1], source = top + 0.35, h = Math.max(1, wide + 0.5);
+    const substeps = Math.min(Math.max(kinds.dry.substeps, stepsForSpeed(Math.sqrt(4 + 2 * gravity * (source + 0.5)))), 384);
+    return { ...new Builder().scene(['dry'], h, source + 0.3, substeps), colliders: [model.shape], source, focus: [0, 0.45 * top, 0], distance: 1.6 + 3.2 * Math.max(wide, model.half[1]) };
+}

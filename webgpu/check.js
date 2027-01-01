@@ -1,8 +1,9 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin mud-skin tools bench]
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin mud-skin bowl tray fountain tools bench]
 import { Sim, defaults, wantedLimits, bitsOf, floatOf, HELD } from './sim.js';
 import { Skin } from './skin.js';
 import { Fluid } from './fluid.js';
-import { scenes, kinds, Builder, pullGrips, random, R } from './scenes.js';
+import { build, readMesh, distanceTo, hitModel } from './model.js';
+import { scenes, modelScene, kinds, Builder, pullGrips, random, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
 const device = await adapter.requestDevice({ requiredLimits: wantedLimits(adapter) });
@@ -387,6 +388,81 @@ async function flesh() {
     check(!sim.stats.bad, 'Invalid flesh');
     check(early < links / 200 && sim.stats.broken > links / 20 && sim.stats.broken < links / 2, "Flesh doesn't rip as it should");
 }
+// From models() in metal/check.cpp. First a sphere of radius 0.5, or its lower half without a lid
+function round(half) {
+    const points = [], faces = [], around = 48;
+    for (let j = 0; j <= (half ? 16 : 32); j++) for (let i = 0; i < (j && j < 32 ? around : 1); i++) {
+        const a = Math.PI * j / 32, b = 2 * Math.PI * i / around;
+        points.push([0.5 * Math.sin(a) * Math.cos(b), -0.5 * Math.cos(a), 0.5 * Math.sin(a) * Math.sin(b)]);
+    }
+    const at = (j, i) => !j ? 0 : j === 32 ? points.length - 1 : 1 + (j - 1) * around + i % around;
+    for (let j = 0; j < (half ? 16 : 32); j++) for (let i = 0; i < around; i++) {
+        if (j) faces.push([at(j, i), at(j, i + 1), at(j + 1, i)]);
+        if (j < 31) faces.push([at(j, i + 1), at(j + 1, i + 1), at(j + 1, i)]);
+    }
+    return { points, faces, closed: !half, flat: false };
+}
+function sphereField() {
+    const rnd = random(3), o = build({ mesh: round(false), size: 1 }, R), at = { center: [0.3, 1, 0], rotation: [0, Math.sin(0.4), 0, Math.cos(0.4)] };
+    let most = 0;
+    for (let i = 0; i < 20000; i++) {
+        const a = 2 * Math.PI * rnd(), y = 2 * rnd() - 1, s = Math.sqrt(1 - y * y), d = 0.47 + 0.06 * rnd();
+        most = Math.max(most, Math.abs(distanceTo(o, at, [0.3 + d * s * Math.cos(a), 1 + d * y, d * s * Math.sin(a)]) - (d - 0.5)));
+    }
+    check(Math.abs(hitModel(o, at, [0.3, 3, 0], [0, -1, 0], 9) - 1.5) < 1e-3, 'A ray misses the sphere');
+    check(hitModel(o, at, [0.3, 3, 0.6], [0, -1, 0], 9) === 9, 'A ray hits beside the sphere');
+    console.log(`Sphere of triangles: distances are off by ${(1000 * most).toFixed(2)} mm at most`);
+    check(most < 0.003, 'Wrong distances to a model');     // its faces cut 1.1 mm off
+    const square = 'v 0 0 0\nv 2 0 0\nv 2 0 2\nv 1 0 2\nv 1 0 1\nv 0 0 1\nf 1 6 5 4 3 2', m = readMesh('L.OBJ', new TextEncoder().encode(square).buffer);
+    const area = m.faces.reduce((sum, [a, b, c]) => sum + Math.abs((m.points[b][0] - m.points[a][0]) * (m.points[c][2] - m.points[a][2]) - (m.points[b][2] - m.points[a][2]) * (m.points[c][0] - m.points[a][0])) / 2, 0);
+    check(m.flat && !m.closed && m.faces.length === 4 && Math.abs(area - 0.75) < 1e-6, 'A face with a notch is read wrong');
+}
+// Sand in an open bowl that hangs in the air, or on a tray. Nothing may get through, even when it's moved around
+async function bowl(part) {
+    const flat = part === 'tray', rnd = random(3), e = empty('firm');
+    if (!flat) sphereField();
+    const mesh = flat ? { points: [[-0.5, 0, -0.5], [0.5, 0, -0.5], [0.5, 0, 0.5], [-0.5, 0, 0.5]], faces: [[0, 1, 2], [0, 2, 3]], closed: false, flat } : round(true), { shape } = build({ mesh, size: 0.8 }, R);
+    for (let j = 0; j < 12; j++) for (let k = -6; k <= 6; k++) for (let i = -6; i <= 6; i++) e.b.add(2.05 * R * i, (flat ? 1.02 : 1) + 2.05 * R * j, 2.05 * R * k, R * (0.8 + 0.2 * rnd()), 0, 0, [0, -2, 0]);
+    shape.start = { center: [0, flat ? 1 : 0.8, 0], rotation: [0, 0, 0, 1] };      // rows of points start below the middle of the sphere
+    const s = { ...e.scene(true), colliders: [shape], materials: [kinds.dry] }, p = settings(s, 48);
+    sim.load(s);
+    let first;
+    for (let again = 0; again < 2; again++) {
+        if (again) sim.reset();
+        let center = shape.start.center;
+        await frames(p, 48, 240);
+        const fell = (await sim.state()).x.filter((v, i) => i % 4 === 1 && v < 0.3).length, { awake } = sim.stats;
+        for (let f = 0; f < 90; f++) {
+            center = [center[0] + 0.6 / 90, center[1], center[2]];
+            sim.moveCollider(0, { center, rotation: [0, 0, 0, 1] });
+            await frames(p, 48, 1);
+        }
+        await frames(p, 48, 120);
+        const { x } = await sim.state();
+        let later = 0, carried = 0;
+        for (let i = 0; i < x.length; i += 4) { later += x[i + 1] < 0.3; carried += Math.abs(x[i] - 0.6) < 0.45 && x[i + 1] > 0.3; }
+        if (!again) console.log(`${flat ? 'Tray' : 'Bowl'}: ${fell} of ${sim.n} grains fell, ${awake} still moved; after a move of 60 cm ${later} fell and ${carried} came along`);
+        check(!sim.stats.bad && !fell && !awake, "Sand gets through a model, or doesn't come to rest on it");
+        check(flat ? carried > sim.n * 0.9 : !later && carried === sim.n, 'A model that moves loses its sand');
+        first ??= x;
+    }
+}
+async function fountain() {
+    const o = build({ mesh: readMesh('Fluted.obj', (await Deno.readFile(new URL('Fluted.obj', import.meta.url))).buffer) }, R), rnd = random(3), b = new Builder(), s = modelScene(o);
+    check(o.mesh.closed, 'The fountain has a hole');
+    for (let j = 0; j < 130; j++) for (let k = -5; k <= 5; k++) for (let i = -5; i <= 5; i++)
+        if (i * i + k * k <= 25) b.add(2.1 * R * i, s.source + 2.1 * R * j, 2.1 * R * k, R * (0.8 + 0.2 * rnd()), 0, 0, [0, -2, 0]);
+    Object.assign(s, { grains: new Float32Array(b.grains), speeds: new Float32Array(b.speeds), phases: new Uint32Array(b.phases) });
+    sim.load(s);
+    let deep = 0;
+    await frames(settings(s), s.substeps, 600, async f => {
+        if (f % 30) return;
+        const { x } = await sim.state();
+        for (let i = 0; i < x.length; i += 4) deep = Math.max(deep, x[i + 3] - distanceTo(o, o.shape.start, x.subarray(i, i + 3)));
+    });
+    console.log(`Fountain: ${sim.n} grains at ${s.substeps} substeps, ${sim.stats.awake} still moved, at most ${(1000 * deep).toFixed(2)} mm inside`);
+    check(!sim.stats.bad && sim.stats.awake < sim.n / 50 && deep < 0.2 * R, 'Sand gets into the fountain');
+}
 // Surfaces must be closed, stay where the grains are, and be the same every time. From surfaces() in metal/check.cpp
 async function readSkin(skin) {
     const [nv, , nq] = new Uint32Array(await sim.copyOut(skin.S, 4 * skin.at.counts, 16));
@@ -555,7 +631,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'mud-skin', 'tools'];
-for (const part of parts) if (part.endsWith('-skin') && part !== 'mud-skin') await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, 'mud-skin': mudSkin, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'mud-skin', 'bowl', 'tray', 'fountain', 'tools'];
+for (const part of parts) if (part.endsWith('-skin') && part !== 'mud-skin') await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, 'mud-skin': mudSkin, bowl, tray: bowl, fountain, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);
