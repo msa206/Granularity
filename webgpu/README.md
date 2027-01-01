@@ -1,0 +1,36 @@
+# Granularity in a browser
+
+The sand of Granularity on WebGPU: nothing to install, no build step, no libraries. It needs a browser with WebGPU, such as a current Chrome, Edge or Safari.
+
+```bash
+python3 -m http.server 8765 --directory webgpu
+```
+
+Then open <http://localhost:8765>. Browsers only allow WebGPU on `localhost` and over https, so a phone needs the folder on a web server with https.
+
+| Try this | Controls |
+| --- | --- |
+| Grab, push a ball or pour | **1**, **2** or **3**, then left-drag, or one finger |
+| Orbit, pan or zoom | Right-drag, middle-drag or scroll, or two fingers to orbit and zoom |
+| Adjust the height of the ball or stream | Scroll while holding the left mouse button |
+| Pause, reset | **Space**, **R** |
+
+`?scene=drop&grains=100000` picks the scene (`drop`, `column`, `wet`, `empty`) and the number of grains.
+
+## What is here
+
+| File | |
+| --- | --- |
+| `sim.js`, `sim.wgsl` | The solver of `src/sim.cu`: contacts, rolling, sticking, sleeping, neighbor lists |
+| `render.js`, `render.wgsl` | The picture, from `shaders/` |
+| `scenes.js` | The scenes with loose sand from `src/scene.cpp` |
+| `app.js`, `index.html` | Tools, camera and controls |
+| `check.js` | Tests of the solver, which run in [Deno](https://deno.com) |
+
+Jelly, cloth, walls, mud, flesh, slime, snow, colliders and smooth surfaces aren't here yet.
+
+```bash
+deno run -A --unstable-webgpu webgpu/check.js
+```
+
+Add `ball`, `drop`, `column`, `wet` or `tools` to run only one of the tests, or `bench` to measure the speed.

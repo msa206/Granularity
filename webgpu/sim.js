@@ -1,0 +1,418 @@
+// Runs the passes of sim.wgsl in the order of src/sim.cu, without what only pays off on a separate graphics card.
+const NEAR = 24, MATERIALS = 8, SLOT = 1024, SLOTS = 2048;
+const SEARCH_MARGIN = 0.15, MAX_STRETCH = 0.5, SHORTEST_WINDOW = 0.001, LONGEST_WINDOW = 0.004;
+const SLEEP_SPEED = 0.015, SLEEP_AFTER = 0.25, CALM_UNIT = 0.002, MOVE_STEPS = 262144;
+export const PINNED = 1 << 11, GRABBED = 1 << 12, ASLEEP = 1 << 13;
+
+// The uniforms. This list is the only place that says where a value is: the struct in WGSL is made from it too
+const FLOATS = `floor0 dt invDt gdt2 contactK contactDamp frictionK frictionDamp wallMu drag rRef unit invUnit invCell reach window
+    grabRate ballX ballY ballZ ballRadius ballGoX ballGoY ballGoZ partMove squeezeDrag invFast calmMove aX aY aZ bX bY bZ`.split(/\s+/);
+const ROWS = ['list', 'list2', 'hist', 'hist2', 'roll'];
+const WORDS = ['used0', 'used2', 'known', 'known2', 'active0', 'phase', 'phase2', 'order', 'inv', 'cell', 'slot', 'pressure', 'pressure2',
+               'calm', 'calm2', 'wake', 'wake2', 'flag'];
+const UINTS = [...`ground strideY strideZ mask bias calmAdd calmLimit wakeAll reordered compacted seed n cap count last0 u0 u1 u2 src dst
+    pos pos2 sorted grabOff moved moved2 spin spin2 activeCount cellStart stats`.split(/\s+/), ...ROWS, ...WORDS];
+const MATERIAL = ['friction', 'rolling', 'density', 'stick', 'stickBreak', 'stiff', 'unused0', 'unused1'];
+const FIELD = Object.fromEntries([...FLOATS, ...UINTS].map((name, k) => [name, k]));
+const MATERIALS_AT = Math.ceil((FLOATS.length + UINTS.length) / 4) * 4;
+const STRUCTS = `struct Mat { ${MATERIAL.map(m => `${m}: f32`).join(', ')} }
+struct Args { ${[...FLOATS.map(f => `${f}: f32`), ...UINTS.map(u => `${u}: u32`), `@align(16) mat: array<Mat, ${MATERIALS}>`].join(', ')} }\n`;
+if ((MATERIALS_AT + MATERIALS * MATERIAL.length) * 4 > SLOT) throw new Error('The uniforms need larger slots');
+
+const KERNELS = ['contacts', 'grab', 'wakeNeighbors', 'sleepAndCount', 'scanUp', 'scanDown', 'clearCells', 'clearWake', 'sortGrains',
+                 'flagsToWords', 'compactActive', 'permuteWake', 'carryRoll', 'build', 'matchSlip', 'orderSlots', 'rescale', 'collectStats',
+                 'pick', 'tagGrains', 'untagGrains'];
+const GROUP = { scanUp: 256, scanDown: 256, clearCells: 256, clearWake: 256, collectStats: 256 };
+
+const scratch = new DataView(new ArrayBuffer(4));
+export const bitsOf = f => { scratch.setFloat32(0, f); return scratch.getUint32(0); };
+export const floatOf = u => { scratch.setUint32(0, u); return scratch.getFloat32(0); };
+const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+const moveUnit = r => 2 ** Math.ceil(Math.log2(r / MOVE_STEPS));
+const gridBuckets = (n, wanted = 0) => { let c = 4096; while (c < n * 2 || c < wanted) c *= 2; return c; };
+
+// Three signed 20-bit numbers that share an exponent, as in sim.wgsl
+function packMove(x, y, z, unit, out, at) {
+    const big = Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) / unit;
+    const e = big ? clamp(18 - Math.floor(Math.log2(big)), 0, 15) : 15;
+    const q = v => Math.floor(clamp(v / unit * 2 ** e, -524287, 524287) + 0.5) & 0xfffff;
+    const a = q(x), b = q(y), c = q(z);
+    out[at] = a | b << 20;
+    out[at + 1] = b >>> 12 | c << 8 | e << 28;
+}
+function unpackMove(m, at, unit) {
+    const s = unit * 2 ** -(m[at + 1] >>> 28), lo = m[at], hi = m[at + 1];
+    return [(lo << 12 >> 12) * s, ((lo >>> 20 | hi << 12) << 12 >> 12) * s, (hi << 4 >> 12) * s];
+}
+
+// What a device has to be asked for, so that there is room for many grains
+export function wantedLimits(adapter) {
+    const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;
+    return { maxStorageBufferBindingSize, maxBufferSize };
+}
+
+// A shader, or an error that says what is wrong with it
+export async function compile(device, code) {
+    const module = device.createShaderModule({ code }), { messages } = await module.getCompilationInfo();
+    const errors = messages.filter(m => m.type === 'error').map(m => `${m.message} in "${code.split('\n')[m.lineNum - 1]?.slice(0, 200)}"`);
+    if (errors.length) throw new Error(errors.join('\n'));
+    return module;
+}
+
+export const defaults = () => ({
+    gravity: 9.81, dt: 1 / 60 / 48, contactStiffness: 2, contactDamping: 0.5, frictionStiffness: 0.3, frictionDamping: 0.4, partSpeed: 1,
+    squeezeDrag: 40, sleeping: true, wallFriction: 0.4, airDrag: 0, grabbing: false, grabPoint: [0, 0, 0], grabStrength: 1,
+    ball: false, ballFrom: [0, 0, 0], ballTo: [0, 0, 0], ballRadius: 0.15,
+});
+
+export class Sim {
+    static async create(device) {
+        const code = STRUCTS + await (await fetch(new URL('sim.wgsl', import.meta.url))).text();
+        const sim = new Sim(device);
+        const entry = (binding, buffer) => ({ binding, visibility: 4, buffer });
+        sim.layout = device.createBindGroupLayout({ entries: [entry(0, { type: 'uniform', hasDynamicOffset: true }),
+            ...[1, 2, 3, 4, 5].map(k => entry(k, { type: 'storage' }))] });
+        const module = await compile(device, code), layout = device.createPipelineLayout({ bindGroupLayouts: [sim.layout] });
+        const make = async (name, entryPoint, constants = {}) => {
+            sim.pipelines[name] = await device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } });
+        };
+        await Promise.all([...KERNELS.map(k => make(k, k)), make('contactsSand', 'contacts', { DRY_SAND: 1 }), make('buildRemap', 'build', { REMAP: 1 })]);
+        return sim;
+    }
+    constructor(device) {
+        this.device = device;
+        this.pipelines = {};
+        this.n = this.cap = 0;
+        this.data = new ArrayBuffer(SLOT * SLOTS);
+        this.floats = new Float32Array(this.data);
+        this.uints = new Uint32Array(this.data);
+        this.uniforms = device.createBuffer({ size: SLOT * SLOTS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        this.now = new ArrayBuffer(SLOT);
+        this.f = new Float32Array(this.now);
+        this.u = new Uint32Array(this.now);
+        this.used = 0;
+        this.readers = [];
+        this.revision = this.pending = 0;
+        this.epoch = 0;
+    }
+    destroy() {
+        for (const b of Object.values(this.buffers ?? {})) b.destroy();
+        this.buffers = null;
+    }
+    set(values) {
+        for (const [name, v] of Object.entries(values)) {
+            const at = FIELD[name];
+            if (at === undefined) throw new Error(`No uniform is called ${name}`);
+            if (at < FLOATS.length) this.f[at] = v; else this.u[at] = v;
+        }
+    }
+
+    // ---------------------------------------------------------------- scenes
+    // The most grains that fit into the buffers of this device
+    static most(device) { return Math.floor(Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) / (ROWS.length * NEAR * 4)); }
+    load(scene, capacity) {
+        this.destroy();
+        this.scene = scene;
+        const n = scene.grains.length / 4, cap = this.cap = Math.max(capacity ?? n, n, 256);
+        if (cap > Sim.most(this.device)) throw new Error(`This device has room for ${Sim.most(this.device)} grains at most`);
+        this.rMax = scene.radius;
+        this.unit = moveUnit(this.rMax);
+        let low = [1e9, 1e9, 1e9], high = [-1e9, -1e9, -1e9];
+        for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) {
+            low[k] = Math.min(low[k], scene.grains[4 * i + k]);
+            high[k] = Math.max(high[k], scene.grains[4 * i + k]);
+        }
+        this.initialTop = n ? Math.max(high[1], scene.boxMin[1]) : scene.boxMin[1];
+        const buckets = gridBuckets(cap), make = (bytes, more = 0) => this.device.createBuffer({
+            size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | more });
+        const levels = Math.ceil((Math.max(buckets, cap) + 1) / 1000) + 64;
+        this.buffers = { X: make(16 * cap * 4), M: make(8 * cap * 4), R: make(4 * cap * NEAR * ROWS.length), W: make(4 * ((cap + 1) * WORDS.length + 1)),
+                         C: make(4 * (buckets + 1 + levels + 16)) };
+        this.at = { cellStart: 0, scan: buckets + 1, stats: buckets + 1 + levels, activeCount: (cap + 1) * WORDS.length,
+                    pos: 0, pos2: cap, sorted: 2 * cap, grabOff: 3 * cap, moved: 0, moved2: cap, spin: 2 * cap, spin2: 3 * cap };
+        ROWS.forEach((name, k) => { this.at[name] = k * NEAR * cap; });
+        WORDS.forEach((name, k) => { this.at[name] = k * (cap + 1); });
+        const { X, M, R, W, C } = this.buffers;
+        this.group = this.device.createBindGroup({ layout: this.layout, entries: [{ binding: 0, resource: { buffer: this.uniforms, size: SLOT } },
+            ...[X, M, R, W, C].map((buffer, k) => ({ binding: k + 1, resource: { buffer } }))] });
+        this.reset();
+    }
+    swap(a, b = `${a}2`) { [this.at[a], this.at[b]] = [this.at[b], this.at[a]]; }
+    reset() {
+        const s = this.scene;
+        this.epoch++;                      // what older steps report is about other grains
+        this.n = 0;
+        this.serial = this.disturbedAt = 0;
+        this.lastDt = 1 / 60 / s.substeps;
+        this.lastGdt2 = 9.81 * this.lastDt ** 2;
+        this.stats = { maxY: this.initialTop, maxSpeed: 0, meanSpeed: 0, awake: 0, bad: 0, reach: [0, 0, 0, 0] };
+        this.top = this.initialTop;
+        this.listAge = this.listLife = this.listed = this.substeps = this.sortedAt = 0;
+        this.grabbed = this.wakeAll = this.compacted = false;
+        this.unsorted = true;
+        this.settings = '';
+        this.add(s.grains, s.speeds, s.phases);
+    }
+    disturb() { this.disturbedAt = this.serial + 1; this.idle = false; this.rebuild = true; }
+    // grains: x, y, z and radius of each, speeds: x, y, z and 0. phases: the material in the low bits, and a random number in the high half
+    add(grains, speeds, phases) {
+        const k = Math.min(grains.length / 4, this.cap - this.n), first = this.n;
+        if (!k) return 0;
+        const x = new Float32Array(4 * k), w = new Uint32Array(x.buffer), m = new Uint32Array(2 * k), { unit } = this;
+        for (let i = 0; i < k; i++) {
+            for (let c = 0; c < 3; c++) x[4 * i + c] = grains[4 * i + c];
+            w[4 * i + 3] = clamp(Math.floor(grains[4 * i + 3] / this.rMax * 255 + 0.5), 1, 255) | (phases[i] & 7) << 8;
+            const [a, b, c] = speeds.subarray(4 * i, 4 * i + 3);
+            this.stats.maxSpeed = Math.max(this.stats.maxSpeed, Math.hypot(a, b, c));
+            packMove(a * this.lastDt, b * this.lastDt - this.lastGdt2, c * this.lastDt, unit, m, 2 * i);
+            this.top = Math.max(this.top, grains[4 * i + 1]);
+        }
+        const { X, M, W } = this.buffers, { at } = this, put = (buffer, size, where, what) => this.device.queue.writeBuffer(buffer, size * (where + first), what);
+        for (const name of ['pos', 'pos2']) put(X, 16, at[name], x);
+        for (const name of ['moved', 'moved2']) put(M, 8, at[name], m);
+        for (const name of ['spin', 'spin2']) put(M, 8, at[name], new Uint32Array(2 * k));
+        put(W, 4, at.phase, phases.subarray(0, k));
+        const zero = new Uint32Array(k);
+        for (const name of ['used0', 'known', 'calm', 'wake', 'flag', 'pressure']) put(W, 4, at[name], zero);
+        this.n += k;
+        this.stats.awake += k;
+        this.revision++;
+        this.disturb();
+        return k;
+    }
+
+    // ---------------------------------------------------------------- passes
+    run(name, items, extra, pipeline = name) {
+        if (!items) return;
+        if (this.used === SLOTS) this.flush();
+        if (!this.pass) {
+            this.encoder = this.device.createCommandEncoder();
+            this.pass = this.encoder.beginComputePass();
+        }
+        this.set({ ...this.at0(), count: items, ...extra });
+        this.uints.set(this.u, this.used * SLOT / 4);
+        this.pass.setPipeline(this.pipelines[pipeline]);
+        this.pass.setBindGroup(0, this.group, [this.used++ * SLOT]);
+        this.pass.dispatchWorkgroups(Math.ceil(items / (GROUP[name] ?? 64)));
+    }
+    at0() { const { scan, ...at } = this.at; return at; }
+    flush(last) {                          // last: gets to add copies before all of it goes to the GPU
+        if (!this.pass) return;
+        this.pass.end();
+        last?.(this.encoder);
+        this.device.queue.writeBuffer(this.uniforms, 0, this.data, 0, this.used * SLOT);
+        this.device.queue.submit([this.encoder.finish()]);
+        this.pass = this.encoder = null;
+        this.used = 0;
+    }
+    sum(src, count, words) {               // exclusive prefix sum in place. words: of W instead of C
+        const levels = [{ at: src, n: count }];
+        for (let next = this.at.scan; levels.at(-1).n > 1024;) {
+            const n = Math.ceil(levels.at(-1).n / 1024);
+            levels.push({ at: next, n });
+            next += n;
+        }
+        const pass = (name, k, more) => this.run(name, Math.ceil(levels[k].n / 1024) * 256,
+            { u0: levels[k].n, u1: more ? 1 : 0, u2: words && !k ? 1 : 0, src: levels[k].at, dst: more ? levels[k + 1].at : 0 });
+        for (let k = 0; k + 1 < levels.length; k++) pass('scanUp', k, true);
+        for (let k = levels.length; k--;) pass('scanDown', k, k + 1 < levels.length);
+    }
+
+    setParams(s) {
+        const { boxMin: lo, boxMax: hi, ground = true, materials } = this.scene, { n, rMax } = this, { dt } = s;
+        const { unit } = this, gdt2 = s.gravity * dt * dt;
+        const p = {
+            floor0: lo[1], ground, dt, invDt: 1 / dt, gdt2, contactK: s.contactStiffness, contactDamp: s.contactDamping,
+            frictionK: s.frictionStiffness, frictionDamp: s.frictionDamping, wallMu: s.wallFriction, drag: Math.exp(-s.airDrag * dt),
+            rRef: rMax, unit, invUnit: 1 / unit, grabRate: 1 - Math.exp(-60 * s.grabStrength * dt), ballRadius: s.ball ? s.ballRadius : 0,
+            squeezeDrag: 1 - Math.exp(-s.squeezeDrag * dt), invFast: 2 / dt, partMove: s.partSpeed * dt,
+            calmMove: Math.max(SLEEP_SPEED * dt, 2 * Math.abs(gdt2)),
+            calmLimit: s.sleeping && Math.abs(s.gravity) >= 0.1 ? Math.floor(SLEEP_AFTER / CALM_UNIT) : 1000,
+            n, cap: this.cap, reordered: 0,
+        };
+        let reach = SEARCH_MARGIN;
+        this.sticky = false;
+        for (let k = 0; k < MATERIALS; k++) {
+            const m = materials[k] ?? materials[0], ratio = m.contactSpeed * dt / rMax, stick = clamp(m.stick * ratio * ratio, 0, 1);
+            const stickBreak = stick > 0 ? clamp(m.stickBreak, 0, MAX_STRETCH) : 0;
+            this.sticky ||= stick > 0;
+            reach = Math.max(reach, stickBreak + 0.1);
+            this.f.set([m.friction, m.rolling, m.density, stick, stickBreak, Math.min(ratio, 1)], MATERIALS_AT + k * MATERIAL.length);
+        }
+        p.reach = 1 + reach;
+        const cs = 2 * rMax * p.reach * 1.001, buckets = gridBuckets(n), cells = e => Math.max(4, Math.ceil(e / cs));
+        let wide = cells(hi[0] - lo[0]), deep = cells(hi[2] - lo[2]), high = cells(this.top + 0.3 - lo[1]);
+        if (wide * deep * high > buckets) {
+            wide = deep = Math.floor(1.3 * Math.cbrt(buckets)) | 1;
+            high = Math.min(high, Math.floor(buckets / (wide * deep)));
+        }
+        p.invCell = 1 / cs;
+        p.mask = buckets - 1;
+        p.strideY = wide * deep;
+        p.strideZ = wide;
+        p.bias = buckets / 2 - Math.floor((lo[0] + hi[0]) * 0.5 / cs) - p.strideZ * Math.floor((lo[2] + hi[2]) * 0.5 / cs)
+            - p.strideY * (Math.floor(lo[1] / cs) + Math.floor(high / 2));
+        this.set(p);
+        return p;
+    }
+    buildLists(dt, reorder) {
+        const { n, at } = this, { stats } = this;
+        const travel = SEARCH_MARGIN * 2 * this.rMax / Math.max(stats.maxSpeed, 0.01), scale = Math.min(this.rMax / 0.01, 1);
+        this.listLife = Math.max(1, Math.floor(clamp(travel, scale * SHORTEST_WINDOW, scale * LONGEST_WINDOW) / dt + 0.5));
+        let calmAdd = Math.floor(this.listAge * dt / CALM_UNIT + 0.5);
+        if (this.listAge > 0 && this.listAge * dt < 1.5 * CALM_UNIT) {
+            const rate = dt / CALM_UNIT;
+            calmAdd = Math.floor(this.substeps * rate) - Math.floor((this.substeps - this.listAge) * rate);
+        }
+        this.set({ window: this.listLife, calmAdd, wakeAll: this.wakeAll, reordered: reorder });
+        const compacted = () => ({ compacted: this.compacted });
+        if (this.listed && stats.awake < n) this.run('wakeNeighbors', this.listed, compacted());
+        this.compacted = stats.awake < n * 0.75;
+        const cells = this.u[FIELD.mask] + 1;
+        this.run('clearCells', cells + 1, { dst: at.cellStart });
+        this.run('sleepAndCount', n, { ...compacted(), u1: this.listed });
+        this.listed = n;
+        this.sum(at.cellStart, cells + 1, false);
+        this.run('sortGrains', n);
+        if (reorder) {
+            this.flipGrains();
+            for (const name of ['phase', 'pressure', 'calm', 'known', 'list', 'hist']) this.swap(name);
+            this.swap('used0', 'used2');
+        }
+        if (this.compacted) {
+            this.run('flagsToWords', n + 1);
+            this.sum(at.slot, n + 1, true);
+            this.run('compactActive', n + 1);
+        }
+        this.run('build', n, {}, reorder ? 'buildRemap' : 'build');
+        if (reorder) {
+            this.run('permuteWake', n);
+            this.swap('wake');
+            this.run('carryRoll', n);
+            this.swap('roll', 'list2');
+        }
+        this.run('matchSlip', n);
+        this.run('orderSlots', n);
+        this.run('clearWake', n);
+        this.set({ reordered: 0 });
+        this.listAge = 0;
+        this.rebuild = this.wakeAll = false;
+    }
+    flipGrains() { for (const name of ['pos', 'moved', 'spin']) this.swap(name); }
+
+    // One picture's worth of substeps
+    step(s, substeps) {
+        const { dt } = s;
+        this.serial++;
+        if (!this.n) return;
+        if (s.ball || this.grabbed) this.disturb();
+        const p = this.setParams(s);
+        const settings = JSON.stringify([p.gdt2, p.contactK, p.contactDamp, p.frictionK, p.frictionDamp, p.wallMu, p.squeezeDrag, p.calmLimit,
+                                         ...this.f.subarray(MATERIALS_AT)]);
+        if (settings !== this.settings) { this.settings = settings; this.wakeAll = true; this.disturb(); }
+        if (this.idle) return;
+        this.revision++;
+        if (dt !== this.lastDt || p.gdt2 !== this.lastGdt2) {
+            this.run('rescale', this.n, { aX: dt / this.lastDt, aY: this.lastGdt2 });
+            this.lastDt = dt;
+            this.lastGdt2 = p.gdt2;
+            this.rebuild = true;
+        }
+        // Grains that are close get close in memory, again and again
+        const every = Math.min(0.15 * this.rMax / Math.max(this.stats.meanSpeed, 1e-6), 1);
+        let reorder = false;
+        if (!this.grabbed && (this.unsorted || (this.substeps - this.sortedAt) * dt >= every)) {
+            reorder = this.rebuild = true;
+            this.sortedAt = this.substeps;
+            this.unsorted = false;
+        }
+        const go = [0, 1, 2].map(k => (s.ballTo[k] - s.ballFrom[k]) / substeps);
+        this.set({ ballGoX: go[0], ballGoY: go[1], ballGoZ: go[2] });
+        for (let k = 0; k < substeps; k++) {
+            this.set({ ballX: s.ballFrom[0] + go[0] * (k + 1), ballY: s.ballFrom[1] + go[1] * (k + 1), ballZ: s.ballFrom[2] + go[2] * (k + 1),
+                       seed: this.substeps });
+            if (this.rebuild || this.listAge >= this.listLife) { this.buildLists(dt, reorder); reorder = false; }
+            this.run('contacts', this.n, { compacted: this.compacted, last0: k === substeps - 1 }, this.sticky ? 'contacts' : 'contactsSand');
+            this.flipGrains();
+            if (s.grabbing && this.grabbed) this.run('grab', this.n, { aX: s.grabPoint[0], aY: s.grabPoint[1], aZ: s.grabPoint[2] });
+            this.listAge++;
+            this.substeps++;
+        }
+        const reader = this.readers.pop() ?? (this.pending < 4 ? this.reader() : null);
+        if (!reader) { this.flush(); return; }
+        this.run('clearCells', 16, { dst: this.at.stats });
+        this.run('collectStats', this.n);
+        this.flush(e => e.copyBufferToBuffer(this.buffers.C, 4 * this.at.stats, reader, 0, 64));
+        this.read(reader, { serial: this.serial, n: this.n, epoch: this.epoch });
+    }
+    reader() { return this.device.createBuffer({ size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); }
+    async read(reader, { serial, n, epoch }) {
+        this.pending++;
+        try { await reader.mapAsync(GPUMapMode.READ); } catch { return; } finally { this.pending--; }
+        const u = new Uint32Array(reader.getMappedRange().slice(0)), f = new Float32Array(u.buffer);
+        reader.unmap();
+        this.readers.push(reader);
+        if (epoch !== this.epoch) return;
+        const maxY = this.scene.boxMin[1] + f[0];
+        this.stats = { maxY, maxSpeed: f[1], meanSpeed: u[2] / 4096 * 256 / n, awake: u[3] + this.n - n, bad: u[4], reach: [...f.subarray(5, 9)] };
+        this.top = Math.max(maxY, n < this.n ? this.top : maxY);
+        if (!u[3] && serial > this.disturbedAt) this.idle = true;
+    }
+
+    // ---------------------------------------------------------------- mouse
+    // Where a ray meets the grains, or null
+    async pick(from, dir) {
+        if (!this.n) return null;
+        const reader = this.reader(), dst = this.at.stats;
+        this.device.queue.writeBuffer(this.buffers.C, 4 * dst, new Uint32Array([~0, ~0]));
+        this.run('pick', this.n, { rRef: this.rMax, aX: from[0], aY: from[1], aZ: from[2], bX: dir[0], bY: dir[1], bZ: dir[2], dst });
+        this.flush(e => e.copyBufferToBuffer(this.buffers.C, 4 * dst, reader, 0, 64));
+        await reader.mapAsync(GPUMapMode.READ);
+        const [near, far] = new Uint32Array(reader.getMappedRange().slice(0));
+        reader.destroy();
+        const best = near !== 0xffffffff ? near : far;
+        if (best === 0xffffffff) return null;
+        return from.map((v, k) => v + dir[k] * floatOf(best));
+    }
+    grabAt(point, radius) {
+        this.run('tagGrains', this.n, { aX: point[0], aY: point[1], aZ: point[2], bX: radius });
+        this.flush();
+        this.grabbed = true;
+        this.revision++;
+        this.disturb();
+    }
+    grabEnd() {
+        if (!this.grabbed) return;
+        this.run('untagGrains', this.n);
+        this.flush();
+        this.grabbed = false;
+        this.revision++;
+        this.disturb();
+    }
+
+    // ---------------------------------------------------------------- for tests
+    async copyOut(buffer, at, bytes) {
+        const to = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const e = this.device.createCommandEncoder();
+        e.copyBufferToBuffer(buffer, at, to, 0, bytes);
+        this.device.queue.submit([e.finish()]);
+        await to.mapAsync(GPUMapMode.READ);
+        const data = to.getMappedRange().slice(0);
+        to.destroy();
+        return data;
+    }
+    async state() {                        // x: position and radius of each, v: speed, spin: in radians per second
+        const { n, at, rMax, unit } = this, { X, M, W } = this.buffers;
+        const raw = new Uint32Array(await this.copyOut(X, 16 * at.pos, 16 * n)), x = new Float32Array(raw.buffer.slice(0));
+        const m = new Uint32Array(await this.copyOut(M, 8 * at.moved, 8 * n)), s = new Uint32Array(await this.copyOut(M, 8 * at.spin, 8 * n));
+        const used = new Uint32Array(await this.copyOut(W, 4 * at.used0, 4 * n)), v = new Float32Array(3 * n), spin = new Float32Array(3 * n);
+        for (let i = 0; i < n; i++) {
+            const w = raw[4 * i + 3], r = x[4 * i + 3] = (w & 255) * rMax / 255;
+            if (w & ASLEEP) continue;
+            const a = unpackMove(m, 2 * i, unit), b = unpackMove(s, 2 * i, unit);
+            a[1] += this.lastGdt2;
+            for (let k = 0; k < 3; k++) { v[3 * i + k] = a[k] / this.lastDt; spin[3 * i + k] = b[k] / (this.lastDt * r); }
+        }
+        return { x, v, spin, used };
+    }
+}
