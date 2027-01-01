@@ -1,5 +1,6 @@
 import { compile } from './sim.js';
 import { Skin } from './skin.js';
+import { Fluid } from './fluid.js';
 const SHADOW = 2048, NEAR_Z = 0.02;
 const VECTORS = ['lightFit', 'lightTexel', 'camPos', 'camRight', 'camUp', 'camFwd', 'toLight', 'boxMin', 'boxMax', 'viewSize', 'ball'];
 const MATERIALS = 8, VALUES = 32 + 4 * (VECTORS.length + MATERIALS);
@@ -31,7 +32,7 @@ export class Renderer {
     static async create(device, format) {
         const r = new Renderer(), text = name => fetch(new URL(name, import.meta.url)).then(t => t.text());
         const code = FRAME + await text('render.wgsl') + await text('looks.wgsl');
-        r.skin = await Skin.create(device);
+        [r.skin, r.fluid] = await Promise.all([Skin.create(device), Fluid.create(device)]);
         r.nothing = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE });
         const module = await compile(device, code);
         const V = 1, FR = 2, group = (...entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, ...e })) });
@@ -52,17 +53,22 @@ export class Renderer {
             make('skinVertex', 'skinFragment', 2, inside, 'greater'), make('skinShadow', null, 1, [], 'less')]);
         r.device = device;
         r.data = new ArrayBuffer(SIZE);
-        r.uniforms = device.createBuffer({ size: SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        // The second copy is the same but for where the surface of mud is
+        [r.uniforms, r.mudUniforms] = [0, 1].map(() => device.createBuffer({ size: SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
         r.shadowMap = device.createTexture({ size: [SHADOW, SHADOW], format: 'depth32float', usage: 20 }).createView();
         r.lit = device.createBindGroup({ layout: r.layouts[1], entries: [{ binding: 0, resource: r.shadowMap },
             { binding: 1, resource: device.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' }) }] });
         return r;
     }
     setScene(sim) {                        // whenever the solver has new buffers
-        const { X, M, W } = sim.buffers, { skin } = this;
-        skin.setScene(sim);
+        this.skin.setScene(sim);
+        this.fluid.setScene(sim);
         this.skinned = '';
-        this.grains = this.device.createBindGroup({ layout: this.layouts[0], entries: [this.uniforms, X, M, W, skin.S ?? this.nothing, skin.V ?? this.nothing].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        this.grains = this.bind(sim, this.uniforms, this.skin);
+        this.mud = null;
+    }
+    bind({ buffers: { X, M, W } }, uniforms, { S, V }) {
+        return this.device.createBindGroup({ layout: this.layouts[0], entries: [uniforms, X, M, W, S ?? this.nothing, V ?? this.nothing].map((buffer, binding) => ({ binding, resource: { buffer } })) });
     }
     resize(width, height) {
         if (this.width === width && this.height === height) return;
@@ -79,8 +85,15 @@ export class Renderer {
     draw(target, sim, camera, look) {
         const { width, height } = target, { scene, at } = sim, f = new Float32Array(this.data), u = new Uint32Array(this.data);
         this.resize(width, height);
-        const { skin } = this, skins = skin.materials && !look.mode && !look.grains, now = `${sim.epoch} ${sim.revision}`;
-        if (skins && this.skinned !== now) { skin.record(sim); this.skinned = now; }
+        const { skin, fluid } = this, plain = !look.mode && !look.grains, now = `${sim.epoch} ${sim.revision}`;
+        if (plain && this.skinned !== now) {
+            skin.record(sim);
+            fluid.record(sim);
+            this.skinned = now;
+            if (fluid.S !== this.mudIn) { this.mud = null; this.mudIn = fluid.S; }
+        }
+        const skins = plain && skin.materials, mud = plain && fluid.materials;
+        if (mud) this.mud ??= this.bind(sim, this.mudUniforms, fluid);
         const { eye, right, up, forward } = camera.axes(), ty = Math.tan(camera.fov / 2), tx = ty * width / height;
         const row = (m, r, a, w) => { for (let k = 0; k < 3; k++) f[m + 4 * k + r] = a[k]; f[m + 12 + r] = w; };
         const put = (name, ...v) => f.set(v, 32 + 4 * VECTORS.indexOf(name));
@@ -95,8 +108,12 @@ export class Renderer {
         put('ball', ...look.ball, look.ballRadius);
         scene.materials.forEach((m, k) => f.set(m.color, VALUES - 4 * (MATERIALS - k)));
         f.set([sim.rMax, sim.unit, sim.lastGdt2, 1 / sim.lastDt], VALUES);
-        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure, skins ? skin.materials : 0, ...skins ? [skin.at.at, skin.at.vertices, skin.at.quad] : []], VALUES + FLOATS.length);
+        u.set([sim.n, look.mode, at.pos, at.moved, at.phase, at.pressure, skins | mud, ...skins ? [skin.at.at, skin.at.vertices, skin.at.quad] : []], VALUES + FLOATS.length);
         this.device.queue.writeBuffer(this.uniforms, 0, this.data);
+        if (mud) {
+            u.set([fluid.at.at, fluid.at.vertices, fluid.at.quad], VALUES + FLOATS.length + UINTS.indexOf('skinAt'));
+            this.device.queue.writeBuffer(this.mudUniforms, 0, this.data);
+        }
 
         const encoder = this.device.createCommandEncoder();
         const pass = (colors, depth, far, groups, draw) => {
@@ -112,7 +129,15 @@ export class Renderer {
             if (sim.n) e.draw(sim.n * 3);
             if (look.ballRadius > 0) e.draw(3, 1, 0, 1);
         };
-        const surface = (e, pipeline) => { if (skins) { e.setPipeline(pipeline); e.drawIndirect(skin.many, 64); } };
+        const surface = (e, pipeline) => {
+            if (!skins && !mud) return;
+            e.setPipeline(pipeline);
+            if (skins) e.drawIndirect(skin.many, 64);
+            if (!mud) return;
+            e.setBindGroup(0, this.mud);
+            e.drawIndirect(fluid.many, 64);
+            e.setBindGroup(0, this.grains);
+        };
         const whole = pipeline => e => { e.setPipeline(pipeline); e.draw(3); };
         pass([], this.shadowMap, 1, [this.grains], e => { grains(e, this.shadow); surface(e, this.surfaceShadow); });
         pass([this.color, this.normal], this.depth, 0, [this.grains, this.lit], e => { grains(e, this.grain); surface(e, this.surface); e.setPipeline(this.floor); e.draw(6); });

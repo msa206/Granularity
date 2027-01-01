@@ -1,6 +1,7 @@
-// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin tools bench]
+// Tests of the solver, without a browser: deno run -A --unstable-webgpu check.js [ball links drop column wet jelly cloth wall laws mud mud-thick lumps flesh jelly-skin cloth-skin wall-skin flesh-skin slime-skin mud-skin tools bench]
 import { Sim, defaults, wantedLimits, bitsOf, floatOf, HELD } from './sim.js';
 import { Skin } from './skin.js';
+import { Fluid } from './fluid.js';
 import { scenes, kinds, Builder, pullGrips, random, R } from './scenes.js';
 
 const adapter = await navigator.gpu.requestAdapter();
@@ -411,6 +412,89 @@ function volume({ quads, at }) {
     for (let q = 0; q < quads.length; q += 4) { const [a, b, c, d] = quads.subarray(q, q + 4).map(v => 4 * v); sum += (part(a, b, c) + part(a, c, d)) / 6; }
     return sum;
 }
+// The surface around mud. From fluid() in metal/check.cpp
+async function mudSkin() {
+    const r = 0.01, fluid = await Fluid.create(device);
+    const read = async () => {
+        const c = new Uint32Array(await sim.copyOut(fluid.S, 4 * fluid.at.counts, 96)), at = new Float32Array(await sim.copyOut(fluid.V, 16 * fluid.at.at, 16 * c[3]));
+        return { n: c[3], at, quads: new Uint32Array(await sim.copyOut(fluid.S, 4 * fluid.at.quad, 16 * c[4])) };
+    };
+    const until = async s => { let times = 0; do { fluid.record(s); await fluid.reading; times++; } while (fluid.grow()); return times; };    // everything fits
+    const make = async (grains, use, times = 1) => {
+        const X = device.createBuffer({ size: Math.max(grains.length * 4, 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }), x = grains.slice(), n = grains.length / 4;
+        const bits = new Uint32Array(x.buffer);
+        for (let i = 3; i < x.length; i += 4) bits[i] = Math.min(Math.max(Math.floor(grains[i] / r * 255 + 0.5), 1), 255);
+        device.queue.writeBuffer(X, 0, x);
+        const s = { buffers: { X }, at: { pos: 0 }, n, rMax: r };
+        fluid.setScene(s, { ...use, materials: 1 });
+        await until(s);
+        for (let k = 1; k < times; k++) fluid.record(s);
+        const m = await read();
+        X.destroy();
+        return m;
+    };
+    const faces = m => Array.from({ length: m.quads.length / 4 }, (_, q) => [...m.quads.subarray(4 * q, 4 * q + 4)].map(v => m.at.subarray(4 * v, 4 * v + 3).join()).join()).sort().join();
+    for (const [smooth, cell] of [[1.2, 1], [2, 1], [3, 1.5]]) {
+        let smallest = 1e9, largest = 0;
+        for (const at of [[0, 0, 0], [0.5, 0.5, 0.5], [0.37, 0.23, -0.01], [0.5, 0, 0.5], [-3835.2, 305.05, 2585.35]]) {
+            const c = Float32Array.from(at, v => v * cell * r), m = await make(new Float32Array([...c, r]), { smooth, cell, onFloor: false });
+            check(m.n && !openEdges(m), 'The surface of a lone grain has a hole');
+            let least = 1e9, most = 0;
+            for (let v = 0; v < m.n; v++) { const away = Math.hypot(...c.map((a, k) => m.at[4 * v + k] - a)); least = Math.min(least, away); most = Math.max(most, away); }
+            const ball = Math.cbrt(volume({ ...m, at: m.at.map((v, i) => i % 4 < 3 ? v - c[i % 4] : 0) }) / 4.18879);
+            check(least > 0.7 * r && most < 2.2 * r && ball > 0.9 * r && ball < 1.5 * r, 'A lone grain has the wrong size');
+            smallest = Math.min(smallest, ball);
+            largest = Math.max(largest, ball);
+        }
+        console.log(`Lone grain, smoothed ${smooth} in cells of ${cell}: as large as ${(smallest / r).toFixed(2)} to ${(largest / r).toFixed(2)} radii`);
+        check(largest < 1.2 * smallest, 'A drop changes its size on the way');
+    }
+    const { grains } = scenes.mud.make(250000), ends = (x, step, size = () => 0) => {
+        const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+        for (let i = 0; i < x.length; i += step) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], x[i + k] - size(i)); hi[k] = Math.max(hi[k], x[i + k] + size(i)); }
+        return [lo, hi];
+    };
+    for (const closed of [true, false]) {
+        const m = await make(grains, { closed }), [lo, hi] = ends(grains, 4, i => grains[i + 3]), [a, b] = ends(m.at, 4), box = hi.reduce((p, v, k) => p * (v - lo[k]), 1);
+        const off = [...lo.map((v, k) => v - a[k]), ...b.map((v, k) => v - hi[k])];
+        console.log(`${closed ? 'Closed' : 'Open'} block: ${m.n} vertices, sides off by ${off.map(v => (v / r).toFixed(2)).join(' ')} radii${closed ? `, volume ${(volume(m) / box).toFixed(4)} of the box` : ''}`);
+        check(off.every(v => Math.abs(v) < 1.2 * r), "The surface isn't where the grains are");
+        if (closed) {
+            check(!openEdges(m), 'The surface of a block has a hole');
+            check(Math.abs(volume(m) / box - 1) < 0.05, 'The surface has the wrong volume');
+            check(faces(await make(grains, { closed }, 3)) === faces(m), 'The surface is different the next time');
+        } else check(a[1] >= -r, 'The surface goes below the floor');
+    }
+    for (const k of [1.2, 1.6, 2.5, 4]) {              // grains that drift apart evenly
+        const m = await make(grains.slice(0, 120000).map((v, i) => i % 4 < 3 ? v * k : v), { closed: true }), open = openEdges(m);
+        console.log(`${k}x apart: ${m.n} vertices, ${open} open edges`);
+        check(!open, 'The surface of scattered grains has a hole');
+    }
+    for (const n of [20000, 500000]) {     // the first picture needs no second try
+        sim.load(scenes.mud.make(n));
+        fluid.setScene(sim);
+        check(await until(sim) === 1, 'The first picture of mud is incomplete');
+    }
+    // While it flows, with the memory that it gets on the way
+    const s = scenes.mud.make(20000), p = settings(s);
+    s.speeds = Float32Array.from({ length: s.grains.length }, (_, i) => [3, 6, 0, 0][i % 4]);
+    sim.load(s);
+    fluid.setScene(sim);
+    for (let f = 0; f < 90; f++) {
+        await frames(p, s.substeps, 1);
+        fluid.record(sim);
+        await fluid.reading;
+        if (f % 15) continue;
+        const m = await read(), uses = new Map();      // its only edge is on the floor
+        for (let q = 0; q < m.quads.length; q += 4) for (let e = 0; e < 4; e++) {
+            const a = m.quads[q + e], b = m.quads[q + (e + 1) % 4], key = Math.min(a, b) * m.n + Math.max(a, b);
+            uses.set(key, (uses.get(key) ?? 0) + (a < b ? 1 : -1));
+        }
+        const open = [...uses].filter(([edge, n]) => n && (m.at[4 * Math.floor(edge / m.n) + 1] > 0 || m.at[4 * (edge % m.n) + 1] > 0)).length;
+        check(m.quads.length && !open, 'The surface of flowing mud has a hole');
+    }
+    console.log('Flowing mud stays closed');
+}
 async function surface(name) {
     const s = scenes[name].make(20000), p = settings(s), skin = await Skin.create(device), breaks = name !== 'jelly' && name !== 'cloth';
     sim.load(s);
@@ -471,7 +555,7 @@ async function bench() {
         console.log(`${sim.n} grains, ${s.substeps} substeps: ${times.join(', ')} ms per frame, each over 15 frames`);
     }
 }
-const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'tools'];
-for (const part of parts) if (part.endsWith('-skin')) await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
+const parts = Deno.args.length ? Deno.args : ['ball', 'links', 'drop', 'column', 'wet', 'jelly', 'cloth', 'wall', 'laws', 'mud', 'mud-thick', 'lumps', 'flesh', 'jelly-skin', 'cloth-skin', 'wall-skin', 'flesh-skin', 'slime-skin', 'mud-skin', 'tools'];
+for (const part of parts) if (part.endsWith('-skin') && part !== 'mud-skin') await surface(part.slice(0, -5)); else await ({ ball, links, laws, mud: slump, 'mud-thick': slump, lumps, flesh, 'mud-skin': mudSkin, tools, bench }[part] ?? (['jelly', 'cloth', 'wall'].includes(part) ? object : pile))(part);
 console.log(broken ? `${broken} problems` : 'All fine');
 Deno.exit(broken ? 1 : 0);
