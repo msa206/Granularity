@@ -8,7 +8,7 @@ import { obstacle, distanceTo, hitModel, tipped, turned, upright, SMALLEST, LARG
 const $ = id => document.getElementById(id), canvas = $('view'), query = new URLSearchParams(location.search);
 const ROOM = 50000;                        // for poured grains
 const FALL = 2, LAYER = 2.1 * R;           // speed of poured sand, and the distance between its layers
-function fail(message) { $('problem').textContent = message; $('problem').hidden = false; }
+function fail(message) { $('loading').hidden = true; $('problem').textContent = message; $('problem').hidden = false; }
 let noticed = 0;
 function notice(message) { $('notice').textContent = message; $('notice').hidden = false; clearTimeout(noticed); noticed = setTimeout(() => { $('notice').hidden = true; }, 7000); }
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
@@ -340,7 +340,8 @@ async function main() {
     app.resize();
     listen(app);
     window.app = app;
-    if (await canAr()) listenAr(app);
+    document.body.classList.remove('loading');
     requestAnimationFrame(t => app.frame(t));
+    if (await canAr()) listenAr(app);
 }
 main().catch(e => { console.error(e); fail(e.message); });

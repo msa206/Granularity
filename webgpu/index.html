@@ -27,10 +27,14 @@
     #hint { flex-basis: 100%; text-align: center; color: #fff; text-shadow: 0 1px 4px #000; }
     html:has(.ar), .ar { background: transparent; }
     .ar > #view { visibility: hidden; }
+    #loading { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content; color: #eceff2; font-size: 16px; }
+    .loading .bar, body:not(.loading) > #loading { display: none; }
     #problem { position: fixed; inset: 0; margin: auto; width: min(440px, calc(100% - 48px)); height: fit-content; box-sizing: border-box; padding: 20px 24px;
                background: #1c2126; color: #eceff2; border-radius: 14px; white-space: pre-line; overflow-wrap: anywhere; }
 </style>
+<body class="loading">
 <canvas id="view" aria-label="Simulation"></canvas>
+<div id="loading" role="status">Loading…</div>
 <div id="ui">
 <div id="ar" class="bar">
     <button id="camera" aria-pressed="false">Camera off</button>
@@ -66,4 +70,5 @@
 <div id="problem" role="alert" hidden></div>
 </div>
 <script type="module" src="app.js"></script>
+</body>
 </html>
