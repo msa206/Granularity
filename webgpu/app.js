@@ -18,7 +18,7 @@ class App {
     look = { mode: 0, ball: [0, 0, 0], ballRadius: 0 };
     tool = 'ball'; paused = false; holding = false; at = [0, 0, 0]; ball = [0, 0, 0]; level = 0; pourOwed = 0; press = 0;
     model = null; coming = 0; comingOwed = 0;      // what to pour on, and the grains that are still to come down on it
-    aspect = 1; rnd = random(1); flying = 0; frames = []; clock = 0; drawn = '';
+    aspect = 1; rnd = random(1); flying = 0; frames = []; due = 0; drawn = '';
 
     load() {
         this.release();
@@ -203,8 +203,8 @@ class App {
     frame(now) {
         requestAnimationFrame(t => this.frame(t));
         if (this.ar || this.flying > 1) return;       // the GPU is busy. More work would only make the picture late
-        if (now - this.clock < 1000 / 60 - 2) return;      // one step is 1/60 s, also on faster screens
-        this.clock = now;
+        if (now < this.due - 1) return;    // one step is 1/60 s, whatever the screen's rate is
+        this.due = Math.max(this.due + 1000 / 60, now);
         if (!this.sim.scene) return;       // the first model is still being read
         if (!this.paused) this.advance();
         const { sim, camera, look } = this;
@@ -303,7 +303,7 @@ function listen(app) {
 
 function listenAr(app) {
     const ui = $('ui'), say = text => { $('hint').textContent = text; }, press = tool => document.querySelector(`[data-tool=${tool}]`).click();
-    const ended = () => { app.ar = null; document.body.classList.remove('ar'); app.load(); };
+    const ended = () => { app.ar = null; document.body.classList.remove('ar'); $('camera').setAttribute('aria-pressed', false); app.load(); };
     $('enter').hidden = false;
     $('enter').onclick = async () => {
         if (app.ar) return;
